@@ -1,0 +1,16 @@
+{
+  "name": "fleet-model-matrix-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src-desktop/index.tsx --bundle --format=esm --minify=false --external:@hermes/plugin-sdk --external:react --external:react/jsx-runtime --loader:.css=text --outfile=desktop/plugin.js"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

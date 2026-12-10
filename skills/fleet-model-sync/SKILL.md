@@ -1,0 +1,76 @@
+---
+name: fleet-model-sync
+description: Inspect, diff, apply, and roll back Auxiliary task models, Delegation model_map routes/presets, and MoA presets across Hermes profiles and connected machines using Model Matrix Packs.
+---
+
+# Fleet Model Matrix (`fleet-model-sync`)
+
+Use this skill when inspecting, comparing, updating, or rolling back the three Hermes model-routing planes:
+1. **`auxiliary`** — 19 built-in task slots (`vision`, `compression`, `approval`, `review`, `mcp`, `title_generation`, `background_review`, `curator`, `triage_specifier`, `kanban_decomposer`, `profile_describer`, `goal_judge`, `group_router`, `voice_chat`, `tts_audio_tags`, `memory_query_rewrite`, `monitor`, `moa_reference`, `moa_aggregator`), global aux options, and dynamic plugin task slots.
+2. **`delegation`** — `delegation.backend` (`default`, `model_map`, `profile_routes`), `delegation.backends.model_map.options` + list-shaped `presets`, and `delegation.backends.profile_routes`.
+3. **`moa`** — dict-shaped `moa.presets`, `default_preset`, `active_preset`, `privacy_filter`, advisor `reference_models`, `aggregator`, and `fanout`.
+
+## Safety Invariants
+
+- **Non-interactive CLI always uses `--yes` and `--json`:** Mutating commands (`apply`, `rollback`, `pack delete`) refuse to prompt when stdin is not a TTY unless `--yes` is passed.
+- **Main model protection:** Packs exclude `model`, `fallback_providers`, and `providers` by default (`scope.* = false`) unless explicitly opted in.
+- **Secret-free packs & `0600` snapshots:** Never copy raw API keys into packs. Saved/exported packs strip credential literals (`""` or `${ENV_VAR}` references only), and applying a pack preserves any existing target `api_key` values. Pre-change snapshots are section-scoped and written with `0600` permissions.
+- **Optimistic `expected_mtime` CAS:** Previewing returns `mtime`. Pass `expected_mtime` to `apply_pack` or `rollback_snapshot` so concurrent edits abort cleanly with `code: "revision_conflict"` instead of overwriting silently.
+- **`advanced-delegation` prerequisite:** Before switching `delegation.backend` to `model_map` or `profile_routes`, check `inspect_profile` (`advanced_delegation_active`) or `preview_pack` warnings; Hermes core fails closed if `advanced-delegation` is not active.
+- **Session schema note:** Config writes take effect immediately for new sessions and auxiliary calls. Already-running chat sessions keep their cached `delegate_task` tool schemas until `/new` or `/reset`.
+
+## CLI Workflow (`hermes fleet-model-matrix`)
+
+### 1. Capture or Inspect Packs
+```bash
+# List saved packs
+hermes fleet-model-matrix pack list --json
+
+# Capture active profile into a secret-free pack (auxiliary + delegation + moa)
+hermes fleet-model-matrix pack save fleet-prod --title "Fleet Production" --json
+
+# Show, export, or import packs
+hermes fleet-model-matrix pack show fleet-prod --json
+hermes fleet-model-matrix pack export fleet-prod --format yaml --output fleet-prod.yaml
+hermes fleet-model-matrix pack import fleet-prod.yaml --overwrite --json
+```
+
+### 2. Diff Before Applying
+Always run `diff` (or `apply --dry-run`) to inspect added, changed, and removed paths before writing:
+```bash
+hermes fleet-model-matrix diff fleet-prod --mode replace --json
+hermes fleet-model-matrix apply fleet-prod --dry-run --json
+```
+
+### 3. Apply Atomically (Non-Interactive)
+```bash
+hermes fleet-model-matrix apply fleet-prod --mode replace --yes --json
+```
+- `--mode patch` merges incoming keys while preserving unspecified target keys.
+- `--mode replace` authoritatively replaces `moa.presets` and `delegation.backends.model_map` routes/presets so deleted presets do not resurrect.
+
+### 4. Inspect Snapshots & Roll Back
+```bash
+# List rollback snapshots (newest first)
+hermes fleet-model-matrix rollback --list --json
+
+# Restore a specific snapshot
+hermes fleet-model-matrix rollback snap_20261210T220000Z_ab12cd --yes --json
+```
+
+## Gateway Plugin RPCs (`plugin.fleet-model-matrix.*`)
+
+When driving a connected profile or remote machine over Gateway JSON-RPC (`host.requestProfile` / `plugin.fleet-model-matrix.*`):
+1. `plugin.fleet-model-matrix.ping` `{}` -> check plugin availability and `advanced_delegation_active`.
+2. `plugin.fleet-model-matrix.inspect_profile` `{}` -> read normalized secret-free `auxiliary`, `delegation`, `moa`, `mtime`, and `locked_sections`.
+3. `plugin.fleet-model-matrix.preview_pack` `{ "pack_name": "fleet-prod" }` -> validate, check managed/locked guards, and inspect `diff` + `mtime`.
+4. `plugin.fleet-model-matrix.apply_pack` `{ "pack_name": "fleet-prod", "expected_mtime": <mtime>, "snapshot_label": "Pre-push" }` -> atomic CAS write + `0600` snapshot + read-back verification.
+5. `plugin.fleet-model-matrix.list_snapshots` `{}` and `plugin.fleet-model-matrix.rollback_snapshot` `{ "snapshot_id": "<id>" }` -> 1-click restore.
+
+## In-Session Slash Command
+
+Inside chat sessions:
+- `/fleet-model-matrix status` — inspect active Auxiliary, Delegation, and MoA state
+- `/fleet-model-matrix presets` — list saved packs and live delegation/MoA presets
+- `/fleet-model-matrix use <pack>` — apply a saved pack atomically to the active profile
+- `/fleet-model-matrix rollback [snapshot_id]` — restore the specified or latest snapshot

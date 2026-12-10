@@ -1,0 +1,9 @@
+[project]
+name = "fleet-model-matrix"
+version = "1.0.0"
+description = "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines."
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

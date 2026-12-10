@@ -1,0 +1,22 @@
+name: fleet-model-matrix
+version: "1.0.0"
+description: "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines."
+author: "cygnostik"
+license: "MIT"
+requires_hermes: ">=1.0.0"
+kind: standalone
+
+provides_tools: []
+provides_hooks: []
+requires_env: []
+capabilities: []
+
+config_schema:
+  max_snapshots_per_profile:
+    type: int
+    default: 25
+    description: "Maximum pre-change rollback snapshots retained per profile."
+  protect_main_model_by_default:
+    type: bool
+    default: true
+    description: "Keep main agent model/provider unchecked by default when pushing fleet routing packs."

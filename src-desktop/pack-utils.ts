@@ -1,0 +1,1452 @@
+import type {
+  AuxSlotConfig,
+  AuxiliaryConfig,
+  DelegationConfig,
+  DiffItem,
+  MergeMode,
+  MoaConfig,
+  MoaPreset,
+  ModelMapPreset,
+  ModelMapRouteOption,
+  ModelMatrixPack,
+  PackMergeMode,
+  PackScope,
+  PackSummary,
+  PlaneKey,
+  ReasoningEffortValue,
+  StructuralDiff,
+  ValidationIssue
+} from './types'
+
+export const AUX_CATEGORIES: ReadonlyArray<{
+  id: string
+  label: string
+  slots: readonly string[]
+}> = [
+  {
+    id: 'core',
+    label: 'Core Turn Operations',
+    slots: ['vision', 'compression', 'approval', 'title_generation', 'background_review']
+  },
+  {
+    id: 'code',
+    label: 'Code & Quality',
+    slots: ['review', 'curator', 'mcp']
+  },
+  {
+    id: 'agents',
+    label: 'Multi-Agent & Kanban',
+    slots: ['triage_specifier', 'kanban_decomposer', 'profile_describer', 'goal_judge', 'group_router']
+  },
+  {
+    id: 'voice',
+    label: 'Voice & Monitoring',
+    slots: ['voice_chat', 'tts_audio_tags', 'memory_query_rewrite', 'monitor', 'moa_reference', 'moa_aggregator']
+  }
+]
+
+export const BUILTIN_AUX_SLOTS: readonly string[] = AUX_CATEGORIES.flatMap(c => c.slots)
+export const AUX_GLOBAL_KEYS = new Set(['transient_retries', 'free_only', 'openrouter_model', 'stream_only_base_urls'])
+export const RETIRED_AUX_SLOTS = new Set(['web_extract', 'session_search', 'skills_hub'])
+
+export const AUX_SLOT_LABELS: Record<string, { label: string; description: string }> = {
+  vision: { label: 'Vision', description: 'Image and screenshot analysis fallback model' },
+  compression: { label: 'Context Compression', description: 'Summarizes long conversations before context limit' },
+  approval: { label: 'Command Approval', description: 'Assesses shell/tool risk when smart approval is active' },
+  title_generation: { label: 'Title Generation', description: 'Generates concise session titles after first turns' },
+  background_review: { label: 'Background Review', description: 'Async post-turn quality & memory review' },
+  review: { label: 'Code / Output Review', description: 'Async reviewer subagent model and API mode' },
+  curator: { label: 'Skill Curator', description: 'Extracts and refines reusable skills from transcripts' },
+  mcp: { label: 'MCP Tool Helper', description: 'Auxiliary model for MCP schema/output processing' },
+  triage_specifier: { label: 'Triage Specifier', description: 'Structures incoming issues and task specs' },
+  kanban_decomposer: { label: 'Kanban Decomposer', description: 'Breaks board tasks into actionable subtasks' },
+  profile_describer: { label: 'Profile Describer', description: 'Summarizes agent capabilities for routing' },
+  goal_judge: { label: 'Goal Judge', description: 'Evaluates task completion criteria' },
+  group_router: { label: 'Group Router', description: 'Routes multi-agent group chat turns' },
+  voice_chat: { label: 'Voice Chat', description: 'Low-latency conversational voice turn model' },
+  tts_audio_tags: { label: 'TTS Audio Tags', description: 'Adds expressive speech tags for TTS synthesis' },
+  memory_query_rewrite: { label: 'Memory Query Rewrite', description: 'Expands memory search queries' },
+  monitor: { label: 'Session Monitor', description: 'Checks background loop health and stall states' },
+  moa_reference: { label: 'MoA Reference Default', description: 'Fallback reference timeout & base settings for MoA' },
+  moa_aggregator: { label: 'MoA Aggregator Default', description: 'Fallback aggregator base settings for MoA' }
+}
+
+export const SIDE_JOB_SLOTS: readonly string[] = [
+  'title_generation',
+  'approval',
+  'memory_query_rewrite',
+  'group_router',
+  'monitor'
+]
+
+export const EFFORT_LADDER: readonly ReasoningEffortValue[] = [
+  '',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra'
+]
+
+const SECRET_KEYS = new Set([
+  'api_key',
+  'token',
+  'bearer_token',
+  'secret',
+  'secret_key',
+  'password',
+  'client_secret',
+  'private_key',
+  'access_token',
+  'refresh_token',
+  'auth_token'
+])
+
+const ALLOWED_PROVIDER_STUB_KEYS = new Set([
+  'api',
+  'base_url',
+  'api_mode',
+  'models',
+  'discover_models',
+  'key_env',
+  'headers',
+  'tls',
+  'verify_ssl'
+])
+
+const ENV_VAR_TEMPLATE_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/
+const PACK_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
+const ROUTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const SLOT_KEY_RE = /^[a-zA-Z0-9_]+$/
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function deepClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+export function stripSecrets<T>(input: T): T {
+  if (Array.isArray(input)) {
+    return input.map(item => stripSecrets(item)) as unknown as T
+  }
+  if (!isPlainObject(input)) {
+    return input
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(input)) {
+    const lower = k.toLowerCase()
+    if (SECRET_KEYS.has(lower)) {
+      if (typeof v === 'string' && ENV_VAR_TEMPLATE_RE.test(v.trim())) {
+        out[k] = v.trim()
+      } else {
+        out[k] = ''
+      }
+      continue
+    }
+    if (lower === 'headers' && isPlainObject(v)) {
+      const cleanHeaders: Record<string, unknown> = {}
+      for (const [hk, hv] of Object.entries(v)) {
+        const hkLower = hk.toLowerCase()
+        if (hkLower.includes('auth') || hkLower.includes('key') || hkLower.includes('token') || hkLower.includes('secret')) {
+          cleanHeaders[hk] = typeof hv === 'string' && ENV_VAR_TEMPLATE_RE.test(hv.trim()) ? hv.trim() : ''
+        } else {
+          cleanHeaders[hk] = hv
+        }
+      }
+      out[k] = cleanHeaders
+      continue
+    }
+    out[k] = stripSecrets(v)
+  }
+  return out as T
+}
+
+export function allowedEffortsForModel(provider: string, model: string): readonly ReasoningEffortValue[] {
+  const p = provider.trim().toLowerCase()
+  const m = model.trim().toLowerCase()
+  const bareModel = m.includes('/') ? m.slice(m.lastIndexOf('/') + 1) : m
+
+  if (
+    p === 'google-ai-ultra' ||
+    p === 'gemini' ||
+    p === 'vertex' ||
+    m.startsWith('google/gemini-4') ||
+    bareModel.startsWith('gemini-4')
+  ) {
+    if (bareModel.startsWith('gemini-4-hydrogen') || bareModel.startsWith('gemini-4-neon')) {
+      return ['', 'low', 'medium', 'high', 'xhigh']
+    }
+    if (bareModel.startsWith('gemini-4-carbon') || bareModel.startsWith('gemini-4-argon')) {
+      return ['', 'low', 'medium', 'high']
+    }
+    if (bareModel.startsWith('gemini-4')) {
+      return ['', 'low', 'medium', 'high']
+    }
+  }
+
+  if (p === 'openai-codex' || bareModel.startsWith('gpt-')) {
+    if (bareModel.startsWith('gpt-6-astra') || bareModel.startsWith('gpt-6.2-') || bareModel.startsWith('gpt-6.1-sol')) {
+      return ['', 'low', 'medium', 'high', 'xhigh', 'max']
+    }
+    if (
+      bareModel.startsWith('gpt-5.6') ||
+      bareModel.startsWith('gpt-6-sol') ||
+      bareModel.startsWith('gpt-6-luna') ||
+      bareModel.startsWith('gpt-daybreak-blue')
+    ) {
+      return ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']
+    }
+    if (p === 'openai-codex') {
+      return ['', 'none', 'low', 'medium', 'high', 'xhigh']
+    }
+  }
+
+  return EFFORT_LADDER
+}
+
+export function clampThinkingEffort(provider: string, model: string, effort: unknown): ReasoningEffortValue {
+  const raw = effort === false ? 'none' : typeof effort === 'string' ? effort.trim().toLowerCase() : ''
+  if (!raw) return ''
+  const allowed = allowedEffortsForModel(provider, model)
+  if ((allowed as readonly string[]).includes(raw)) {
+    return raw as ReasoningEffortValue
+  }
+  const ladderIdx = EFFORT_LADDER.indexOf(raw as ReasoningEffortValue)
+  const nonEmptyAllowed = allowed.filter(x => x !== '')
+  if (nonEmptyAllowed.length === 0) return ''
+  if (ladderIdx < 0) return nonEmptyAllowed[0]
+  // Find nearest allowed level
+  let best = nonEmptyAllowed[0]
+  let bestDist = Infinity
+  for (const candidate of nonEmptyAllowed) {
+    const dist = Math.abs(EFFORT_LADDER.indexOf(candidate) - ladderIdx)
+    if (dist < bestDist) {
+      bestDist = dist
+      best = candidate
+    }
+  }
+  return best
+}
+
+export function validateThinkingEffort(
+  provider: string,
+  model: string,
+  effort: unknown,
+  path: string
+): ValidationIssue[] {
+  if (effort === undefined || effort === null || effort === '' || effort === false) {
+    return []
+  }
+  const raw = String(effort).trim().toLowerCase()
+  if (!(EFFORT_LADDER as readonly string[]).includes(raw)) {
+    return [
+      {
+        severity: 'error',
+        path,
+        code: 'invalid_reasoning_effort',
+        message: `Unsupported reasoning_effort "${raw}".`
+      }
+    ]
+  }
+  const allowed = allowedEffortsForModel(provider, model)
+  if (!(allowed as readonly string[]).includes(raw)) {
+    const suggested = clampThinkingEffort(provider, model, raw)
+    return [
+      {
+        severity: 'error',
+        path,
+        code: 'thinking_bounds',
+        message: `Model "${model || provider}" does not support reasoning_effort="${raw}" (allowed: ${allowed
+          .filter(Boolean)
+          .join(', ')}).`,
+        suggested_effort: suggested
+      }
+    ]
+  }
+  return []
+}
+
+export function defaultScope(): PackScope {
+  return {
+    auxiliary: true,
+    delegation: true,
+    moa: true,
+    model: false,
+    fallback_providers: false,
+    providers: false
+  }
+}
+
+export function defaultMergeMode(): PackMergeMode {
+  return {
+    auxiliary: 'patch',
+    delegation: 'replace',
+    moa: 'replace',
+    model: 'patch',
+    fallback_providers: 'replace',
+    providers: 'patch'
+  }
+}
+
+export function defaultAuxSlot(slotKey: string): AuxSlotConfig {
+  if (slotKey === 'review') {
+    return { provider: 'auto', model: '', base_url: '', api_key: '', api_mode: '' }
+  }
+  const base: AuxSlotConfig = {
+    provider: 'auto',
+    model: '',
+    base_url: '',
+    api_key: '',
+    timeout: slotKey === 'title_generation' ? 30 : 120,
+    extra_body: {}
+  }
+  if (slotKey === 'vision') base.download_timeout = 30
+  if (slotKey === 'compression') base.no_progress_timeout = null
+  if (slotKey === 'title_generation') {
+    base.enabled = true
+    base.model_upgrade_enabled = true
+    base.prefer_fast_model = false
+    base.language = ''
+  }
+  if (slotKey === 'background_review') {
+    base.enabled = true
+  }
+  if (slotKey !== 'memory_query_rewrite' && slotKey !== 'moa_reference' && slotKey !== 'moa_aggregator') {
+    base.reasoning_effort = ''
+  }
+  return base
+}
+
+export function resetAuxSlotToAuto(slotKey: string, current: AuxSlotConfig): AuxSlotConfig {
+  const next = deepClone(current)
+  next.provider = 'auto'
+  next.model = ''
+  next.base_url = ''
+  next.api_key = ''
+  if (slotKey === 'moa_reference' || slotKey === 'moa_aggregator') {
+    delete next.reasoning_effort
+  } else if ('reasoning_effort' in next) {
+    next.reasoning_effort = ''
+  }
+  return next
+}
+
+export function normalizeAuxiliary(raw: unknown): AuxiliaryConfig {
+  const src = isPlainObject(raw) ? stripSecrets(raw) : {}
+  const retriesRaw = src.transient_retries
+  const retries =
+    typeof retriesRaw === 'number' && Number.isFinite(retriesRaw) ? Math.max(0, Math.min(6, Math.trunc(retriesRaw))) : 2
+  const out: AuxiliaryConfig = {
+    transient_retries: retries,
+    free_only: Boolean(src.free_only ?? false),
+    openrouter_model: typeof src.openrouter_model === 'string' ? src.openrouter_model : '',
+    stream_only_base_urls: Array.isArray(src.stream_only_base_urls)
+      ? src.stream_only_base_urls.filter((x): x is string => typeof x === 'string')
+      : []
+  }
+
+  for (const slot of BUILTIN_AUX_SLOTS) {
+    const rawSlot = isPlainObject(src[slot]) ? src[slot] : {}
+    const merged = { ...defaultAuxSlot(slot), ...rawSlot }
+    if (!merged.provider || String(merged.provider).trim() === '') {
+      merged.provider = 'auto'
+    }
+    if (merged.provider === 'auto') {
+      merged.model = ''
+    }
+    if (merged.reasoning_effort === false) {
+      merged.reasoning_effort = 'none'
+    }
+    if (slot === 'moa_reference' || slot === 'moa_aggregator') {
+      delete merged.reasoning_effort
+    }
+    out[slot] = merged
+  }
+
+  for (const [key, val] of Object.entries(src)) {
+    if (AUX_GLOBAL_KEYS.has(key) || RETIRED_AUX_SLOTS.has(key) || BUILTIN_AUX_SLOTS.includes(key)) {
+      continue
+    }
+    if (SLOT_KEY_RE.test(key) && isPlainObject(val)) {
+      const merged = { ...defaultAuxSlot(key), ...val }
+      if (!merged.provider) merged.provider = 'auto'
+      if (merged.reasoning_effort === false) merged.reasoning_effort = 'none'
+      out[key] = merged
+    }
+  }
+
+  return out
+}
+
+export function getAuxPluginSlots(aux: AuxiliaryConfig): string[] {
+  return Object.keys(aux).filter(
+    k => !AUX_GLOBAL_KEYS.has(k) && !RETIRED_AUX_SLOTS.has(k) && !BUILTIN_AUX_SLOTS.includes(k) && isPlainObject(aux[k])
+  )
+}
+
+function normalizeModelMapOption(raw: unknown): ModelMapRouteOption | null {
+  if (!isPlainObject(raw)) return null
+  const opt = deepClone(stripSecrets(raw)) as Record<string, unknown>
+  const name = typeof opt.name === 'string' ? opt.name.trim() : ''
+  const model = typeof opt.model === 'string' ? opt.model.trim() : ''
+  let provider = typeof opt.provider === 'string' ? opt.provider.trim() : ''
+  const daybreak = Boolean(opt.daybreak)
+  if (daybreak) {
+    provider = 'openai-codex'
+  }
+  const normalized: ModelMapRouteOption = {
+    ...opt,
+    name,
+    description: typeof opt.description === 'string' ? opt.description : '',
+    provider,
+    model,
+    base_url: typeof opt.base_url === 'string' ? opt.base_url : '',
+    api_mode: (typeof opt.api_mode === 'string' ? opt.api_mode : '') as ModelMapRouteOption['api_mode'],
+    reasoning_effort: (opt.reasoning_effort === false
+      ? 'none'
+      : typeof opt.reasoning_effort === 'string'
+        ? opt.reasoning_effort
+        : '') as ReasoningEffortValue,
+    service_tier: (typeof opt.service_tier === 'string' ? opt.service_tier : '') as ModelMapRouteOption['service_tier'],
+    daybreak
+  }
+  if (Array.isArray(opt.fallback_providers)) {
+    normalized.fallback_providers = opt.fallback_providers
+      .filter(isPlainObject)
+      .map(fb => ({
+        provider: typeof fb.provider === 'string' ? fb.provider : '',
+        model: typeof fb.model === 'string' ? fb.model : '',
+        base_url: typeof fb.base_url === 'string' ? fb.base_url : '',
+        reasoning_effort: (typeof fb.reasoning_effort === 'string' ? fb.reasoning_effort : '') as ReasoningEffortValue
+      }))
+  }
+  return normalized
+}
+
+export function normalizeDelegation(raw: unknown): DelegationConfig {
+  const src = isPlainObject(raw) ? stripSecrets(raw) : {}
+  const rawBackends = isPlainObject(src.backends) ? src.backends : {}
+  const rawModelMap = isPlainObject(rawBackends.model_map) ? rawBackends.model_map : {}
+  const rawProfileRoutes = isPlainObject(rawBackends.profile_routes) ? rawBackends.profile_routes : {}
+
+  const options: ModelMapRouteOption[] = Array.isArray(rawModelMap.options)
+    ? rawModelMap.options.map(normalizeModelMapOption).filter((x): x is ModelMapRouteOption => x !== null)
+    : []
+
+  const presets: ModelMapPreset[] = []
+  if (Array.isArray(rawModelMap.presets)) {
+    for (const p of rawModelMap.presets) {
+      if (!isPlainObject(p)) continue
+      const pName = typeof p.name === 'string' ? p.name.trim() : ''
+      if (!pName) continue
+      const pOptions = Array.isArray(p.options)
+        ? p.options.map(normalizeModelMapOption).filter((x): x is ModelMapRouteOption => x !== null)
+        : []
+      presets.push({
+        name: pName,
+        default: typeof p.default === 'string' ? p.default : '',
+        options: pOptions
+      })
+    }
+  } else if (isPlainObject(rawModelMap.presets)) {
+    // Gracefully coerce legacy dict shapes into list-shaped presets
+    for (const [pName, pVal] of Object.entries(rawModelMap.presets)) {
+      if (!isPlainObject(pVal)) continue
+      const pOptions = Array.isArray(pVal.options)
+        ? pVal.options.map(normalizeModelMapOption).filter((x): x is ModelMapRouteOption => x !== null)
+        : []
+      presets.push({
+        name: pName,
+        default: typeof pVal.default === 'string' ? pVal.default : '',
+        options: pOptions
+      })
+    }
+  }
+
+  const profiles = Array.isArray(rawProfileRoutes.profiles)
+    ? rawProfileRoutes.profiles
+        .filter(isPlainObject)
+        .map(pr => ({
+          name: typeof pr.name === 'string' ? pr.name.trim() : '',
+          description: typeof pr.description === 'string' ? pr.description : ''
+        }))
+        .filter(pr => pr.name !== '')
+    : []
+
+  let provider = typeof src.provider === 'string' ? src.provider.trim() : ''
+  if (provider === 'auto') provider = ''
+
+  const out: DelegationConfig = {
+    backend: typeof src.backend === 'string' && src.backend.trim() ? src.backend.trim() : 'default',
+    model: typeof src.model === 'string' ? src.model : '',
+    provider,
+    base_url: typeof src.base_url === 'string' ? src.base_url : '',
+    api_mode: (typeof src.api_mode === 'string' ? src.api_mode : '') as DelegationConfig['api_mode'],
+    reasoning_effort: (src.reasoning_effort === false
+      ? 'none'
+      : typeof src.reasoning_effort === 'string'
+        ? src.reasoning_effort
+        : '') as ReasoningEffortValue,
+    fallback_providers: Array.isArray(src.fallback_providers)
+      ? (stripSecrets(src.fallback_providers) as DelegationConfig['fallback_providers'])
+      : null,
+    max_concurrent_children: typeof src.max_concurrent_children === 'number' ? src.max_concurrent_children : undefined,
+    max_iterations: typeof src.max_iterations === 'number' ? src.max_iterations : undefined,
+    max_spawn_depth: typeof src.max_spawn_depth === 'number' ? src.max_spawn_depth : undefined,
+    child_timeout_seconds: typeof src.child_timeout_seconds === 'number' ? src.child_timeout_seconds : undefined,
+    max_summary_chars: typeof src.max_summary_chars === 'number' ? src.max_summary_chars : undefined,
+    inherit_mcp_toolsets: typeof src.inherit_mcp_toolsets === 'boolean' ? src.inherit_mcp_toolsets : undefined,
+    backends: {
+      ...deepClone(rawBackends),
+      model_map: {
+        default: typeof rawModelMap.default === 'string' ? rawModelMap.default : '',
+        active_preset: typeof rawModelMap.active_preset === 'string' ? rawModelMap.active_preset : '',
+        options,
+        presets
+      },
+      profile_routes: {
+        default: typeof rawProfileRoutes.default === 'string' ? rawProfileRoutes.default : '',
+        profiles
+      }
+    }
+  }
+  return out
+}
+
+export function normalizeMoaFanout(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const v = raw.trim()
+    if (v === 'user_turn' || v === 'per_iteration') return v
+    const m = /^every_n:(\d+)$/.exec(v)
+    if (m) {
+      const n = Number(m[1])
+      if (n <= 1) return 'per_iteration'
+      return `every_n:${n}`
+    }
+    return 'user_turn'
+  }
+  if (isPlainObject(raw)) {
+    const mode = typeof raw.mode === 'string' ? raw.mode.trim() : 'user_turn'
+    if (mode === 'per_iteration') return 'per_iteration'
+    if (mode === 'every_n') {
+      const n = typeof raw.n === 'number' ? Math.trunc(raw.n) : 2
+      return n <= 1 ? 'per_iteration' : `every_n:${n}`
+    }
+  }
+  return 'user_turn'
+}
+
+export function defaultMoaPreset(): MoaPreset {
+  return {
+    enabled: true,
+    reference_models: [{ provider: 'openai-codex', model: 'gpt-6.1-sol', reasoning_effort: 'high', enabled: true }],
+    aggregator: { provider: 'google-ai-ultra', model: 'gemini-4-carbon', reasoning_effort: 'high' },
+    reference_temperature: null,
+    aggregator_temperature: null,
+    reference_timeout: null,
+    degraded_reference_policy: 'loud',
+    fanout: 'user_turn'
+  }
+}
+
+export function normalizeMoa(raw: unknown): MoaConfig {
+  const src = isPlainObject(raw) ? stripSecrets(raw) : {}
+  const presets: Record<string, MoaPreset> = {}
+  if (isPlainObject(src.presets)) {
+    for (const [k, v] of Object.entries(src.presets)) {
+      if (!isPlainObject(v)) continue
+      const refs = Array.isArray(v.reference_models)
+        ? v.reference_models.filter(isPlainObject).map(r => ({
+            provider: typeof r.provider === 'string' ? r.provider.trim() : '',
+            model: typeof r.model === 'string' ? r.model.trim() : '',
+            reasoning_effort: (r.reasoning_effort === false
+              ? 'none'
+              : typeof r.reasoning_effort === 'string'
+                ? r.reasoning_effort
+                : '') as ReasoningEffortValue,
+            enabled: r.enabled !== false
+          }))
+        : []
+      const rawAgg = isPlainObject(v.aggregator) ? v.aggregator : {}
+      presets[k] = {
+        enabled: v.enabled !== false,
+        reference_models: refs,
+        aggregator: {
+          provider: typeof rawAgg.provider === 'string' ? rawAgg.provider.trim() : '',
+          model: typeof rawAgg.model === 'string' ? rawAgg.model.trim() : '',
+          reasoning_effort: (rawAgg.reasoning_effort === false
+            ? 'none'
+            : typeof rawAgg.reasoning_effort === 'string'
+              ? rawAgg.reasoning_effort
+              : '') as ReasoningEffortValue
+        },
+        reference_temperature:
+          typeof v.reference_temperature === 'number' && Number.isFinite(v.reference_temperature)
+            ? v.reference_temperature
+            : null,
+        aggregator_temperature:
+          typeof v.aggregator_temperature === 'number' && Number.isFinite(v.aggregator_temperature)
+            ? v.aggregator_temperature
+            : null,
+        reference_timeout:
+          typeof v.reference_timeout === 'number' && Number.isFinite(v.reference_timeout) && v.reference_timeout > 0
+            ? v.reference_timeout
+            : null,
+        degraded_reference_policy: v.degraded_reference_policy === 'silent' ? 'silent' : 'loud',
+        fanout: normalizeMoaFanout(v.fanout)
+      }
+    }
+  }
+
+  if (Object.keys(presets).length === 0) {
+    // Construct default from top-level flattened fields if present
+    const refs = Array.isArray(src.reference_models)
+      ? src.reference_models.filter(isPlainObject).map(r => ({
+          provider: typeof r.provider === 'string' ? r.provider.trim() : '',
+          model: typeof r.model === 'string' ? r.model.trim() : '',
+          reasoning_effort: (typeof r.reasoning_effort === 'string' ? r.reasoning_effort : '') as ReasoningEffortValue,
+          enabled: r.enabled !== false
+        }))
+      : defaultMoaPreset().reference_models
+    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : {}
+    presets.default = {
+      enabled: src.enabled !== false,
+      reference_models: refs,
+      aggregator: {
+        provider: typeof rawAgg.provider === 'string' && rawAgg.provider ? rawAgg.provider : 'google-ai-ultra',
+        model: typeof rawAgg.model === 'string' && rawAgg.model ? rawAgg.model : 'gemini-4-carbon',
+        reasoning_effort: (typeof rawAgg.reasoning_effort === 'string' ? rawAgg.reasoning_effort : 'high') as ReasoningEffortValue
+      },
+      reference_temperature:
+        typeof src.reference_temperature === 'number' ? src.reference_temperature : null,
+      aggregator_temperature:
+        typeof src.aggregator_temperature === 'number' ? src.aggregator_temperature : null,
+      reference_timeout: typeof src.reference_timeout === 'number' ? src.reference_timeout : null,
+      degraded_reference_policy: src.degraded_reference_policy === 'silent' ? 'silent' : 'loud',
+      fanout: normalizeMoaFanout(src.fanout)
+    }
+  }
+
+  const presetNames = Object.keys(presets)
+  const defaultPreset =
+    typeof src.default_preset === 'string' && presetNames.includes(src.default_preset)
+      ? src.default_preset
+      : presetNames[0]
+  const activePreset =
+    typeof src.active_preset === 'string' && presetNames.includes(src.active_preset) ? src.active_preset : ''
+
+  let privacyFilter: '' | 'display' | 'full' = ''
+  if (src.privacy_filter === true || src.privacy_filter === 'full') privacyFilter = 'full'
+  else if (src.privacy_filter === 'display') privacyFilter = 'display'
+
+  return {
+    default_preset: defaultPreset,
+    active_preset: activePreset,
+    privacy_filter: privacyFilter,
+    ...(typeof src.save_traces === 'boolean' ? { save_traces: src.save_traces } : {}),
+    ...(typeof src.trace_dir === 'string' ? { trace_dir: src.trace_dir } : {}),
+    presets
+  }
+}
+
+export function sanitizeProviderStubs(raw: unknown): ModelMatrixPack['providers'] {
+  if (!isPlainObject(raw)) return {}
+  const out: NonNullable<ModelMatrixPack['providers']> = {}
+  for (const [slug, val] of Object.entries(raw)) {
+    if (!isPlainObject(val)) continue
+    const stub: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(val)) {
+      if (ALLOWED_PROVIDER_STUB_KEYS.has(k)) {
+        stub[k] = stripSecrets(v)
+      }
+    }
+    out[slug] = stub
+  }
+  return out
+}
+
+export function normalizePack(raw: unknown): ModelMatrixPack {
+  const src = isPlainObject(raw) ? stripSecrets(raw) : {}
+  const now = new Date().toISOString()
+  const rawScope = isPlainObject(src.scope) ? src.scope : {}
+  const rawMerge = isPlainObject(src.merge_mode) ? src.merge_mode : {}
+
+  const scope: PackScope = {
+    auxiliary: rawScope.auxiliary !== false,
+    delegation: rawScope.delegation !== false,
+    moa: rawScope.moa !== false,
+    model: Boolean(rawScope.model ?? false),
+    fallback_providers: Boolean(rawScope.fallback_providers ?? false),
+    providers: Boolean(rawScope.providers ?? false)
+  }
+
+  const pickMerge = (k: PlaneKey, fallback: MergeMode): MergeMode =>
+    rawMerge[k] === 'replace' || rawMerge[k] === 'patch' ? (rawMerge[k] as MergeMode) : fallback
+
+  const merge_mode: PackMergeMode = {
+    auxiliary: pickMerge('auxiliary', 'patch'),
+    delegation: pickMerge('delegation', 'replace'),
+    moa: pickMerge('moa', 'replace'),
+    model: pickMerge('model', 'patch'),
+    fallback_providers: pickMerge('fallback_providers', 'replace'),
+    providers: pickMerge('providers', 'patch')
+  }
+
+  const rawName = typeof src.name === 'string' && PACK_NAME_RE.test(src.name.trim()) ? src.name.trim() : 'new-pack'
+
+  const pack: ModelMatrixPack = {
+    version: 1,
+    name: rawName,
+    title: typeof src.title === 'string' && src.title.trim() ? src.title.trim() : rawName,
+    description: typeof src.description === 'string' ? src.description : '',
+    created_at: typeof src.created_at === 'string' && src.created_at ? src.created_at : now,
+    updated_at: typeof src.updated_at === 'string' && src.updated_at ? src.updated_at : now,
+    source_hint: typeof src.source_hint === 'string' ? src.source_hint : '',
+    scope,
+    merge_mode,
+    auxiliary: normalizeAuxiliary(src.auxiliary),
+    delegation: normalizeDelegation(src.delegation),
+    moa: normalizeMoa(src.moa)
+  }
+
+  if (scope.model && isPlainObject(src.model)) {
+    pack.model = stripSecrets(src.model) as ModelMatrixPack['model']
+  }
+  if (scope.fallback_providers && Array.isArray(src.fallback_providers)) {
+    pack.fallback_providers = stripSecrets(src.fallback_providers) as ModelMatrixPack['fallback_providers']
+  }
+  if (scope.providers && isPlainObject(src.providers)) {
+    pack.providers = sanitizeProviderStubs(src.providers)
+  }
+
+  return pack
+}
+
+export function createBlankPack(name = 'fleet-pack', title = 'New Model Matrix Pack'): ModelMatrixPack {
+  return normalizePack({
+    version: 1,
+    name,
+    title,
+    description: 'Modular Auxiliary, Delegation model_map, and MoA routing bundle.',
+    scope: defaultScope(),
+    merge_mode: defaultMergeMode(),
+    auxiliary: {},
+    delegation: { backend: 'default', backends: { model_map: { default: '', active_preset: '', options: [], presets: [] }, profile_routes: { default: '', profiles: [] } } },
+    moa: {}
+  })
+}
+
+export function capturePackFromConfig(
+  config: Record<string, unknown>,
+  opts: {
+    name: string
+    title?: string
+    description?: string
+    source_hint?: string
+    scope?: Partial<PackScope>
+  }
+): ModelMatrixPack {
+  const scope = { ...defaultScope(), ...opts.scope }
+  return normalizePack({
+    version: 1,
+    name: opts.name,
+    title: opts.title || opts.name,
+    description: opts.description || `Captured from ${opts.source_hint || 'live agent'}`,
+    source_hint: opts.source_hint || '',
+    scope,
+    merge_mode: defaultMergeMode(),
+    auxiliary: config.auxiliary,
+    delegation: config.delegation,
+    moa: config.moa,
+    model: scope.model ? config.model : undefined,
+    fallback_providers: scope.fallback_providers ? config.fallback_providers : undefined,
+    providers: scope.providers ? config.providers : undefined
+  })
+}
+
+export function summarizePack(pack: ModelMatrixPack): PackSummary {
+  const auxCount = Object.entries(pack.auxiliary).filter(([k, v]) => {
+    if (AUX_GLOBAL_KEYS.has(k) || !isPlainObject(v)) return false
+    return v.provider && v.provider !== 'auto'
+  }).length
+  const routesCount = pack.delegation.backends?.model_map?.options?.length ?? 0
+  const moaCount = Object.keys(pack.moa.presets ?? {}).length
+  return {
+    name: pack.name,
+    title: pack.title,
+    description: pack.description,
+    updated_at: pack.updated_at,
+    source_hint: pack.source_hint,
+    scope: pack.scope,
+    aux_configured_count: auxCount,
+    routes_count: routesCount,
+    moa_presets_count: moaCount
+  }
+}
+
+export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
+  const issues: ValidationIssue[] = []
+  if (!PACK_NAME_RE.test(pack.name) || pack.name.includes('..')) {
+    issues.push({
+      severity: 'error',
+      path: 'name',
+      code: 'invalid_pack_name',
+      message: 'Pack name must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ without "..".'
+    })
+  }
+
+  if (pack.scope.auxiliary) {
+    if (
+      typeof pack.auxiliary.transient_retries !== 'number' ||
+      pack.auxiliary.transient_retries < 0 ||
+      pack.auxiliary.transient_retries > 6
+    ) {
+      issues.push({
+        severity: 'error',
+        path: 'auxiliary.transient_retries',
+        code: 'invalid_transient_retries',
+        message: 'transient_retries must be an integer between 0 and 6.'
+      })
+    }
+    for (const [key, val] of Object.entries(pack.auxiliary)) {
+      if (AUX_GLOBAL_KEYS.has(key) || !isPlainObject(val)) continue
+      const slot = val as AuxSlotConfig
+      if ((key === 'moa_reference' || key === 'moa_aggregator') && slot.reasoning_effort) {
+        issues.push({
+          severity: 'error',
+          path: `auxiliary.${key}.reasoning_effort`,
+          code: 'moa_slot_effort_forbidden',
+          message: `auxiliary.${key} cannot set reasoning_effort; configure effort per MoA preset instead.`
+        })
+      }
+      if (slot.provider && slot.provider !== 'auto') {
+        issues.push(
+          ...validateThinkingEffort(slot.provider, slot.model || '', slot.reasoning_effort, `auxiliary.${key}.reasoning_effort`)
+        )
+      }
+    }
+  }
+
+  if (pack.scope.delegation) {
+    const mm = pack.delegation.backends?.model_map
+    if (mm) {
+      if (mm.presets !== undefined && !Array.isArray(mm.presets)) {
+        issues.push({
+          severity: 'error',
+          path: 'delegation.backends.model_map.presets',
+          code: 'invalid_delegation_presets',
+          message: 'delegation.backends.model_map.presets must be a list.'
+        })
+      }
+      if (!Array.isArray(mm.options)) {
+        issues.push({
+          severity: 'error',
+          path: 'delegation.backends.model_map.options',
+          code: 'invalid_delegation_options',
+          message: 'delegation.backends.model_map.options must be a list.'
+        })
+      } else {
+        const seen = new Set<string>()
+        for (let i = 0; i < mm.options.length; i += 1) {
+          const opt = mm.options[i]
+          const p = `delegation.backends.model_map.options[${i}]`
+          if (!ROUTE_NAME_RE.test(opt.name)) {
+            issues.push({ severity: 'error', path: `${p}.name`, code: 'invalid_route_name', message: `Invalid route name "${opt.name}".` })
+          }
+          if (seen.has(opt.name)) {
+            issues.push({ severity: 'error', path: `${p}.name`, code: 'duplicate_route_name', message: `Duplicate route name "${opt.name}".` })
+          }
+          seen.add(opt.name)
+          if (!opt.description.trim()) {
+            issues.push({ severity: 'error', path: `${p}.description`, code: 'missing_route_description', message: `Route "${opt.name || i}" requires a description.` })
+          }
+          if (!opt.model.trim()) {
+            issues.push({ severity: 'error', path: `${p}.model`, code: 'missing_route_model', message: `Route "${opt.name || i}" requires a model.` })
+          }
+          if (!opt.provider.trim() && !String(opt.base_url ?? '').trim()) {
+            issues.push({ severity: 'error', path: `${p}.provider`, code: 'missing_route_provider', message: `Route "${opt.name || i}" requires a provider or base_url.` })
+          }
+          issues.push(...validateThinkingEffort(opt.provider, opt.model, opt.reasoning_effort, `${p}.reasoning_effort`))
+        }
+        if (mm.default && !seen.has(mm.default)) {
+          issues.push({
+            severity: 'error',
+            path: 'delegation.backends.model_map.default',
+            code: 'unknown_default_route',
+            message: `Default route "${mm.default}" does not match any route in options.`
+          })
+        }
+      }
+    }
+  }
+
+  if (pack.scope.moa) {
+    if (!isPlainObject(pack.moa.presets)) {
+      issues.push({
+        severity: 'error',
+        path: 'moa.presets',
+        code: 'invalid_moa_presets',
+        message: 'moa.presets must be a mapping/dict of preset objects.'
+      })
+    } else {
+      const presetNames = Object.keys(pack.moa.presets)
+      if (presetNames.length === 0) {
+        issues.push({ severity: 'error', path: 'moa.presets', code: 'empty_moa_presets', message: 'At least one MoA preset is required.' })
+      }
+      if (!presetNames.includes(pack.moa.default_preset)) {
+        issues.push({
+          severity: 'error',
+          path: 'moa.default_preset',
+          code: 'unknown_moa_default_preset',
+          message: `default_preset "${pack.moa.default_preset}" does not exist in moa.presets.`
+        })
+      }
+      for (const [pName, preset] of Object.entries(pack.moa.presets)) {
+        const basePath = `moa.presets.${pName}`
+        if (!isPlainObject(preset)) {
+          issues.push({ severity: 'error', path: basePath, code: 'invalid_moa_preset', message: `MoA preset "${pName}" must be an object.` })
+          continue
+        }
+        const fanout = preset.fanout ?? 'user_turn'
+        const validFanout =
+          fanout === 'user_turn' ||
+          fanout === 'per_iteration' ||
+          (/^every_n:\d+$/.test(fanout) && Number(fanout.slice(8)) >= 2)
+        if (!validFanout) {
+          issues.push({
+            severity: 'error',
+            path: `${basePath}.fanout`,
+            code: 'invalid_moa_fanout',
+            message: `Invalid fanout "${String(fanout)}" in "${pName}"; expected user_turn, per_iteration, or every_n:<N> (N >= 2).`
+          })
+        }
+        if (!Array.isArray(preset.reference_models) || !preset.reference_models.length) {
+          issues.push({ severity: 'error', path: `${basePath}.reference_models`, code: 'empty_moa_refs', message: `MoA preset "${pName}" needs at least 1 reference model.` })
+        } else {
+          preset.reference_models.forEach((ref, idx) => {
+            if (!isPlainObject(ref)) {
+              issues.push({ severity: 'error', path: `${basePath}.reference_models[${idx}]`, code: 'incomplete_moa_ref', message: `Reference model #${idx + 1} in "${pName}" must be an object.` })
+              return
+            }
+            if (String(ref.provider ?? '').trim().toLowerCase() === 'moa') {
+              issues.push({
+                severity: 'error',
+                path: `${basePath}.reference_models[${idx}].provider`,
+                code: 'recursive_moa_forbidden',
+                message: `Recursive MoA forbidden: reference model in "${pName}" cannot use provider "moa".`
+              })
+            }
+            if (!String(ref.provider ?? '').trim() || !String(ref.model ?? '').trim()) {
+              issues.push({
+                severity: 'error',
+                path: `${basePath}.reference_models[${idx}]`,
+                code: 'incomplete_moa_ref',
+                message: `Reference model #${idx + 1} in "${pName}" requires both provider and model.`
+              })
+            }
+            issues.push(...validateThinkingEffort(ref.provider, ref.model, ref.reasoning_effort, `${basePath}.reference_models[${idx}].reasoning_effort`))
+          })
+        }
+        if (!isPlainObject(preset.aggregator)) {
+          issues.push({ severity: 'error', path: `${basePath}.aggregator`, code: 'incomplete_moa_aggregator', message: `Aggregator in "${pName}" must be an object.` })
+        } else {
+          if (String(preset.aggregator.provider ?? '').trim().toLowerCase() === 'moa') {
+            issues.push({
+              severity: 'error',
+              path: `${basePath}.aggregator.provider`,
+              code: 'recursive_moa_forbidden',
+              message: `Recursive MoA forbidden: aggregator in "${pName}" cannot use provider "moa".`
+            })
+          }
+          if (!String(preset.aggregator.provider ?? '').trim() || !String(preset.aggregator.model ?? '').trim()) {
+            issues.push({
+              severity: 'error',
+              path: `${basePath}.aggregator`,
+              code: 'incomplete_moa_aggregator',
+              message: `Aggregator in "${pName}" requires both provider and model.`
+            })
+          }
+          issues.push(...validateThinkingEffort(preset.aggregator.provider, preset.aggregator.model, preset.aggregator.reasoning_effort, `${basePath}.aggregator.reasoning_effort`))
+        }
+      }
+    }
+  }
+
+  return issues
+}
+
+export function buildFlattenedMoaFields(moa: MoaConfig): Record<string, unknown> {
+  const def = moa.presets[moa.default_preset] ?? Object.values(moa.presets)[0]
+  if (!def) return {}
+  return {
+    enabled: def.enabled,
+    reference_models: deepClone(def.reference_models),
+    aggregator: deepClone(def.aggregator),
+    reference_temperature: def.reference_temperature ?? null,
+    aggregator_temperature: def.aggregator_temperature ?? null,
+    reference_timeout: def.reference_timeout ?? null,
+    degraded_reference_policy: def.degraded_reference_policy ?? 'loud',
+    fanout: def.fanout ?? 'user_turn'
+  }
+}
+
+function stableEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== typeof b || a === null || b === null) return false
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, idx) => stableEquals(item, b[idx]))
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const ka = Object.keys(a).sort()
+    const kb = Object.keys(b).sort()
+    return ka.length === kb.length && ka.every((k, i) => k === kb[i] && stableEquals(a[k], b[k]))
+  }
+  return false
+}
+
+function redactDisplayValue(value: unknown): unknown {
+  return stripSecrets(value)
+}
+
+export function computeTargetPackView(
+  pack: ModelMatrixPack,
+  opts?: { skipPlanes?: Partial<Record<PlaneKey, boolean>>; keepDefaultDelegation?: boolean; providerRemap?: Record<string, string> }
+): { pack: ModelMatrixPack; effectiveScope: PackScope } {
+  const cloned = deepClone(pack)
+  const effectiveScope: PackScope = { ...cloned.scope }
+  if (opts?.skipPlanes) {
+    for (const [k, v] of Object.entries(opts.skipPlanes)) {
+      if (v) effectiveScope[k as PlaneKey] = false
+    }
+  }
+  if (opts?.keepDefaultDelegation && effectiveScope.delegation) {
+    cloned.delegation.backend = 'default'
+  }
+  const remap = opts?.providerRemap
+  if (remap && Object.keys(remap).length > 0) {
+    const remapProvider = (p: string | undefined) => (p && remap[p] ? remap[p] : p ?? '')
+    for (const [k, val] of Object.entries(cloned.auxiliary)) {
+      if (!AUX_GLOBAL_KEYS.has(k) && isPlainObject(val) && typeof val.provider === 'string') {
+        val.provider = remapProvider(val.provider)
+      }
+    }
+    if (cloned.delegation.provider) cloned.delegation.provider = remapProvider(cloned.delegation.provider)
+    for (const opt of cloned.delegation.backends?.model_map?.options ?? []) {
+      opt.provider = remapProvider(opt.provider)
+    }
+    for (const preset of Object.values(cloned.moa.presets)) {
+      for (const ref of preset.reference_models) {
+        ref.provider = remapProvider(ref.provider)
+      }
+      preset.aggregator.provider = remapProvider(preset.aggregator.provider)
+    }
+  }
+  return { pack: cloned, effectiveScope }
+}
+
+export function buildStructuralDiff(
+  currentConfig: Record<string, unknown>,
+  pack: ModelMatrixPack,
+  effectiveScope: PackScope = pack.scope
+): StructuralDiff {
+  const added: DiffItem[] = []
+  const changed: DiffItem[] = []
+  const removed: DiffItem[] = []
+  let unchanged = 0
+
+  const compareSlot = (plane: PlaneKey, path: string, before: unknown, after: unknown) => {
+    const bClean = redactDisplayValue(before)
+    const aClean = redactDisplayValue(after)
+    if (before === undefined && after !== undefined) {
+      added.push({ plane, path, kind: 'added', before: undefined, after: aClean })
+    } else if (before !== undefined && after === undefined) {
+      removed.push({ plane, path, kind: 'removed', before: bClean, after: undefined })
+    } else if (!stableEquals(bClean, aClean)) {
+      changed.push({ plane, path, kind: 'changed', before: bClean, after: aClean })
+    } else {
+      unchanged += 1
+    }
+  }
+
+  // Plane A: auxiliary
+  if (effectiveScope.auxiliary) {
+    const curAux = normalizeAuxiliary(currentConfig.auxiliary)
+    for (const k of AUX_GLOBAL_KEYS) {
+      compareSlot('auxiliary', `auxiliary.${k}`, curAux[k], pack.auxiliary[k])
+    }
+    const allSlots = new Set([
+      ...Object.keys(curAux).filter(k => !AUX_GLOBAL_KEYS.has(k) && isPlainObject(curAux[k])),
+      ...Object.keys(pack.auxiliary).filter(k => !AUX_GLOBAL_KEYS.has(k) && isPlainObject(pack.auxiliary[k]))
+    ])
+    for (const slot of allSlots) {
+      const bSlot = isPlainObject(curAux[slot]) ? stripSecrets(curAux[slot]) : undefined
+      const aSlot = isPlainObject(pack.auxiliary[slot]) ? stripSecrets(pack.auxiliary[slot]) : undefined
+      if (pack.merge_mode.auxiliary === 'patch' && aSlot === undefined) {
+        unchanged += 1
+        continue
+      }
+      // Compare key fields rather than noise if equivalent
+      const bSummary = bSlot ? { provider: bSlot.provider, model: bSlot.model, reasoning_effort: bSlot.reasoning_effort ?? '' } : undefined
+      const aSummary = aSlot ? { provider: aSlot.provider, model: aSlot.model, reasoning_effort: aSlot.reasoning_effort ?? '' } : undefined
+      if (!stableEquals(bSummary, aSummary) || !stableEquals(bSlot, aSlot)) {
+        compareSlot('auxiliary', `auxiliary.${slot}`, bSlot, aSlot)
+      } else {
+        unchanged += 1
+      }
+    }
+  }
+
+  // Plane B: delegation
+  if (effectiveScope.delegation) {
+    const curDel = normalizeDelegation(currentConfig.delegation)
+    compareSlot('delegation', 'delegation.backend', curDel.backend, pack.delegation.backend)
+    if (pack.delegation.backend === 'default' || curDel.backend === 'default') {
+      compareSlot('delegation', 'delegation.provider', curDel.provider ?? '', pack.delegation.provider ?? '')
+      compareSlot('delegation', 'delegation.model', curDel.model ?? '', pack.delegation.model ?? '')
+    }
+    const curMM = curDel.backends?.model_map
+    const packMM = pack.delegation.backends?.model_map
+    if (packMM) {
+      compareSlot('delegation', 'delegation.backends.model_map.default', curMM?.default ?? '', packMM.default)
+      compareSlot('delegation', 'delegation.backends.model_map.active_preset', curMM?.active_preset ?? '', packMM.active_preset)
+      const curByName = new Map((curMM?.options ?? []).map(o => [o.name, o]))
+      const packByName = new Map(packMM.options.map(o => [o.name, o]))
+      for (const [name, opt] of packByName) {
+        const prev = curByName.get(name)
+        compareSlot('delegation', `delegation.model_map.options.${name}`, prev, opt)
+      }
+      if (pack.merge_mode.delegation === 'replace') {
+        for (const [name, prev] of curByName) {
+          if (!packByName.has(name)) {
+            compareSlot('delegation', `delegation.model_map.options.${name}`, prev, undefined)
+          }
+        }
+      }
+      if (!stableEquals(curMM?.presets ?? [], packMM.presets)) {
+        compareSlot('delegation', 'delegation.model_map.presets', curMM?.presets ?? [], packMM.presets)
+      }
+    }
+    const curPR = curDel.backends?.profile_routes
+    const packPR = pack.delegation.backends?.profile_routes
+    if (packPR && !stableEquals(curPR, packPR)) {
+      compareSlot('delegation', 'delegation.profile_routes', curPR, packPR)
+    }
+  }
+
+  // Plane C: moa
+  if (effectiveScope.moa) {
+    const rawCurMoa = isPlainObject(currentConfig.moa) ? currentConfig.moa : {}
+    const curMoa = normalizeMoa(rawCurMoa)
+    compareSlot('moa', 'moa.default_preset', curMoa.default_preset, pack.moa.default_preset)
+    compareSlot('moa', 'moa.active_preset', curMoa.active_preset, pack.moa.active_preset)
+    compareSlot('moa', 'moa.privacy_filter', curMoa.privacy_filter, pack.moa.privacy_filter)
+    const rawPresets = isPlainObject(rawCurMoa.presets) ? rawCurMoa.presets : curMoa.presets
+    for (const [name, preset] of Object.entries(pack.moa.presets)) {
+      compareSlot('moa', `moa.presets.${name}`, rawPresets[name], preset)
+    }
+    if (pack.merge_mode.moa === 'replace') {
+      for (const name of Object.keys(rawPresets)) {
+        if (!(name in pack.moa.presets)) {
+          compareSlot('moa', `moa.presets.${name}`, rawPresets[name], undefined)
+        }
+      }
+    }
+  }
+
+  // Opt-in planes
+  if (effectiveScope.model && pack.model) {
+    compareSlot('model', 'model', stripSecrets(currentConfig.model), stripSecrets(pack.model))
+  }
+  if (effectiveScope.fallback_providers && pack.fallback_providers) {
+    compareSlot('fallback_providers', 'fallback_providers', stripSecrets(currentConfig.fallback_providers), stripSecrets(pack.fallback_providers))
+  }
+  if (effectiveScope.providers && pack.providers) {
+    compareSlot('providers', 'providers', sanitizeProviderStubs(currentConfig.providers), sanitizeProviderStubs(pack.providers))
+  }
+
+  const by_plane: StructuralDiff['by_plane'] = {
+    auxiliary: { added: 0, changed: 0, removed: 0 },
+    delegation: { added: 0, changed: 0, removed: 0 },
+    moa: { added: 0, changed: 0, removed: 0 },
+    model: { added: 0, changed: 0, removed: 0 },
+    fallback_providers: { added: 0, changed: 0, removed: 0 },
+    providers: { added: 0, changed: 0, removed: 0 }
+  }
+  for (const item of added) by_plane[item.plane].added += 1
+  for (const item of changed) by_plane[item.plane].changed += 1
+  for (const item of removed) by_plane[item.plane].removed += 1
+
+  return {
+    added,
+    changed,
+    removed,
+    unchanged_count: unchanged,
+    total_changes: added.length + changed.length + removed.length,
+    by_plane
+  }
+}
+
+export function collectPackProviders(pack: ModelMatrixPack, scope: PackScope = pack.scope): string[] {
+  const providers = new Set<string>()
+  const add = (p: unknown) => {
+    if (typeof p === 'string') {
+      const s = p.trim()
+      if (s && s !== 'auto' && s !== 'moa') providers.add(s)
+    }
+  }
+  if (scope.auxiliary) {
+    for (const [k, v] of Object.entries(pack.auxiliary)) {
+      if (!AUX_GLOBAL_KEYS.has(k) && isPlainObject(v)) {
+        add(v.provider)
+      }
+    }
+  }
+  if (scope.delegation) {
+    if (pack.delegation.backend === 'default') add(pack.delegation.provider)
+    for (const opt of pack.delegation.backends?.model_map?.options ?? []) {
+      add(opt.provider)
+    }
+  }
+  if (scope.moa) {
+    for (const preset of Object.values(pack.moa.presets)) {
+      if (!preset.enabled) continue
+      for (const ref of preset.reference_models) {
+        if (ref.enabled !== false) add(ref.provider)
+      }
+      add(preset.aggregator.provider)
+    }
+  }
+  if (scope.model && pack.model) add(pack.model.provider)
+  return [...providers]
+}
+
+// Lightweight deterministic YAML emitter + JSON/YAML parser (zero external npm deps)
+function yamlScalar(v: unknown): string {
+  if (v === null || v === undefined) return 'null'
+  if (typeof v === 'boolean' || typeof v === 'number') return String(v)
+  const s = String(v)
+  if (s === '') return '""'
+  if (/^[a-zA-Z0-9_./-]+$/.test(s) && s !== 'true' && s !== 'false' && s !== 'null' && Number.isNaN(Number(s))) {
+    return s
+  }
+  return JSON.stringify(s)
+}
+
+function toYamlLines(value: unknown, indent = 0): string[] {
+  const pad = '  '.repeat(indent)
+  if (Array.isArray(value)) {
+    if (value.length === 0) return [`${pad}[]`]
+    const lines: string[] = []
+    for (const item of value) {
+      if (isPlainObject(item) || Array.isArray(item)) {
+        const sub = toYamlLines(item, indent + 1)
+        if (sub.length > 0) {
+          lines.push(`${pad}- ${sub[0].trimStart()}`)
+          lines.push(...sub.slice(1))
+        } else {
+          lines.push(`${pad}- {}`)
+        }
+      } else {
+        lines.push(`${pad}- ${yamlScalar(item)}`)
+      }
+    }
+    return lines
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value).filter(([, v]) => v !== undefined)
+    if (entries.length === 0) return [`${pad}{}`]
+    const lines: string[] = []
+    for (const [k, v] of entries) {
+      const keyStr = /^[a-zA-Z0-9_.-]+$/.test(k) ? k : JSON.stringify(k)
+      if (Array.isArray(v)) {
+        if (v.length === 0) {
+          lines.push(`${pad}${keyStr}: []`)
+        } else {
+          lines.push(`${pad}${keyStr}:`)
+          lines.push(...toYamlLines(v, indent + 1))
+        }
+      } else if (isPlainObject(v)) {
+        if (Object.keys(v).length === 0) {
+          lines.push(`${pad}${keyStr}: {}`)
+        } else {
+          lines.push(`${pad}${keyStr}:`)
+          lines.push(...toYamlLines(v, indent + 1))
+        }
+      } else {
+        lines.push(`${pad}${keyStr}: ${yamlScalar(v)}`)
+      }
+    }
+    return lines
+  }
+  return [`${pad}${yamlScalar(value)}`]
+}
+
+export function serializePack(pack: ModelMatrixPack, format: 'yaml' | 'json'): string {
+  const clean = stripSecrets(pack)
+  if (format === 'json') {
+    return JSON.stringify(clean, null, 2)
+  }
+  return toYamlLines(clean, 0).join('\n') + '\n'
+}
+
+function parseYamlScalar(raw: string): unknown {
+  const s = raw.trim()
+  if (s === '' || s === 'null' || s === '~') return null
+  if (s === 'true') return true
+  if (s === 'false') return false
+  if (s === '[]') return []
+  if (s === '{}') return {}
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    if (s.startsWith('"')) {
+      try {
+        return JSON.parse(s)
+      } catch {
+        return s.slice(1, -1)
+      }
+    }
+    return s.slice(1, -1).replace(/''/g, "'")
+  }
+  if (/^-?\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s)
+    if (Number.isFinite(n)) return n
+  }
+  return s
+}
+
+function parseSimpleYaml(text: string): unknown {
+  const rawLines = text
+    .split(/\r?\n/)
+    .map(l => {
+      // Strip trailing comments outside quotes
+      let inSingle = false
+      let inDouble = false
+      for (let i = 0; i < l.length; i += 1) {
+        const ch = l[i]
+        if (ch === "'" && !inDouble) inSingle = !inSingle
+        else if (ch === '"' && !inSingle && l[i - 1] !== '\\') inDouble = !inDouble
+        else if (ch === '#' && !inSingle && !inDouble && (i === 0 || l[i - 1] === ' ')) {
+          return l.slice(0, i)
+        }
+      }
+      return l
+    })
+    .filter(l => l.trim().length > 0)
+
+  if (rawLines.length === 0) return {}
+
+  interface LineNode {
+    indent: number
+    text: string
+  }
+  const lines: LineNode[] = rawLines.map(l => ({
+    indent: l.length - l.trimStart().length,
+    text: l.trim()
+  }))
+
+  let idx = 0
+
+  const parseBlock = (minIndent: number): unknown => {
+    if (idx >= lines.length) return {}
+    if (lines[idx].text.startsWith('- ') || lines[idx].text === '-') {
+      const arr: unknown[] = []
+      const listIndent = lines[idx].indent
+      while (idx < lines.length && lines[idx].indent === listIndent && (lines[idx].text.startsWith('- ') || lines[idx].text === '-')) {
+        const rest = lines[idx].text.slice(1).trim()
+        idx += 1
+        if (!rest) {
+          arr.push(parseBlock(listIndent + 1))
+        } else {
+          const colon = findKeyColon(rest)
+          if (colon > 0) {
+            const k = unquoteKey(rest.slice(0, colon))
+            const vPart = rest.slice(colon + 1).trim()
+            const obj: Record<string, unknown> = {}
+            obj[k] = vPart ? parseYamlScalar(vPart) : parseBlock(listIndent + 2)
+            if (idx < lines.length && lines[idx].indent > listIndent && !lines[idx].text.startsWith('- ')) {
+              const tail = parseBlock(lines[idx].indent)
+              if (isPlainObject(tail)) Object.assign(obj, tail)
+            }
+            arr.push(obj)
+          } else {
+            arr.push(parseYamlScalar(rest))
+          }
+        }
+      }
+      return arr
+    }
+
+    const obj: Record<string, unknown> = {}
+    const objIndent = lines[idx].indent
+    if (objIndent < minIndent) return {}
+    while (idx < lines.length && lines[idx].indent === objIndent && !lines[idx].text.startsWith('- ')) {
+      const lineText = lines[idx].text
+      const colon = findKeyColon(lineText)
+      if (colon <= 0) {
+        idx += 1
+        continue
+      }
+      const k = unquoteKey(lineText.slice(0, colon))
+      const vPart = lineText.slice(colon + 1).trim()
+      idx += 1
+      if (vPart) {
+        obj[k] = parseYamlScalar(vPart)
+      } else if (idx < lines.length && lines[idx].indent > objIndent) {
+        obj[k] = parseBlock(objIndent + 1)
+      } else if (idx < lines.length && lines[idx].indent === objIndent && (lines[idx].text.startsWith('- ') || lines[idx].text === '-')) {
+        obj[k] = parseBlock(objIndent)
+      } else {
+        obj[k] = {}
+      }
+    }
+    return obj
+  }
+
+  const findKeyColon = (s: string): number => {
+    let inSingle = false
+    let inDouble = false
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i]
+      if (ch === "'" && !inDouble) inSingle = !inSingle
+      else if (ch === '"' && !inSingle && s[i - 1] !== '\\') inDouble = !inDouble
+      else if (ch === ':' && !inSingle && !inDouble && (i + 1 === s.length || s[i + 1] === ' ')) {
+        return i
+      }
+    }
+    return -1
+  }
+
+  const unquoteKey = (k: string): string => {
+    const t = k.trim()
+    if (t.startsWith('"') && t.endsWith('"')) {
+      try {
+        return String(JSON.parse(t))
+      } catch {
+        return t.slice(1, -1)
+      }
+    }
+    if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1)
+    return t
+  }
+
+  return parseBlock(0)
+}
+
+export function parsePackText(rawText: string): ModelMatrixPack {
+  const trimmed = rawText.trim()
+  let parsed: unknown
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    parsed = JSON.parse(trimmed)
+  } else {
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      parsed = parseSimpleYaml(trimmed)
+    }
+  }
+  return normalizePack(parsed)
+}

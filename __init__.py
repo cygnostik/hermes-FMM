@@ -1,0 +1,858 @@
+"""Hermes plugin entrypoint for fleet-model-matrix."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shlex
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping
+
+_PLUGIN_ROOT = Path(__file__).resolve().parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+from core import storage, writer
+from core.schema import SCOPE_KEYS, capture_pack_from_config, strip_secrets
+
+if TYPE_CHECKING:
+    from hermes_cli.plugins import PluginContext
+
+try:
+    import hermes_cli.config as _hermes_config
+except ImportError:
+    _hermes_config = None  # type: ignore[assignment]
+
+PLUGIN_ID = "fleet-model-matrix"
+PLUGIN_VERSION = "1.0.0"
+NON_INTERACTIVE_REFUSAL = (
+    "Refusing interactive prompt in non-interactive mode; pass --yes."
+)
+
+
+def _json_safe(obj: Any) -> Any:
+    """Recursively sanitize *obj* so json.dumps(..., allow_nan=False) always succeeds."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return str(obj)
+
+
+def _emit_json(payload: Any) -> None:
+    print(json.dumps(_json_safe(payload), indent=2, ensure_ascii=False, allow_nan=False))
+
+
+def _resolve_base_dir(ctx: Any) -> Path | None:
+    state = getattr(ctx, "state", None)
+    data_dir = getattr(state, "data_dir", None)
+    if data_dir is None:
+        data_dir = getattr(ctx, "data_dir", None)
+    if data_dir is not None:
+        return Path(data_dir)
+    return None
+
+
+def _get_profile_name(ctx: Any) -> str:
+    state = getattr(ctx, "state", None)
+    prof = getattr(ctx, "profile_name", None) or getattr(state, "profile_name", None)
+    return str(prof or "default").strip() or "default"
+
+
+def _get_max_snapshots(ctx: Any) -> int:
+    getter = getattr(ctx, "get_config", None)
+    if callable(getter):
+        try:
+            val = getter("max_snapshots_per_profile", 25)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        except Exception:
+            pass
+    return 25
+
+
+def _supports_file_tooling() -> bool:
+    if _hermes_config is None:
+        return False
+    fn = getattr(_hermes_config, "supports_file_tooling", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
+def _resolve_pack_from_params(
+    params: Mapping[str, Any], *, base_dir: Path | None = None
+) -> dict[str, Any]:
+    pack = params.get("pack")
+    if isinstance(pack, Mapping):
+        return dict(pack)
+    pack_name = params.get("pack_name") or params.get("name")
+    if isinstance(pack_name, str) and pack_name.strip():
+        return storage.get_pack(pack_name.strip(), base_dir=base_dir)
+    raise ValueError("Either 'pack' or 'pack_name' is required.")
+
+
+def _load_pack_by_name_or_file(
+    pack_ref: str, *, base_dir: Path | None = None
+) -> dict[str, Any]:
+    ref = str(pack_ref or "").strip()
+    if not ref:
+        raise ValueError("Pack name or file path is required.")
+    try:
+        return storage.get_pack(ref, base_dir=base_dir)
+    except (FileNotFoundError, ValueError):
+        candidate = Path(ref)
+        if candidate.is_file():
+            raw_text = candidate.read_text(encoding="utf-8")
+            loaded: Any = None
+            try:
+                import yaml  # type: ignore[import-untyped]
+
+                loaded = yaml.safe_load(raw_text)
+            except ImportError:
+                loaded = json.loads(raw_text)
+            if not isinstance(loaded, Mapping):
+                raise ValueError(f"Pack file '{ref}' must contain a mapping object.")
+            return strip_secrets(dict(loaded))
+        raise
+
+
+def _require_confirmation(
+    prompt_text: str, *, yes: bool, json_mode: bool
+) -> None:
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        if json_mode:
+            _emit_json(
+                {
+                    "ok": False,
+                    "code": "confirmation_required",
+                    "detail": NON_INTERACTIVE_REFUSAL,
+                }
+            )
+        else:
+            print(NON_INTERACTIVE_REFUSAL, file=sys.stderr)
+        raise SystemExit(1)
+
+    answer = input(f"{prompt_text} [y/N]: ").strip().lower()
+    if answer not in ("y", "yes"):
+        if json_mode:
+            _emit_json({"ok": False, "code": "aborted", "detail": "Aborted by user."})
+        else:
+            print("Aborted.", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _format_status_text(state: Mapping[str, Any], profile_name: str) -> str:
+    aux = state.get("auxiliary") if isinstance(state.get("auxiliary"), Mapping) else {}
+    non_auto_aux = [
+        f"{slot}={cfg.get('provider')}:{cfg.get('model')}"
+        for slot, cfg in aux.items()
+        if isinstance(cfg, Mapping)
+        and str(cfg.get("provider") or "auto").lower() != "auto"
+        and str(cfg.get("model") or "").strip()
+    ]
+    deleg = state.get("delegation") if isinstance(state.get("delegation"), Mapping) else {}
+    mm = (
+        deleg.get("backends", {}).get("model_map", {})
+        if isinstance(deleg.get("backends"), Mapping)
+        else {}
+    )
+    mm_routes = len(mm.get("options", [])) if isinstance(mm.get("options"), list) else 0
+    mm_presets = len(mm.get("presets", [])) if isinstance(mm.get("presets"), list) else 0
+    moa = state.get("moa") if isinstance(state.get("moa"), Mapping) else {}
+    moa_presets = moa.get("presets") if isinstance(moa.get("presets"), Mapping) else {}
+
+    lines = [
+        f"Fleet Model Matrix — profile '{profile_name}' (mtime={state.get('mtime', 0)})",
+        f"  Auxiliary overrides: {', '.join(non_auto_aux) if non_auto_aux else 'all auto'}",
+        (
+            f"  Delegation: backend={deleg.get('backend', 'default')}, "
+            f"model_map routes={mm_routes}, presets={mm_presets}, "
+            f"active_preset={mm.get('active_preset') or '(none)'}"
+        ),
+        (
+            f"  MoA: default={moa.get('default_preset') or '(none)'}, "
+            f"active={moa.get('active_preset') or '(none)'}, "
+            f"presets={len(moa_presets)}, privacy_filter={moa.get('privacy_filter') or 'off'}"
+        ),
+        f"  Advanced delegation active: {bool(state.get('advanced_delegation_active', False))}",
+    ]
+    if state.get("managed"):
+        lines.append("  Notice: profile config is managed by system policy.")
+    locked = state.get("locked_sections") or []
+    if locked:
+        lines.append(f"  Locked sections: {', '.join(str(x) for x in locked)}")
+    return "\n".join(lines)
+
+
+def register(ctx: PluginContext) -> None:
+    """Register Gateway RPCs, CLI tree, slash command, and bundled skill."""
+
+    # ------------------------------------------------------------------
+    # 1. Gateway JSON-RPC handlers (10 RPCs)
+    # ------------------------------------------------------------------
+    def handle_ping(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del params, session_id, kwargs
+        return _json_safe(
+            {
+                "ok": True,
+                "plugin": PLUGIN_ID,
+                "version": PLUGIN_VERSION,
+                "profile": _get_profile_name(ctx),
+                "supports_file_tooling": _supports_file_tooling(),
+                "isolation_ready": True,
+                "advanced_delegation_active": writer._is_advanced_delegation_active(),
+            }
+        )
+
+    def handle_inspect_profile(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del params, session_id, kwargs
+        try:
+            state = writer.inspect_profile_state()
+            return _json_safe({"ok": True, "profile": _get_profile_name(ctx), **state})
+        except Exception as exc:
+            return _json_safe(
+                {"ok": False, "code": "inspect_error", "detail": str(exc)}
+            )
+
+    def handle_preview_pack(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        try:
+            pack_obj = _resolve_pack_from_params(params, base_dir=base_dir)
+            merge_mode = params.get("merge_mode")
+            scope = params.get("scope")
+            res = writer.preview_pack_application(
+                pack_obj,
+                merge_mode=merge_mode if isinstance(merge_mode, Mapping) else None,
+                scope=scope if isinstance(scope, Mapping) else None,
+            )
+            return _json_safe(res)
+        except FileNotFoundError as exc:
+            return _json_safe({"ok": False, "code": "not_found", "detail": str(exc)})
+        except (ValueError, RuntimeError) as exc:
+            return _json_safe({"ok": False, "code": "preview_error", "detail": str(exc)})
+
+    def handle_apply_pack(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        try:
+            pack_obj = _resolve_pack_from_params(params, base_dir=base_dir)
+            merge_mode = params.get("merge_mode")
+            scope = params.get("scope")
+            res = writer.apply_pack_atomic(
+                pack_obj,
+                expected_mtime=params.get("expected_mtime"),
+                merge_mode=merge_mode if isinstance(merge_mode, Mapping) else None,
+                scope=scope if isinstance(scope, Mapping) else None,
+                dry_run=bool(params.get("dry_run", False)),
+                snapshot_label=str(params.get("snapshot_label") or ""),
+                profile_name=_get_profile_name(ctx),
+                max_snapshots=_get_max_snapshots(ctx),
+                base_dir=base_dir,
+            )
+            return _json_safe(res)
+        except FileNotFoundError as exc:
+            return _json_safe({"ok": False, "code": "not_found", "detail": str(exc)})
+        except (ValueError, RuntimeError) as exc:
+            return _json_safe({"ok": False, "code": "apply_error", "detail": str(exc)})
+
+    def handle_list_packs(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del params, session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        return _json_safe({"ok": True, "packs": storage.list_packs(base_dir=base_dir)})
+
+    def handle_get_pack(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        name = str(params.get("name") or params.get("pack_name") or "").strip()
+        if not name:
+            return _json_safe(
+                {
+                    "ok": False,
+                    "code": "invalid_params",
+                    "detail": "'name' is required.",
+                }
+            )
+        try:
+            pack = storage.get_pack(name, base_dir=base_dir)
+            return _json_safe({"ok": True, "pack": pack})
+        except FileNotFoundError as exc:
+            return _json_safe({"ok": False, "code": "not_found", "detail": str(exc)})
+        except ValueError as exc:
+            return _json_safe({"ok": False, "code": "invalid_params", "detail": str(exc)})
+
+    def handle_save_pack(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        pack = params.get("pack")
+        if not isinstance(pack, Mapping):
+            return _json_safe(
+                {
+                    "ok": False,
+                    "code": "invalid_params",
+                    "detail": "'pack' mapping is required.",
+                }
+            )
+        try:
+            saved = storage.save_pack(
+                pack,
+                overwrite=bool(params.get("overwrite", True)),
+                base_dir=base_dir,
+            )
+            return _json_safe({"ok": True, "pack": saved})
+        except (ValueError, FileExistsError) as exc:
+            return _json_safe({"ok": False, "code": "save_error", "detail": str(exc)})
+
+    def handle_delete_pack(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        name = str(params.get("name") or "").strip()
+        try:
+            deleted = storage.delete_pack(name, base_dir=base_dir)
+            return _json_safe({"ok": True, "deleted": deleted})
+        except ValueError as exc:
+            return _json_safe({"ok": False, "code": "invalid_params", "detail": str(exc)})
+
+    def handle_list_snapshots(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        prof = params.get("profile")
+        clean_prof = str(prof).strip() if isinstance(prof, str) and prof.strip() else None
+        snaps = storage.list_snapshots(profile=clean_prof, base_dir=base_dir)
+        return _json_safe({"ok": True, "snapshots": snaps})
+
+    def handle_rollback_snapshot(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        snapshot_id = str(params.get("snapshot_id") or "").strip()
+        try:
+            res = writer.rollback_from_snapshot(
+                snapshot_id,
+                expected_mtime=params.get("expected_mtime"),
+                base_dir=base_dir,
+            )
+            return _json_safe(res)
+        except FileNotFoundError as exc:
+            return _json_safe({"ok": False, "code": "not_found", "detail": str(exc)})
+        except (ValueError, RuntimeError) as exc:
+            return _json_safe({"ok": False, "code": "rollback_error", "detail": str(exc)})
+
+    ctx.register_rpc("ping", handle_ping)
+    ctx.register_rpc("inspect_profile", handle_inspect_profile)
+    ctx.register_rpc("preview_pack", handle_preview_pack)
+    ctx.register_rpc("apply_pack", handle_apply_pack)
+    ctx.register_rpc("list_packs", handle_list_packs)
+    ctx.register_rpc("get_pack", handle_get_pack)
+    ctx.register_rpc("save_pack", handle_save_pack)
+    ctx.register_rpc("delete_pack", handle_delete_pack)
+    ctx.register_rpc("list_snapshots", handle_list_snapshots)
+    ctx.register_rpc("rollback_snapshot", handle_rollback_snapshot)
+
+    # ------------------------------------------------------------------
+    # 2. Bundled Skill
+    # ------------------------------------------------------------------
+    skill_path = _PLUGIN_ROOT / "skills" / "fleet-model-sync" / "SKILL.md"
+    ctx.register_skill(
+        "fleet-model-sync",
+        skill_path,
+        description=(
+            "Inspect, diff, apply, and roll back Auxiliary, Delegation model_map, "
+            "and MoA packs across profiles and machines."
+        ),
+    )
+
+    # ------------------------------------------------------------------
+    # 3. CLI Command Tree
+    # ------------------------------------------------------------------
+    def _setup_cli(parser: argparse.ArgumentParser) -> None:
+        subparsers = parser.add_subparsers(dest="fmm_command")
+
+        # pack ...
+        pack_p = subparsers.add_parser("pack", help="Manage Model Matrix Packs")
+        pack_sub = pack_p.add_subparsers(dest="pack_action")
+
+        p_list = pack_sub.add_parser("list", help="List saved packs")
+        p_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        p_save = pack_sub.add_parser(
+            "save", help="Capture current profile routing into a secret-free pack"
+        )
+        p_save.add_argument("name", help="Pack name")
+        p_save.add_argument("--title", default="", help="Human-readable pack title")
+        p_save.add_argument("--description", default="", help="Pack description")
+        p_save.add_argument(
+            "--include-model",
+            action="store_true",
+            help="Opt in to capturing main model settings",
+        )
+        p_save.add_argument(
+            "--include-fallbacks",
+            action="store_true",
+            help="Opt in to capturing fallback_providers",
+        )
+        p_save.add_argument(
+            "--include-providers",
+            action="store_true",
+            help="Opt in to capturing non-secret provider stubs",
+        )
+        p_save.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        p_show = pack_sub.add_parser("show", help="Show a saved pack")
+        p_show.add_argument("name", help="Pack name")
+        p_show.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        p_export = pack_sub.add_parser("export", help="Export a saved pack")
+        p_export.add_argument("name", help="Pack name")
+        p_export.add_argument(
+            "--format", choices=["yaml", "json"], default="yaml", help="Output format"
+        )
+        p_export.add_argument("--output", default="", help="Write output to file path")
+
+        p_import = pack_sub.add_parser("import", help="Import a pack from YAML or JSON")
+        p_import.add_argument("file", help="Path to pack file")
+        p_import.add_argument("--name", default="", help="Override pack name")
+        p_import.add_argument(
+            "--overwrite", action="store_true", help="Overwrite existing pack"
+        )
+        p_import.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        p_delete = pack_sub.add_parser("delete", help="Delete a saved pack")
+        p_delete.add_argument("name", help="Pack name")
+        p_delete.add_argument("--yes", action="store_true", help="Confirm deletion")
+        p_delete.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        # diff ...
+        diff_p = subparsers.add_parser("diff", help="Preview structural diff for a pack")
+        diff_p.add_argument("pack", help="Saved pack name or YAML/JSON file path")
+        diff_p.add_argument(
+            "--mode",
+            choices=["patch", "replace"],
+            default="",
+            help="Override merge mode across enabled sections",
+        )
+        diff_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        # apply ...
+        apply_p = subparsers.add_parser(
+            "apply", help="Apply a Model Matrix Pack atomically"
+        )
+        apply_p.add_argument("pack", help="Saved pack name or YAML/JSON file path")
+        apply_p.add_argument(
+            "--mode",
+            choices=["patch", "replace"],
+            default="",
+            help="Override merge mode across enabled sections",
+        )
+        apply_p.add_argument(
+            "--dry-run", action="store_true", help="Preview without writing config.yaml"
+        )
+        apply_p.add_argument("--yes", action="store_true", help="Confirm config write")
+        apply_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+        # rollback ...
+        rb_p = subparsers.add_parser(
+            "rollback", help="List or restore section-scoped rollback snapshots"
+        )
+        rb_p.add_argument(
+            "snapshot_id", nargs="?", default="", help="Snapshot ID to restore"
+        )
+        rb_p.add_argument(
+            "--list", action="store_true", help="List available rollback snapshots"
+        )
+        rb_p.add_argument("--yes", action="store_true", help="Confirm rollback restore")
+        rb_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    def _handle_cli(args: argparse.Namespace) -> None:
+        base_dir = _resolve_base_dir(ctx)
+        profile_name = _get_profile_name(ctx)
+        max_snapshots = _get_max_snapshots(ctx)
+        json_mode = bool(getattr(args, "json", False))
+        cmd = getattr(args, "fmm_command", None)
+
+        try:
+            if cmd == "pack":
+                action = getattr(args, "pack_action", None)
+                if action == "list":
+                    packs = storage.list_packs(base_dir=base_dir)
+                    if json_mode:
+                        _emit_json({"ok": True, "packs": packs})
+                    elif not packs:
+                        print("No saved packs.")
+                    else:
+                        for p in packs:
+                            counts = p.get("counts", {})
+                            print(
+                                f"{p['name']}\t{p.get('title', '')}\t"
+                                f"aux={counts.get('aux_slots', 0)} "
+                                f"routes={counts.get('delegation_routes', 0)} "
+                                f"moa={counts.get('moa_presets', 0)}"
+                            )
+                    return
+
+                if action == "save":
+                    state = writer.inspect_profile_state()
+                    pack_obj = capture_pack_from_config(
+                        state,
+                        name=args.name,
+                        title=args.title or args.name,
+                        description=args.description or "",
+                        scope={
+                            "auxiliary": True,
+                            "delegation": True,
+                            "moa": True,
+                            "model": bool(args.include_model),
+                            "fallback_providers": bool(args.include_fallbacks),
+                            "providers": bool(args.include_providers),
+                        },
+                        source_hint=f"local::{profile_name}",
+                    )
+                    saved = storage.save_pack(pack_obj, overwrite=True, base_dir=base_dir)
+                    if json_mode:
+                        _emit_json({"ok": True, "pack": saved})
+                    else:
+                        print(f"Saved pack '{saved['name']}'.")
+                    return
+
+                if action == "show":
+                    pack_obj = storage.get_pack(args.name, base_dir=base_dir)
+                    if json_mode:
+                        _emit_json({"ok": True, "pack": pack_obj})
+                    else:
+                        print(
+                            json.dumps(
+                                _json_safe(pack_obj),
+                                indent=2,
+                                ensure_ascii=False,
+                                allow_nan=False,
+                            )
+                        )
+                    return
+
+                if action == "export":
+                    exported = storage.export_pack(
+                        args.name, fmt=args.format, base_dir=base_dir
+                    )
+                    out_path = str(getattr(args, "output", "") or "").strip()
+                    if out_path:
+                        Path(out_path).write_text(exported, encoding="utf-8")
+                        print(f"Exported pack '{args.name}' to {out_path}.")
+                    else:
+                        print(exported, end="")
+                    return
+
+                if action == "import":
+                    raw_text = Path(args.file).read_text(encoding="utf-8")
+                    override_name = str(args.name or "").strip() or None
+                    saved = storage.import_pack(
+                        raw_text,
+                        name=override_name,
+                        overwrite=bool(args.overwrite),
+                        base_dir=base_dir,
+                    )
+                    if json_mode:
+                        _emit_json({"ok": True, "pack": saved})
+                    else:
+                        print(f"Imported pack '{saved['name']}'.")
+                    return
+
+                if action == "delete":
+                    _require_confirmation(
+                        f"Delete saved pack '{args.name}'?",
+                        yes=bool(args.yes),
+                        json_mode=json_mode,
+                    )
+                    deleted = storage.delete_pack(args.name, base_dir=base_dir)
+                    if json_mode:
+                        _emit_json({"ok": True, "deleted": deleted, "name": args.name})
+                    else:
+                        print(
+                            f"Deleted pack '{args.name}'."
+                            if deleted
+                            else f"Pack '{args.name}' not found."
+                        )
+                    return
+
+                print(
+                    "Usage: hermes fleet-model-matrix pack {list|save|show|export|import|delete}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+
+            if cmd == "diff":
+                pack_obj = _load_pack_by_name_or_file(args.pack, base_dir=base_dir)
+                mode_override = (
+                    {k: args.mode for k in SCOPE_KEYS}
+                    if getattr(args, "mode", "")
+                    else None
+                )
+                res = writer.preview_pack_application(
+                    pack_obj, merge_mode=mode_override
+                )
+                if json_mode:
+                    _emit_json(res)
+                else:
+                    diff = res.get("diff", {})
+                    print(
+                        f"Diff for '{pack_obj.get('name', args.pack)}' "
+                        f"(mtime={res.get('mtime', 0)}, changes={diff.get('total_changes', 0)})"
+                    )
+                    for item in diff.get("added", []):
+                        print(f"  + {item.get('path')}")
+                    for item in diff.get("changed", []):
+                        print(f"  ~ {item.get('path')}")
+                    for item in diff.get("removed", []):
+                        print(f"  - {item.get('path')}")
+                if not res.get("ok"):
+                    raise SystemExit(1)
+                return
+
+            if cmd == "apply":
+                dry_run = bool(getattr(args, "dry_run", False))
+                if not dry_run:
+                    _require_confirmation(
+                        f"Apply pack '{args.pack}' to profile '{profile_name}'?",
+                        yes=bool(args.yes),
+                        json_mode=json_mode,
+                    )
+                pack_obj = _load_pack_by_name_or_file(args.pack, base_dir=base_dir)
+                mode_override = (
+                    {k: args.mode for k in SCOPE_KEYS}
+                    if getattr(args, "mode", "")
+                    else None
+                )
+                res = writer.apply_pack_atomic(
+                    pack_obj,
+                    merge_mode=mode_override,
+                    dry_run=dry_run,
+                    profile_name=profile_name,
+                    max_snapshots=max_snapshots,
+                    base_dir=base_dir,
+                )
+                if json_mode:
+                    _emit_json(res)
+                elif not res.get("ok"):
+                    print(
+                        res.get("detail") or f"Apply failed: {res.get('code')}",
+                        file=sys.stderr,
+                    )
+                elif dry_run:
+                    print(
+                        f"Dry-run OK for '{pack_obj.get('name', args.pack)}' "
+                        f"(changes={res.get('diff', {}).get('total_changes', 0)})."
+                    )
+                else:
+                    print(
+                        f"Applied '{pack_obj.get('name', args.pack)}' "
+                        f"(snapshot={res.get('snapshot_id')}, new_mtime={res.get('new_mtime')}). "
+                        f"{res.get('active_session_notice', '')}"
+                    )
+                if not res.get("ok"):
+                    raise SystemExit(1)
+                return
+
+            if cmd == "rollback":
+                if getattr(args, "list", False):
+                    snaps = storage.list_snapshots(base_dir=base_dir)
+                    if json_mode:
+                        _emit_json({"ok": True, "snapshots": snaps})
+                    elif not snaps:
+                        print("No rollback snapshots found.")
+                    else:
+                        for s in snaps:
+                            print(
+                                f"{s['snapshot_id']}\t{s.get('created_at', '')}\t"
+                                f"profile={s.get('profile', 'default')}\t"
+                                f"{s.get('label', '')}"
+                            )
+                    return
+
+                _require_confirmation(
+                    f"Roll back profile '{profile_name}'?",
+                    yes=bool(args.yes),
+                    json_mode=json_mode,
+                )
+                snap_id = str(getattr(args, "snapshot_id", "") or "").strip()
+                if not snap_id:
+                    snaps = storage.list_snapshots(base_dir=base_dir)
+                    if not snaps:
+                        raise FileNotFoundError("No rollback snapshots available.")
+                    snap_id = str(snaps[0]["snapshot_id"])
+                res = writer.rollback_from_snapshot(snap_id, base_dir=base_dir)
+                if json_mode:
+                    _emit_json(res)
+                elif res.get("ok"):
+                    print(
+                        f"Rolled back to snapshot '{snap_id}' "
+                        f"(new_mtime={res.get('new_mtime')})."
+                    )
+                else:
+                    print(
+                        res.get("detail") or f"Rollback failed: {res.get('code')}",
+                        file=sys.stderr,
+                    )
+                if not res.get("ok"):
+                    raise SystemExit(1)
+                return
+
+            print(
+                "Usage: hermes fleet-model-matrix {pack|diff|apply|rollback} ...",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            if json_mode:
+                _emit_json({"ok": False, "code": "cli_error", "detail": str(exc)})
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+
+    ctx.register_cli_command(
+        "fleet-model-matrix",
+        "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA packs.",
+        _setup_cli,
+        _handle_cli,
+    )
+
+    # ------------------------------------------------------------------
+    # 4. In-Session Slash Command (/fleet-model-matrix)
+    # ------------------------------------------------------------------
+    def _handle_slash(
+        args: str = "", *, session_id: str | None = None, **kwargs: Any
+    ) -> str:
+        del session_id, kwargs
+        base_dir = _resolve_base_dir(ctx)
+        profile_name = _get_profile_name(ctx)
+        max_snapshots = _get_max_snapshots(ctx)
+
+        raw = str(args or "").strip()
+        try:
+            tokens = shlex.split(raw) if raw else []
+        except ValueError:
+            tokens = raw.split() if raw else []
+
+        if not tokens:
+            ask_fn = getattr(ctx, "ask_choice", None)
+            chosen: str | None = None
+            if callable(ask_fn):
+                try:
+                    chosen = ask_fn(
+                        "Fleet Model Matrix — select an action:",
+                        ["status", "presets", "rollback"],
+                    )
+                except Exception:
+                    chosen = None
+            if not chosen:
+                tokens = ["status"]
+            else:
+                tokens = [str(chosen).strip().lower()]
+
+        sub = tokens[0].lower()
+
+        if sub == "status":
+            try:
+                state = writer.inspect_profile_state()
+                return _format_status_text(state, profile_name)
+            except Exception as exc:
+                return f"Unable to inspect profile state: {exc}"
+
+        if sub == "presets":
+            packs = storage.list_packs(base_dir=base_dir)
+            lines = ["Saved Model Matrix Packs:"]
+            if not packs:
+                lines.append("  (none)")
+            else:
+                for p in packs:
+                    c = p.get("counts", {})
+                    lines.append(
+                        f"  - {p['name']}: {p.get('title', '')} "
+                        f"(aux={c.get('aux_slots', 0)}, routes={c.get('delegation_routes', 0)}, "
+                        f"moa={c.get('moa_presets', 0)})"
+                    )
+            return "\n".join(lines)
+
+        if sub == "use":
+            if len(tokens) < 2 or not tokens[1].strip():
+                return "Usage: /fleet-model-matrix use <pack>"
+            pack_name = tokens[1].strip()
+            try:
+                pack_obj = storage.get_pack(pack_name, base_dir=base_dir)
+                res = writer.apply_pack_atomic(
+                    pack_obj,
+                    profile_name=profile_name,
+                    max_snapshots=max_snapshots,
+                    base_dir=base_dir,
+                )
+            except Exception as exc:
+                return f"Failed to apply pack '{pack_name}': {exc}"
+            if not res.get("ok"):
+                return f"Failed to apply pack '{pack_name}': {res.get('detail') or res.get('code')}"
+            return (
+                f"Applied pack '{pack_name}' (snapshot={res.get('snapshot_id')}, "
+                f"new_mtime={res.get('new_mtime')}). {res.get('active_session_notice', '')}"
+            )
+
+        if sub == "rollback":
+            snap_id = tokens[1].strip() if len(tokens) >= 2 else ""
+            try:
+                if not snap_id:
+                    snaps = storage.list_snapshots(base_dir=base_dir)
+                    if not snaps:
+                        return "No rollback snapshots available."
+                    snap_id = str(snaps[0]["snapshot_id"])
+                res = writer.rollback_from_snapshot(snap_id, base_dir=base_dir)
+            except Exception as exc:
+                return f"Rollback failed: {exc}"
+            if not res.get("ok"):
+                return f"Rollback failed: {res.get('detail') or res.get('code')}"
+            return f"Rolled back to snapshot '{snap_id}' (new_mtime={res.get('new_mtime')})."
+
+        return (
+            "Usage: /fleet-model-matrix "
+            "[status | presets | use <pack> | rollback [snapshot_id]]"
+        )
+
+    ctx.register_command(
+        "fleet-model-matrix",
+        _handle_slash,
+        description=(
+            "Inspect, switch, or roll back Fleet Model Matrix packs "
+            "(status | presets | use <pack> | rollback [snapshot_id])."
+        ),
+        args_hint="[status | presets | use <pack> | rollback [snapshot_id]]",
+    )
