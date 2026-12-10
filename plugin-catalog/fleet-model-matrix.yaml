@@ -1,7 +1,7 @@
 name: fleet-model-matrix
 title: "Fleet Model Matrix"
 repo: https://github.com/cygnostik/hermes-FMM
-sha: "<40-char-commit-sha>"
+sha: "f25741746f7843110a39ff7f96106afcead4584f"
 description: >-
   Unified multi-profile and cross-machine manager for Auxiliary task models,
   Delegation model_map routes/presets, and Mixture-of-Agents (MoA) presets with
@@ -23,12 +23,12 @@ requires_hermes: ">=1.0.0"
 version: "1.0.0"
 docs_url: https://github.com/cygnostik/hermes-FMM#readme
 readme: true
-image: https://raw.githubusercontent.com/cygnostik/hermes-FMM/<40-char-sha>/docs/screenshots/banner-1200x600.png
+image: https://raw.githubusercontent.com/cygnostik/hermes-FMM/f25741746f7843110a39ff7f96106afcead4584f/docs/screenshots/banner-1200x600.png
 screenshots:
-  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/<40-char-sha>/docs/screenshots/01-matrix-overview-dark.png
-  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/<40-char-sha>/docs/screenshots/02-fleet-diff-preview.png
-  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/<40-char-sha>/docs/screenshots/03-moa-and-delegation-editor.png
-  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/<40-char-sha>/docs/screenshots/04-light-theme.png
+  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/f25741746f7843110a39ff7f96106afcead4584f/docs/screenshots/01-matrix-overview-dark.png
+  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/f25741746f7843110a39ff7f96106afcead4584f/docs/screenshots/02-fleet-diff-preview.png
+  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/f25741746f7843110a39ff7f96106afcead4584f/docs/screenshots/03-moa-and-delegation-editor.png
+  - https://raw.githubusercontent.com/cygnostik/hermes-FMM/f25741746f7843110a39ff7f96106afcead4584f/docs/screenshots/04-light-theme.png
 capabilities:
   provides_tools: []
   provides_hooks: []
