@@ -12,7 +12,6 @@ import {
   DialogTitle,
   host,
   Input,
-  ListRow,
   PanelBody,
   PanelDetail,
   PanelEmpty,
@@ -20,7 +19,6 @@ import {
   PanelList,
   PanelListRow,
   PanelPill,
-  PanelSectionLabel,
   type PluginContext,
   SegmentedControl,
   Select,
@@ -69,17 +67,19 @@ import {
 } from '../transport'
 import type {
   AgentPluginRow,
+  FallbackProviderEntry,
   FleetTarget,
   ModelMatrixPack,
   PackSummary,
   PlaneKey,
+  ProviderStubConfig,
   RollbackSnapshot,
   TargetInspection
 } from '../types'
 import { AuxiliaryEditor } from './AuxiliaryEditor'
 import { DelegationEditor } from './DelegationEditor'
 import { MoaEditor } from './MoaEditor'
-import { ModelSlotPicker } from './ModelSlotPicker'
+import { PrimaryModelEditor } from './PrimaryModelEditor'
 import { PushDrawer } from './PushDrawer'
 
 interface MatrixWorkspaceProps {
@@ -87,7 +87,7 @@ interface MatrixWorkspaceProps {
   pushDrawerAtom: WritableAtom<boolean>
 }
 
-type MainTab = 'auxiliary' | 'delegation' | 'moa'
+type MainTab = 'primary' | 'auxiliary' | 'delegation' | 'moa'
 type RailMode = 'packs' | 'history'
 type UiMode = 'simple' | 'advanced'
 
@@ -376,32 +376,43 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     )
   }, [snapshotsQuery.data, searchText])
 
-  const toggleScope = (plane: PlaneKey) => {
+  const toggleScope = (plane: PlaneKey, jumpToPrimaryOnEnable = false) => {
     const sourceInsp =
       (selectedAgentKey ? inspections.find(i => i.ok && i.target.key === selectedAgentKey) : undefined) ??
       liveSourceInspection ??
       (preferredTarget ? inspections.find(i => i.ok && i.target.key === preferredTarget.key) : undefined)
 
+    const enabling = !pack.scope[plane]
     updatePack(prev => {
-      const enabling = !prev.scope[plane]
       const next: ModelMatrixPack = {
         ...prev,
         scope: { ...prev.scope, [plane]: enabling }
       }
-      if (enabling && sourceInsp?.ok) {
-        const raw = sourceInsp.rawConfig
-        if (plane === 'model' && !next.model && isPlainObject(raw.model)) {
-          next.model = stripSecrets(raw.model) as ModelMatrixPack['model']
+      if (enabling) {
+        const raw = sourceInsp?.ok ? sourceInsp.rawConfig : {}
+        if (plane === 'model' && !next.model) {
+          next.model = isPlainObject(raw.model)
+            ? (stripSecrets(raw.model) as ModelMatrixPack['model'])
+            : { provider: '', default: '', reasoning_effort: '' }
         }
-        if (plane === 'fallback_providers' && !next.fallback_providers && Array.isArray(raw.fallback_providers)) {
-          next.fallback_providers = stripSecrets(raw.fallback_providers) as ModelMatrixPack['fallback_providers']
+        if (plane === 'fallback_providers' && !next.fallback_providers) {
+          next.fallback_providers = Array.isArray(raw.fallback_providers)
+            ? (stripSecrets(raw.fallback_providers) as ModelMatrixPack['fallback_providers'])
+            : []
         }
-        if (plane === 'providers' && !next.providers && isPlainObject(raw.providers)) {
-          next.providers = sanitizeProviderStubs(raw.providers)
+        if (plane === 'providers' && !next.providers) {
+          next.providers = isPlainObject(raw.providers) ? sanitizeProviderStubs(raw.providers) : {}
         }
       }
       return next
     })
+    if (
+      jumpToPrimaryOnEnable &&
+      enabling &&
+      (plane === 'model' || plane === 'fallback_providers' || plane === 'providers')
+    ) {
+      setActiveTab('primary')
+    }
   }
 
   const availableProfilesOnActive = useMemo(
@@ -417,16 +428,29 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     () => targets.find(tgt => tgt.key === selectedAgentKey) ?? null,
     [targets, selectedAgentKey]
   )
-  const sourceMainModel = useMemo(() => {
-    const sourceInsp = selectedAgentKey
+  const activeSourceInspection = useMemo(() => {
+    return selectedAgentKey
       ? inspections.find(i => i.ok && i.target.key === selectedAgentKey) ??
         (liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey
           ? liveSourceInspection
           : undefined)
       : liveSourceInspection
-    const rawModel = sourceInsp?.rawConfig?.model
-    return isPlainObject(rawModel) ? rawModel : undefined
   }, [selectedAgentKey, inspections, liveSourceInspection])
+
+  const sourceMainModel = useMemo(() => {
+    const rawModel = activeSourceInspection?.rawConfig?.model
+    return isPlainObject(rawModel) ? rawModel : undefined
+  }, [activeSourceInspection])
+
+  const sourceFallbacks = useMemo<FallbackProviderEntry[] | undefined>(() => {
+    const rawFb = activeSourceInspection?.rawConfig?.fallback_providers
+    return Array.isArray(rawFb) ? (stripSecrets(rawFb) as FallbackProviderEntry[]) : undefined
+  }, [activeSourceInspection])
+
+  const sourceProviders = useMemo<Record<string, ProviderStubConfig> | undefined>(() => {
+    const rawProv = activeSourceInspection?.rawConfig?.providers
+    return isPlainObject(rawProv) ? sanitizeProviderStubs(rawProv) : undefined
+  }, [activeSourceInspection])
 
   return (
     <div className="fmm-root">
@@ -552,7 +576,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 className="fmm-scope-chip"
                 data-active={pack.scope[key] ? 'true' : 'false'}
                 key={key}
-                onClick={() => toggleScope(key)}
+                onClick={() => toggleScope(key, true)}
                 type="button"
               >
                 <Codicon name={pack.scope[key] ? 'check' : 'circle-outline'} size="0.75rem" />
@@ -574,7 +598,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 data-active={pack.scope[key] ? 'true' : 'false'}
                 data-optin="true"
                 key={key}
-                onClick={() => toggleScope(key)}
+                onClick={() => toggleScope(key, true)}
                 type="button"
               >
                 <Codicon name={pack.scope[key] ? 'check' : 'add'} size="0.75rem" />
@@ -712,11 +736,12 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         </div>
         ) : null}
 
-        {/* Center/Main Stage: 3 clean routing tabs only */}
+        {/* Center/Main Stage */}
         <PanelDetail>
           <div className="fmm-tabs-bar">
             <Tabs onValueChange={v => setActiveTab(v as MainTab)} value={activeTab}>
               <TabsList>
+                <TabsTrigger value="primary">{t('workspace.tabPrimary')}</TabsTrigger>
                 <TabsTrigger value="auxiliary">{t('workspace.tabAuxiliary')}</TabsTrigger>
                 <TabsTrigger value="delegation">{t('workspace.tabDelegation')}</TabsTrigger>
                 <TabsTrigger value="moa">{t('workspace.tabMoa')}</TabsTrigger>
@@ -725,41 +750,38 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           </div>
 
           <div className="pt-2">
-            {pack.scope.model ? (
-              <div className="fmm-section mb-4">
-                <PanelSectionLabel className="mb-2">Primary Agent Model (Opt-in)</PanelSectionLabel>
-                <div className="fmm-flat-group">
-                  <div className="fmm-flat-row">
-                    <div className="w-full">
-                      <ListRow
-                        action={
-                          <ModelSlotPicker
-                            allowAuto={false}
-                            model={pack.model?.default || ''}
-                            onChange={next =>
-                              updatePack(prev => ({
-                                ...prev,
-                                model: {
-                                  ...(prev.model ?? {}),
-                                  provider: next.provider,
-                                  default: next.model,
-                                  reasoning_effort: next.reasoning_effort ?? prev.model?.reasoning_effort
-                                }
-                              }))
-                            }
-                            ownerConnectionId={activeConnId ?? undefined}
-                            profile={activeProfile}
-                            provider={pack.model?.provider || ''}
-                            reasoningEffort={pack.model?.reasoning_effort || ''}
-                          />
-                        }
-                        description="Included because Main Model is toggled on for this push."
-                        title="Primary Model"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
+            {activeTab === 'primary' ? (
+              <PrimaryModelEditor
+                onTogglePlane={plane => toggleScope(plane, false)}
+                onUpdateFallbacks={nextFallbacks =>
+                  updatePack(prev => ({
+                    ...prev,
+                    scope: { ...prev.scope, fallback_providers: true },
+                    fallback_providers: nextFallbacks
+                  }))
+                }
+                onUpdateModel={nextModel =>
+                  updatePack(prev => ({
+                    ...prev,
+                    scope: { ...prev.scope, model: true },
+                    model: nextModel
+                  }))
+                }
+                onUpdateProviders={nextProviders =>
+                  updatePack(prev => ({
+                    ...prev,
+                    scope: { ...prev.scope, providers: true },
+                    providers: nextProviders
+                  }))
+                }
+                ownerConnectionId={activeConnId ?? undefined}
+                pack={pack}
+                profile={activeProfile}
+                simpleMode={uiMode === 'simple'}
+                sourceFallbacks={sourceFallbacks}
+                sourceMainModel={sourceMainModel}
+                sourceProviders={sourceProviders}
+              />
             ) : null}
 
             {activeTab === 'auxiliary' ? (
@@ -968,6 +990,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         pack={pack}
         simpleMode={uiMode === 'simple'}
         sourceAgentKey={selectedAgentKey || undefined}
+        sourceFallbacks={sourceFallbacks}
         sourceMainModel={sourceMainModel}
         sourcePlugins={sourcePlugins}
       />

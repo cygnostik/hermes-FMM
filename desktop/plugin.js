@@ -1,8 +1,8 @@
 // src-desktop/index.tsx
 import {
   atom,
-  Button as Button7,
-  Codicon as Codicon7,
+  Button as Button8,
+  Codicon as Codicon8,
   host as host3,
   ListRow as ListRow5,
   PALETTE_AREA,
@@ -13,9 +13,9 @@ import {
 
 // src-desktop/components/MatrixWorkspace.tsx
 import {
-  Badge as Badge6,
-  Button as Button6,
-  Codicon as Codicon6,
+  Badge as Badge7,
+  Button as Button7,
+  Codicon as Codicon7,
   ConfirmDialog,
   CopyButton,
   Dialog as Dialog5,
@@ -25,8 +25,7 @@ import {
   DialogHeader as DialogHeader5,
   DialogTitle as DialogTitle5,
   host as host2,
-  Input as Input5,
-  ListRow as ListRow4,
+  Input as Input6,
   PanelBody,
   PanelDetail,
   PanelEmpty,
@@ -34,13 +33,12 @@ import {
   PanelList,
   PanelListRow,
   PanelPill,
-  PanelSectionLabel,
   SegmentedControl as SegmentedControl4,
-  Select as Select5,
-  SelectContent as SelectContent5,
-  SelectItem as SelectItem5,
-  SelectTrigger as SelectTrigger5,
-  SelectValue as SelectValue5,
+  Select as Select6,
+  SelectContent as SelectContent6,
+  SelectItem as SelectItem6,
+  SelectTrigger as SelectTrigger6,
+  SelectValue as SelectValue6,
   Separator,
   Tabs,
   TabsList,
@@ -51,7 +49,7 @@ import {
   useQueryClient,
   useValue
 } from "@hermes/plugin-sdk";
-import { useCallback as useCallback2, useEffect as useEffect2, useMemo as useMemo4, useRef as useRef2, useState as useState6 } from "react";
+import { useCallback as useCallback2, useEffect as useEffect2, useMemo as useMemo4, useRef as useRef2, useState as useState7 } from "react";
 
 // src-desktop/pack-utils.ts
 var AUX_CATEGORIES = [
@@ -656,11 +654,11 @@ function normalizePack(raw) {
   if (scope.model && isPlainObject(src.model)) {
     pack.model = stripSecrets(src.model);
   }
-  if (scope.fallback_providers && Array.isArray(src.fallback_providers)) {
-    pack.fallback_providers = stripSecrets(src.fallback_providers);
+  if (scope.fallback_providers) {
+    pack.fallback_providers = Array.isArray(src.fallback_providers) ? stripSecrets(src.fallback_providers) : [];
   }
-  if (scope.providers && isPlainObject(src.providers)) {
-    pack.providers = sanitizeProviderStubs(src.providers);
+  if (scope.providers) {
+    pack.providers = isPlainObject(src.providers) ? sanitizeProviderStubs(src.providers) : {};
   }
   return pack;
 }
@@ -899,6 +897,49 @@ function validatePack(pack) {
           issues.push(...validateThinkingEffort(preset.aggregator.provider, preset.aggregator.model, preset.aggregator.reasoning_effort, `${basePath}.aggregator.reasoning_effort`));
         }
       }
+    }
+  }
+  if (pack.scope.fallback_providers && pack.fallback_providers !== void 0) {
+    if (!Array.isArray(pack.fallback_providers)) {
+      issues.push({
+        severity: "error",
+        path: "fallback_providers",
+        code: "invalid_fallback_providers",
+        message: "fallback_providers must be a list."
+      });
+    } else {
+      pack.fallback_providers.forEach((fb, idx) => {
+        const fpath = `fallback_providers[${idx}]`;
+        if (!isPlainObject(fb)) {
+          issues.push({
+            severity: "error",
+            path: fpath,
+            code: "invalid_fallback_entry",
+            message: `Fallback #${idx + 1} must be an object.`
+          });
+          return;
+        }
+        const model = String(fb.model ?? "").trim();
+        const provider = String(fb.provider ?? "").trim();
+        const baseUrl = String(fb.base_url ?? "").trim();
+        if (!model) {
+          issues.push({
+            severity: "error",
+            path: `${fpath}.model`,
+            code: "missing_fallback_model",
+            message: `Fallback #${idx + 1} requires a model.`
+          });
+        }
+        if (!provider && !baseUrl) {
+          issues.push({
+            severity: "error",
+            path: `${fpath}.provider`,
+            code: "missing_fallback_provider",
+            message: `Fallback #${idx + 1} requires a provider or base_url.`
+          });
+        }
+        issues.push(...validateThinkingEffort(provider, model, fb.reasoning_effort, `${fpath}.reasoning_effort`));
+      });
     }
   }
   return issues;
@@ -1598,7 +1639,7 @@ async function retainRouteSocket(route, options) {
   };
 }
 async function fetchCliJsonConfig(route, options) {
-  const sections = ["auxiliary", "delegation", "moa", "model"];
+  const sections = ["auxiliary", "delegation", "moa", "model", "fallback_providers", "providers"];
   const combined = {};
   let foundAny = false;
   const routeArg = resolveRouteArg(route);
@@ -4518,13 +4559,373 @@ function MoaEditor({
   ] });
 }
 
+// src-desktop/components/PrimaryModelEditor.tsx
+import {
+  Badge as Badge5,
+  Button as Button5,
+  Codicon as Codicon5,
+  Input as Input4,
+  ListRow as ListRow4,
+  PanelSectionLabel,
+  Select as Select4,
+  SelectContent as SelectContent4,
+  SelectItem as SelectItem4,
+  SelectTrigger as SelectTrigger4,
+  SelectValue as SelectValue4,
+  Switch as Switch2
+} from "@hermes/plugin-sdk";
+import { useState as useState5 } from "react";
+import { jsx as jsx5, jsxs as jsxs5 } from "react/jsx-runtime";
+var API_MODE_OPTIONS = [
+  { value: "__default__", label: "Default API mode" },
+  { value: "chat_completions", label: "chat_completions" },
+  { value: "anthropic_messages", label: "anthropic_messages" },
+  { value: "codex_responses", label: "codex_responses" }
+];
+function PrimaryModelEditor({
+  pack,
+  sourceMainModel,
+  sourceFallbacks,
+  sourceProviders,
+  ownerConnectionId,
+  profile,
+  simpleMode = false,
+  onTogglePlane,
+  onUpdateModel,
+  onUpdateFallbacks,
+  onUpdateProviders
+}) {
+  const [newProviderSlug, setNewProviderSlug] = useState5("");
+  const effectiveModel = pack.model ?? (sourceMainModel ? stripSecrets(sourceMainModel) : {});
+  const effectiveFallbacks = pack.fallback_providers ?? (Array.isArray(sourceFallbacks) ? deepClone(stripSecrets(sourceFallbacks)) : []);
+  const effectiveProviders = pack.providers ?? (sourceProviders ? sanitizeProviderStubs(sourceProviders) ?? {} : {});
+  const handleModelChange = (next) => {
+    onUpdateModel({
+      ...effectiveModel,
+      provider: next.provider,
+      default: next.model,
+      reasoning_effort: next.reasoning_effort ?? effectiveModel.reasoning_effort
+    });
+  };
+  const updateFallbackAt = (idx, patch) => {
+    const next = deepClone(effectiveFallbacks);
+    next[idx] = { ...next[idx], ...patch };
+    onUpdateFallbacks(next);
+  };
+  const moveFallback = (idx, delta) => {
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= effectiveFallbacks.length) return;
+    const next = deepClone(effectiveFallbacks);
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved);
+    onUpdateFallbacks(next);
+  };
+  const removeFallback = (idx) => {
+    const next = effectiveFallbacks.filter((_, i) => i !== idx);
+    onUpdateFallbacks(next);
+  };
+  const addFallback = () => {
+    const next = [
+      ...deepClone(effectiveFallbacks),
+      {
+        provider: "openai-codex",
+        model: "gpt-6.2-sol",
+        reasoning_effort: ""
+      }
+    ];
+    onUpdateFallbacks(next);
+  };
+  const updateProviderStub = (slug, patch) => {
+    const next = deepClone(effectiveProviders);
+    next[slug] = { ...next[slug] ?? {}, ...patch };
+    onUpdateProviders(next);
+  };
+  const removeProviderStub = (slug) => {
+    const next = deepClone(effectiveProviders);
+    delete next[slug];
+    onUpdateProviders(next);
+  };
+  const addProviderStub = () => {
+    const clean = newProviderSlug.trim().replace(/[^a-zA-Z0-9._-]/g, "-");
+    if (!clean || clean in effectiveProviders) return;
+    const next = deepClone(effectiveProviders);
+    next[clean] = {
+      base_url: "",
+      api_mode: "",
+      key_env: "",
+      discover_models: false
+    };
+    onUpdateProviders(next);
+    setNewProviderSlug("");
+  };
+  const providerEntries = Object.entries(effectiveProviders);
+  return /* @__PURE__ */ jsxs5("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
+      /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
+        /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx5(PanelSectionLabel, { children: "Primary Agent Model" }),
+          /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: pack.scope.model ? "default" : "muted", children: pack.scope.model ? "Included in push" : "Opt-in \xB7 Off" })
+        ] }),
+        /* @__PURE__ */ jsxs5("label", { className: "flex cursor-pointer items-center gap-2 text-xs text-muted-foreground", children: [
+          /* @__PURE__ */ jsx5("span", { children: "Include in push" }),
+          /* @__PURE__ */ jsx5(
+            Switch2,
+            {
+              "aria-label": "Include primary model in fleet push",
+              checked: pack.scope.model,
+              onCheckedChange: () => onTogglePlane("model")
+            }
+          )
+        ] })
+      ] }),
+      /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+        ListRow4,
+        {
+          action: /* @__PURE__ */ jsx5(
+            ModelSlotPicker,
+            {
+              allowAuto: false,
+              model: effectiveModel.default || "",
+              onChange: handleModelChange,
+              ownerConnectionId,
+              profile,
+              provider: effectiveModel.provider || "",
+              reasoningEffort: effectiveModel.reasoning_effort || ""
+            }
+          ),
+          description: pack.scope.model ? "This primary chat model will be pushed to selected destination agents." : "Off by default so specialist agents keep their own primary model. Changing this picker automatically opts it in.",
+          title: "Main Chat Model"
+        }
+      ) }) }) })
+    ] }),
+    /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
+      /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
+        /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx5(PanelSectionLabel, { children: "Primary Model Fallbacks" }),
+          /* @__PURE__ */ jsxs5(Badge5, { size: "xs", variant: "muted", children: [
+            effectiveFallbacks.length,
+            " ",
+            effectiveFallbacks.length === 1 ? "fallback" : "fallbacks"
+          ] }),
+          /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: pack.scope.fallback_providers ? "default" : "muted", children: pack.scope.fallback_providers ? "Included in push" : "Opt-in \xB7 Off" })
+        ] }),
+        /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-3", children: [
+          /* @__PURE__ */ jsxs5("label", { className: "flex cursor-pointer items-center gap-2 text-xs text-muted-foreground", children: [
+            /* @__PURE__ */ jsx5("span", { children: "Include in push" }),
+            /* @__PURE__ */ jsx5(
+              Switch2,
+              {
+                "aria-label": "Include primary model fallbacks in fleet push",
+                checked: pack.scope.fallback_providers,
+                onCheckedChange: () => onTogglePlane("fallback_providers")
+              }
+            )
+          ] }),
+          /* @__PURE__ */ jsxs5(Button5, { onClick: addFallback, size: "xs", type: "button", variant: "outline", children: [
+            /* @__PURE__ */ jsx5(Codicon5, { name: "add", size: "0.75rem" }),
+            /* @__PURE__ */ jsx5("span", { children: "Add Fallback" })
+          ] })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group", children: effectiveFallbacks.length === 0 ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "text-xs text-muted-foreground", children: [
+        "No primary model fallbacks configured. Click ",
+        /* @__PURE__ */ jsx5("strong", { children: "Add Fallback" }),
+        " to build an ordered failover chain when the main model fails or hits rate limits."
+      ] }) }) : effectiveFallbacks.map((fb, idx) => /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "w-full space-y-2", children: [
+        /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center justify-between gap-2", children: [
+          /* @__PURE__ */ jsxs5("div", { className: "flex min-w-0 items-center gap-2", children: [
+            /* @__PURE__ */ jsxs5(Badge5, { size: "xs", variant: "outline", children: [
+              "#",
+              idx + 1
+            ] }),
+            /* @__PURE__ */ jsx5("span", { className: "text-xs font-medium text-muted-foreground", children: idx === 0 ? "First failover" : `Failover #${idx + 1}` })
+          ] }),
+          /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+            /* @__PURE__ */ jsx5(
+              ModelSlotPicker,
+              {
+                allowAuto: false,
+                model: fb.model || "",
+                onChange: (next) => updateFallbackAt(idx, {
+                  provider: next.provider,
+                  model: next.model,
+                  reasoning_effort: next.reasoning_effort ?? fb.reasoning_effort
+                }),
+                ownerConnectionId,
+                profile,
+                provider: fb.provider || "",
+                reasoningEffort: fb.reasoning_effort || ""
+              }
+            ),
+            /* @__PURE__ */ jsx5(
+              Button5,
+              {
+                "aria-label": `Move fallback ${idx + 1} up`,
+                disabled: idx === 0,
+                onClick: () => moveFallback(idx, -1),
+                size: "icon-xs",
+                type: "button",
+                variant: "ghost",
+                children: /* @__PURE__ */ jsx5(Codicon5, { name: "arrow-up", size: "0.75rem" })
+              }
+            ),
+            /* @__PURE__ */ jsx5(
+              Button5,
+              {
+                "aria-label": `Move fallback ${idx + 1} down`,
+                disabled: idx === effectiveFallbacks.length - 1,
+                onClick: () => moveFallback(idx, 1),
+                size: "icon-xs",
+                type: "button",
+                variant: "ghost",
+                children: /* @__PURE__ */ jsx5(Codicon5, { name: "arrow-down", size: "0.75rem" })
+              }
+            ),
+            /* @__PURE__ */ jsx5(
+              Button5,
+              {
+                "aria-label": `Remove fallback ${idx + 1}`,
+                onClick: () => removeFallback(idx),
+                size: "icon-xs",
+                type: "button",
+                variant: "ghost",
+                children: /* @__PURE__ */ jsx5(Codicon5, { name: "trash", size: "0.75rem" })
+              }
+            )
+          ] })
+        ] }),
+        !simpleMode || fb.base_url ? /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-2 pl-8", children: [
+          /* @__PURE__ */ jsx5("span", { className: "fmm-signal", children: "Base URL" }),
+          /* @__PURE__ */ jsx5(
+            Input4,
+            {
+              className: "fmm-mono h-7 flex-1 text-xs",
+              onChange: (e) => updateFallbackAt(idx, { base_url: e.target.value }),
+              placeholder: "Optional custom endpoint URL (leave blank for provider default)",
+              value: fb.base_url || ""
+            }
+          )
+        ] }) : null
+      ] }) }, `fb-${idx}`)) })
+    ] }),
+    !simpleMode || pack.scope.providers ? /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
+      /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
+        /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx5(PanelSectionLabel, { children: "Custom Provider Stubs" }),
+          /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: "muted", children: providerEntries.length }),
+          /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: pack.scope.providers ? "default" : "muted", children: pack.scope.providers ? "Included in push" : "Opt-in \xB7 Off" })
+        ] }),
+        /* @__PURE__ */ jsxs5("label", { className: "flex cursor-pointer items-center gap-2 text-xs text-muted-foreground", children: [
+          /* @__PURE__ */ jsx5("span", { children: "Include in push" }),
+          /* @__PURE__ */ jsx5(
+            Switch2,
+            {
+              "aria-label": "Include custom provider stubs in fleet push",
+              checked: pack.scope.providers,
+              onCheckedChange: () => onTogglePlane("providers")
+            }
+          )
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxs5("div", { className: "fmm-flat-group", children: [
+        providerEntries.length === 0 ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "text-xs text-muted-foreground", children: "No custom provider endpoint stubs configured. Secrets and raw API keys are never stored or synced \u2014 only endpoint URLs, API mode, and env var names." }) }) : providerEntries.map(([slug, stub]) => /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "w-full space-y-2", children: [
+          /* @__PURE__ */ jsxs5("div", { className: "flex items-center justify-between gap-2", children: [
+            /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
+              /* @__PURE__ */ jsx5("span", { className: "fmm-mono text-xs font-medium", children: slug }),
+              stub.key_env ? /* @__PURE__ */ jsxs5(Badge5, { size: "xs", variant: "outline", children: [
+                "env: ",
+                stub.key_env
+              ] }) : null
+            ] }),
+            /* @__PURE__ */ jsx5(
+              Button5,
+              {
+                "aria-label": `Remove provider stub ${slug}`,
+                onClick: () => removeProviderStub(slug),
+                size: "icon-xs",
+                type: "button",
+                variant: "ghost",
+                children: /* @__PURE__ */ jsx5(Codicon5, { name: "trash", size: "0.75rem" })
+              }
+            )
+          ] }),
+          /* @__PURE__ */ jsxs5("div", { className: "grid grid-cols-1 gap-2 sm:grid-cols-3", children: [
+            /* @__PURE__ */ jsx5(
+              Input4,
+              {
+                className: "fmm-mono h-7 text-xs",
+                onChange: (e) => updateProviderStub(slug, { base_url: e.target.value }),
+                placeholder: "Base URL (e.g. https://.../v1)",
+                value: stub.base_url || ""
+              }
+            ),
+            /* @__PURE__ */ jsx5(
+              Input4,
+              {
+                className: "fmm-mono h-7 text-xs",
+                onChange: (e) => updateProviderStub(slug, { key_env: e.target.value }),
+                placeholder: "API key env var (e.g. MY_API_KEY)",
+                value: stub.key_env || ""
+              }
+            ),
+            /* @__PURE__ */ jsxs5(
+              Select4,
+              {
+                onValueChange: (v) => updateProviderStub(slug, {
+                  api_mode: v === "__default__" ? "" : v
+                }),
+                value: stub.api_mode || "__default__",
+                children: [
+                  /* @__PURE__ */ jsx5(SelectTrigger4, { className: "h-7 text-xs", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue4, { placeholder: "API mode" }) }),
+                  /* @__PURE__ */ jsx5(SelectContent4, { children: API_MODE_OPTIONS.map((opt) => /* @__PURE__ */ jsx5(SelectItem4, { value: opt.value, children: opt.label }, opt.value)) })
+                ]
+              }
+            )
+          ] })
+        ] }) }, slug)),
+        /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "flex w-full items-center gap-2", children: [
+          /* @__PURE__ */ jsx5(
+            Input4,
+            {
+              className: "fmm-mono h-7 flex-1 text-xs",
+              onChange: (e) => setNewProviderSlug(e.target.value),
+              onKeyDown: (e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addProviderStub();
+                }
+              },
+              placeholder: "New provider slug (e.g. custom-vllm)",
+              value: newProviderSlug
+            }
+          ),
+          /* @__PURE__ */ jsxs5(
+            Button5,
+            {
+              disabled: !newProviderSlug.trim(),
+              onClick: addProviderStub,
+              size: "xs",
+              type: "button",
+              variant: "outline",
+              children: [
+                /* @__PURE__ */ jsx5(Codicon5, { name: "add", size: "0.75rem" }),
+                /* @__PURE__ */ jsx5("span", { children: "Add Provider" })
+              ]
+            }
+          )
+        ] }) })
+      ] })
+    ] }) : null
+  ] });
+}
+
 // src-desktop/components/PushDrawer.tsx
 import {
   AgentOrb,
-  Badge as Badge5,
-  Button as Button5,
+  Badge as Badge6,
+  Button as Button6,
   Checkbox,
-  Codicon as Codicon5,
+  Codicon as Codicon6,
   ConnectionGlyph,
   Dialog as Dialog4,
   DialogContent as DialogContent4,
@@ -4532,20 +4933,20 @@ import {
   DialogFooter as DialogFooter4,
   DialogHeader as DialogHeader4,
   DialogTitle as DialogTitle4,
-  Input as Input4,
+  Input as Input5,
   randomUuid as randomUuid2,
   ScrollArea,
-  Select as Select4,
-  SelectContent as SelectContent4,
-  SelectItem as SelectItem4,
-  SelectTrigger as SelectTrigger4,
-  SelectValue as SelectValue4,
+  Select as Select5,
+  SelectContent as SelectContent5,
+  SelectItem as SelectItem5,
+  SelectTrigger as SelectTrigger5,
+  SelectValue as SelectValue5,
   StatusDot,
   ToggleRow as ToggleRow4,
   usePluginI18n
 } from "@hermes/plugin-sdk";
-import { useEffect, useMemo as useMemo3, useState as useState5 } from "react";
-import { jsx as jsx5, jsxs as jsxs5 } from "react/jsx-runtime";
+import { useEffect, useMemo as useMemo3, useState as useState6 } from "react";
+import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
 function defaultDecision(selected) {
   return {
     selected,
@@ -4562,6 +4963,7 @@ function PushDrawer({
   inspections,
   sourceAgentKey,
   sourceMainModel,
+  sourceFallbacks,
   sourcePlugins,
   simpleMode,
   dirty,
@@ -4570,34 +4972,38 @@ function PushDrawer({
   onPushCompleted
 }) {
   const t = usePluginI18n("fleet-model-matrix");
-  const [decisions, setDecisions] = useState5({});
-  const [autoEnablePlugins, setAutoEnablePlugins] = useState5(true);
-  const [copyMainModel, setCopyMainModel] = useState5(false);
-  const [groups, setGroups] = useState5(() => loadTargetGroups(ctx));
-  const [newGroupName, setNewGroupName] = useState5("");
-  const [running, setRunning] = useState5(false);
-  const [outcomes, setOutcomes] = useState5({});
+  const [decisions, setDecisions] = useState6({});
+  const [autoEnablePlugins, setAutoEnablePlugins] = useState6(true);
+  const [copyMainModel, setCopyMainModel] = useState6(false);
+  const [copyFallbacks, setCopyFallbacks] = useState6(false);
+  const [groups, setGroups] = useState6(() => loadTargetGroups(ctx));
+  const [newGroupName, setNewGroupName] = useState6("");
+  const [running, setRunning] = useState6(false);
+  const [outcomes, setOutcomes] = useState6({});
   useEffect(() => {
     if (!open) return;
     setCopyMainModel(Boolean(pack.scope.model));
-  }, [open, pack.scope.model]);
+    setCopyFallbacks(Boolean(pack.scope.fallback_providers));
+  }, [open, pack.scope.model, pack.scope.fallback_providers]);
   const effectivePushPack = useMemo3(() => {
     if (!simpleMode) return pack;
+    const nextScope = {
+      ...pack.scope,
+      model: copyMainModel,
+      fallback_providers: copyFallbacks
+    };
+    const next = {
+      ...pack,
+      scope: nextScope
+    };
     if (copyMainModel) {
-      return {
-        ...pack,
-        scope: { ...pack.scope, model: true },
-        model: pack.model ?? (sourceMainModel ? stripSecrets(sourceMainModel) : void 0)
-      };
+      next.model = pack.model ?? (sourceMainModel ? stripSecrets(sourceMainModel) : void 0);
     }
-    if (pack.scope.model) {
-      return {
-        ...pack,
-        scope: { ...pack.scope, model: false }
-      };
+    if (copyFallbacks) {
+      next.fallback_providers = pack.fallback_providers ?? (Array.isArray(sourceFallbacks) ? stripSecrets(sourceFallbacks) : []);
     }
-    return pack;
-  }, [simpleMode, copyMainModel, pack, sourceMainModel]);
+    return next;
+  }, [simpleMode, copyMainModel, copyFallbacks, pack, sourceMainModel, sourceFallbacks]);
   const effectiveAutoEnable = simpleMode ? true : autoEnablePlugins;
   const requiredPlugins = useMemo3(
     () => detectRequiredPluginsForPack(effectivePushPack, effectivePushPack.scope, sourcePlugins),
@@ -4738,24 +5144,24 @@ function PushDrawer({
     }
   };
   const outcomeList = Object.values(outcomes);
-  return /* @__PURE__ */ jsx5(Dialog4, { onOpenChange, open, children: /* @__PURE__ */ jsxs5(DialogContent4, { className: "fmm-dialog-wide", children: [
-    /* @__PURE__ */ jsxs5(DialogHeader4, { children: [
-      /* @__PURE__ */ jsx5(DialogTitle4, { children: t("push.title") }),
-      /* @__PURE__ */ jsxs5(DialogDescription4, { children: [
+  return /* @__PURE__ */ jsx6(Dialog4, { onOpenChange, open, children: /* @__PURE__ */ jsxs6(DialogContent4, { className: "fmm-dialog-wide", children: [
+    /* @__PURE__ */ jsxs6(DialogHeader4, { children: [
+      /* @__PURE__ */ jsx6(DialogTitle4, { children: t("push.title") }),
+      /* @__PURE__ */ jsxs6(DialogDescription4, { children: [
         pack.title,
         " \xB7 ",
         t("push.subtitle")
       ] })
     ] }),
-    /* @__PURE__ */ jsxs5(ScrollArea, { className: "fmm-push-scroll", children: [
-      requiredPlugins.length > 0 ? simpleMode ? /* @__PURE__ */ jsxs5("div", { className: "fmm-banner-info mb-4", children: [
-        /* @__PURE__ */ jsx5(Codicon5, { name: "info", size: "0.9rem" }),
-        /* @__PURE__ */ jsxs5("span", { children: [
+    /* @__PURE__ */ jsxs6(ScrollArea, { className: "fmm-push-scroll", children: [
+      requiredPlugins.length > 0 ? simpleMode ? /* @__PURE__ */ jsxs6("div", { className: "fmm-banner-info mb-4", children: [
+        /* @__PURE__ */ jsx6(Codicon6, { name: "info", size: "0.9rem" }),
+        /* @__PURE__ */ jsxs6("span", { children: [
           "Required plugins (",
           requiredPlugins.map((p) => p.name).join(", "),
           ") will be installed and enabled automatically on selected agents."
         ] })
-      ] }) : /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+      ] }) : /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
         ToggleRow4,
         {
           checked: autoEnablePlugins,
@@ -4765,24 +5171,36 @@ function PushDrawer({
           onChange: setAutoEnablePlugins
         }
       ) }) }) }) : null,
-      simpleMode && (sourceMainModel || pack.model) ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
-        ToggleRow4,
-        {
-          checked: copyMainModel,
-          description: "Keep off if each destination agent should keep its own primary chat model.",
-          disabled: running,
-          label: "Also copy Primary Agent Model",
-          onChange: setCopyMainModel
-        }
-      ) }) }) }) : null,
-      /* @__PURE__ */ jsxs5("div", { className: "fmm-toolbar-strip", children: [
-        /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-1.5", children: [
-          sourceAgentKey ? /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => selectPreset("others"), size: "xs", type: "button", variant: "outline", children: "All Other Agents" }) : null,
-          /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => selectPreset("all"), size: "xs", type: "button", variant: "outline", children: "All Agents" }),
-          /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => selectPreset("none"), size: "xs", type: "button", variant: "ghost", children: "Clear" }),
-          groups.length > 0 ? /* @__PURE__ */ jsxs5(Select4, { onValueChange: applyGroup, children: [
-            /* @__PURE__ */ jsx5(SelectTrigger4, { className: "w-44", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue4, { placeholder: "Saved group\u2026" }) }),
-            /* @__PURE__ */ jsx5(SelectContent4, { children: groups.map((g) => /* @__PURE__ */ jsxs5(SelectItem4, { value: g.id, children: [
+      simpleMode && (sourceMainModel || pack.model || sourceFallbacks && sourceFallbacks.length > 0 || pack.fallback_providers && pack.fallback_providers.length > 0 || pack.scope.fallback_providers) ? /* @__PURE__ */ jsxs6("div", { className: "fmm-flat-group mb-4", children: [
+        sourceMainModel || pack.model ? /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
+          ToggleRow4,
+          {
+            checked: copyMainModel,
+            description: "Keep off if each destination agent should keep its own primary chat model.",
+            disabled: running,
+            label: "Also copy Primary Agent Model",
+            onChange: setCopyMainModel
+          }
+        ) }) }) : null,
+        sourceFallbacks && sourceFallbacks.length > 0 || pack.fallback_providers && pack.fallback_providers.length > 0 || pack.scope.fallback_providers ? /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
+          ToggleRow4,
+          {
+            checked: copyFallbacks,
+            description: `Keep off if each destination agent should keep its own failover list (${(pack.fallback_providers ?? sourceFallbacks ?? []).length} configured).`,
+            disabled: running,
+            label: "Also copy Primary Model Fallbacks",
+            onChange: setCopyFallbacks
+          }
+        ) }) }) : null
+      ] }) : null,
+      /* @__PURE__ */ jsxs6("div", { className: "fmm-toolbar-strip", children: [
+        /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+          sourceAgentKey ? /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("others"), size: "xs", type: "button", variant: "outline", children: "All Other Agents" }) : null,
+          /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("all"), size: "xs", type: "button", variant: "outline", children: "All Agents" }),
+          /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("none"), size: "xs", type: "button", variant: "ghost", children: "Clear" }),
+          groups.length > 0 ? /* @__PURE__ */ jsxs6(Select5, { onValueChange: applyGroup, children: [
+            /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-44", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Saved group\u2026" }) }),
+            /* @__PURE__ */ jsx6(SelectContent5, { children: groups.map((g) => /* @__PURE__ */ jsxs6(SelectItem5, { value: g.id, children: [
               g.name,
               " (",
               g.targetKeys.length,
@@ -4790,9 +5208,9 @@ function PushDrawer({
             ] }, g.id)) })
           ] }) : null
         ] }),
-        !simpleMode ? /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-1.5", children: [
-          /* @__PURE__ */ jsx5(
-            Input4,
+        !simpleMode ? /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-1.5", children: [
+          /* @__PURE__ */ jsx6(
+            Input5,
             {
               className: "h-7 w-36 text-xs",
               onChange: (e) => setNewGroupName(e.target.value),
@@ -4800,20 +5218,20 @@ function PushDrawer({
               value: newGroupName
             }
           ),
-          /* @__PURE__ */ jsx5(Button5, { disabled: !newGroupName.trim() || selectedCount === 0, onClick: saveGroup, size: "xs", type: "button", variant: "outline", children: t("push.saveGroupBtn") })
+          /* @__PURE__ */ jsx6(Button6, { disabled: !newGroupName.trim() || selectedCount === 0, onClick: saveGroup, size: "xs", type: "button", variant: "outline", children: t("push.saveGroupBtn") })
         ] }) : null
       ] }),
-      /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
-        /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
-          /* @__PURE__ */ jsxs5("h3", { className: "fmm-section-title", children: [
+      /* @__PURE__ */ jsxs6("div", { className: "fmm-section", children: [
+        /* @__PURE__ */ jsxs6("div", { className: "fmm-section-head", children: [
+          /* @__PURE__ */ jsxs6("h3", { className: "fmm-section-title", children: [
             t("push.targetsHeading"),
             " (",
             selectedCount,
             " selected)"
           ] }),
-          /* @__PURE__ */ jsxs5(Button5, { disabled: running, onClick: onRefreshFleet, size: "xs", type: "button", variant: "ghost", children: [
-            /* @__PURE__ */ jsx5(Codicon5, { name: "refresh", size: "0.8rem" }),
-            /* @__PURE__ */ jsx5("span", { children: "Refresh Agents" })
+          /* @__PURE__ */ jsxs6(Button6, { disabled: running, onClick: onRefreshFleet, size: "xs", type: "button", variant: "ghost", children: [
+            /* @__PURE__ */ jsx6(Codicon6, { name: "refresh", size: "0.8rem" }),
+            /* @__PURE__ */ jsx6("span", { children: "Refresh Agents" })
           ] })
         ] }),
         groupedByMachine.map((machine) => {
@@ -4821,10 +5239,10 @@ function PushDrawer({
           const selectedInMachine = selectableInMachine.filter((i) => decisions[i.target.key]?.selected);
           const allChecked = selectableInMachine.length > 0 && selectedInMachine.length === selectableInMachine.length;
           const someChecked = selectedInMachine.length > 0 && selectedInMachine.length < selectableInMachine.length;
-          return /* @__PURE__ */ jsxs5("div", { className: "mb-4", children: [
-            /* @__PURE__ */ jsxs5("div", { className: "mb-1.5 flex items-center justify-between px-1", children: [
-              /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
-                /* @__PURE__ */ jsx5(
+          return /* @__PURE__ */ jsxs6("div", { className: "mb-4", children: [
+            /* @__PURE__ */ jsxs6("div", { className: "mb-1.5 flex items-center justify-between px-1", children: [
+              /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-2", children: [
+                /* @__PURE__ */ jsx6(
                   Checkbox,
                   {
                     "aria-label": `Select all on ${machine.label}`,
@@ -4833,16 +5251,16 @@ function PushDrawer({
                     onCheckedChange: (v) => toggleMachineAll(machine.connectionId, v === true)
                   }
                 ),
-                /* @__PURE__ */ jsx5(ConnectionGlyph, { connection: { kind: machine.kind } }),
-                /* @__PURE__ */ jsx5("span", { className: "text-sm font-medium", children: machine.label })
+                /* @__PURE__ */ jsx6(ConnectionGlyph, { connection: { kind: machine.kind } }),
+                /* @__PURE__ */ jsx6("span", { className: "text-sm font-medium", children: machine.label })
               ] }),
-              /* @__PURE__ */ jsxs5("span", { className: "fmm-signal", children: [
+              /* @__PURE__ */ jsxs6("span", { className: "fmm-signal", children: [
                 selectedInMachine.length,
                 "/",
                 machine.items.length
               ] })
             ] }),
-            /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group", children: machine.items.map((insp) => {
+            /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group", children: machine.items.map((insp) => {
               const tInfo = insp.target;
               const dec = decisions[tInfo.key] ?? defaultDecision(false);
               const issues = (preflightMap.get(tInfo.key) ?? []).filter(
@@ -4850,10 +5268,10 @@ function PushDrawer({
               );
               const outcome = outcomes[tInfo.key];
               const isSource = tInfo.key === sourceAgentKey;
-              return /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "w-full", children: [
-                /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center justify-between gap-3", children: [
-                  /* @__PURE__ */ jsxs5("div", { className: "flex min-w-0 items-center gap-2.5", children: [
-                    /* @__PURE__ */ jsx5(
+              return /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs6("div", { className: "w-full", children: [
+                /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center justify-between gap-3", children: [
+                  /* @__PURE__ */ jsxs6("div", { className: "flex min-w-0 items-center gap-2.5", children: [
+                    /* @__PURE__ */ jsx6(
                       Checkbox,
                       {
                         checked: dec.selected,
@@ -4861,41 +5279,41 @@ function PushDrawer({
                         onCheckedChange: (v) => toggleTarget(tInfo.key, v === true)
                       }
                     ),
-                    /* @__PURE__ */ jsx5(AgentOrb, { connectionId: tInfo.connectionId, profile: tInfo.targetProfile, size: 22 }),
-                    /* @__PURE__ */ jsxs5("div", { className: "min-w-0", children: [
-                      /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-2", children: [
-                        /* @__PURE__ */ jsx5("span", { className: "text-sm font-medium", children: tInfo.displayName || tInfo.targetProfile }),
-                        /* @__PURE__ */ jsx5("span", { className: "fmm-mono text-xs text-muted-foreground", children: tInfo.handle }),
-                        isSource ? /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: "muted", children: "Loaded source" }) : null
+                    /* @__PURE__ */ jsx6(AgentOrb, { connectionId: tInfo.connectionId, profile: tInfo.targetProfile, size: 22 }),
+                    /* @__PURE__ */ jsxs6("div", { className: "min-w-0", children: [
+                      /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-2", children: [
+                        /* @__PURE__ */ jsx6("span", { className: "text-sm font-medium", children: tInfo.displayName || tInfo.targetProfile }),
+                        /* @__PURE__ */ jsx6("span", { className: "fmm-mono text-xs text-muted-foreground", children: tInfo.handle }),
+                        isSource ? /* @__PURE__ */ jsx6(Badge6, { size: "xs", variant: "muted", children: "Loaded source" }) : null
                       ] }),
-                      insp.ok ? tInfo.primaryModel ? /* @__PURE__ */ jsx5("div", { className: "fmm-mono fmm-meta-micro", children: tInfo.primaryModel }) : null : /* @__PURE__ */ jsx5("div", { className: "text-xs text-destructive", children: insp.error })
+                      insp.ok ? tInfo.primaryModel ? /* @__PURE__ */ jsx6("div", { className: "fmm-mono fmm-meta-micro", children: tInfo.primaryModel }) : null : /* @__PURE__ */ jsx6("div", { className: "text-xs text-destructive", children: insp.error })
                     ] })
                   ] }),
-                  /* @__PURE__ */ jsx5("div", { className: "flex items-center gap-2", children: outcome ? /* @__PURE__ */ jsxs5(
-                    Badge5,
+                  /* @__PURE__ */ jsx6("div", { className: "flex items-center gap-2", children: outcome ? /* @__PURE__ */ jsxs6(
+                    Badge6,
                     {
                       variant: outcome.status === "verified" ? "success" : outcome.status === "conflict" ? "warn" : outcome.status === "error" ? "destructive" : "muted",
                       children: [
-                        /* @__PURE__ */ jsx5(
+                        /* @__PURE__ */ jsx6(
                           StatusDot,
                           {
                             tone: outcome.status === "verified" ? "good" : outcome.status === "conflict" ? "warn" : outcome.status === "error" ? "bad" : "muted"
                           }
                         ),
-                        /* @__PURE__ */ jsx5("span", { children: outcome.status === "verified" ? "Synced" : outcome.status === "running" ? "Syncing\u2026" : outcome.status })
+                        /* @__PURE__ */ jsx6("span", { children: outcome.status === "verified" ? "Synced" : outcome.status === "running" ? "Syncing\u2026" : outcome.status })
                       ]
                     }
                   ) : null })
                 ] }),
-                dec.selected && issues.length > 0 ? /* @__PURE__ */ jsx5("div", { className: "mt-2 space-y-1.5 pl-7", children: issues.map((issue, idx) => /* @__PURE__ */ jsxs5(
+                dec.selected && issues.length > 0 ? /* @__PURE__ */ jsx6("div", { className: "mt-2 space-y-1.5 pl-7", children: issues.map((issue, idx) => /* @__PURE__ */ jsxs6(
                   "div",
                   {
                     className: issue.severity === "error" ? "fmm-banner-danger" : "fmm-banner-warn",
                     children: [
-                      /* @__PURE__ */ jsx5("span", { className: "min-w-0 flex-1", children: issue.message }),
-                      /* @__PURE__ */ jsxs5("div", { className: "flex shrink-0 items-center gap-1.5", children: [
-                        issue.canSkipPlane ? /* @__PURE__ */ jsxs5(
-                          Button5,
+                      /* @__PURE__ */ jsx6("span", { className: "min-w-0 flex-1", children: issue.message }),
+                      /* @__PURE__ */ jsxs6("div", { className: "flex shrink-0 items-center gap-1.5", children: [
+                        issue.canSkipPlane ? /* @__PURE__ */ jsxs6(
+                          Button6,
                           {
                             onClick: () => setDecisions((prev) => ({
                               ...prev,
@@ -4913,8 +5331,8 @@ function PushDrawer({
                             ]
                           }
                         ) : null,
-                        issue.code === "missing_credentials" && issue.provider ? /* @__PURE__ */ jsxs5(
-                          Select4,
+                        issue.code === "missing_credentials" && issue.provider ? /* @__PURE__ */ jsxs6(
+                          Select5,
                           {
                             onValueChange: (newProv) => setDecisions((prev) => ({
                               ...prev,
@@ -4925,8 +5343,8 @@ function PushDrawer({
                             })),
                             value: dec.providerRemap[issue.provider] ?? "",
                             children: [
-                              /* @__PURE__ */ jsx5(SelectTrigger4, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue4, { placeholder: "Remap provider\u2026" }) }),
-                              /* @__PURE__ */ jsx5(SelectContent4, { children: insp.authenticatedProviders.map((ap) => /* @__PURE__ */ jsxs5(SelectItem4, { value: ap, children: [
+                              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Remap provider\u2026" }) }),
+                              /* @__PURE__ */ jsx6(SelectContent5, { children: insp.authenticatedProviders.map((ap) => /* @__PURE__ */ jsxs6(SelectItem5, { value: ap, children: [
                                 "Use ",
                                 ap
                               ] }, ap)) })
@@ -4938,29 +5356,29 @@ function PushDrawer({
                   },
                   idx
                 )) }) : null,
-                outcome?.message && outcome.status !== "skipped" ? /* @__PURE__ */ jsx5("div", { className: "mt-1.5 pl-7 text-xs text-muted-foreground", children: outcome.message }) : null
+                outcome?.message && outcome.status !== "skipped" ? /* @__PURE__ */ jsx6("div", { className: "mt-1.5 pl-7 text-xs text-muted-foreground", children: outcome.message }) : null
               ] }) }, tInfo.key);
             }) })
           ] }, machine.connectionId);
         })
       ] }),
-      outcomeList.some((o) => o.status === "verified") ? /* @__PURE__ */ jsxs5("div", { className: "fmm-banner-info", children: [
-        /* @__PURE__ */ jsx5(Codicon5, { name: "info", size: "0.9rem" }),
-        /* @__PURE__ */ jsx5("span", { children: t("workspace.activeSessionNote") })
+      outcomeList.some((o) => o.status === "verified") ? /* @__PURE__ */ jsxs6("div", { className: "fmm-banner-info", children: [
+        /* @__PURE__ */ jsx6(Codicon6, { name: "info", size: "0.9rem" }),
+        /* @__PURE__ */ jsx6("span", { children: t("workspace.activeSessionNote") })
       ] }) : null
     ] }),
-    /* @__PURE__ */ jsxs5(DialogFooter4, { children: [
-      /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => onOpenChange(false), type: "button", variant: "outline", children: "Close" }),
-      /* @__PURE__ */ jsxs5(Button5, { disabled: running || selectedCount === 0, onClick: executePush, type: "button", children: [
-        /* @__PURE__ */ jsx5(Codicon5, { name: running ? "loading" : "cloud-upload", size: "0.85rem", spinning: running }),
-        /* @__PURE__ */ jsx5("span", { children: running ? t("push.pushing") : `${t("push.runPush")} (${selectedCount})` })
+    /* @__PURE__ */ jsxs6(DialogFooter4, { children: [
+      /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => onOpenChange(false), type: "button", variant: "outline", children: "Close" }),
+      /* @__PURE__ */ jsxs6(Button6, { disabled: running || selectedCount === 0, onClick: executePush, type: "button", children: [
+        /* @__PURE__ */ jsx6(Codicon6, { name: running ? "loading" : "cloud-upload", size: "0.85rem", spinning: running }),
+        /* @__PURE__ */ jsx6("span", { children: running ? t("push.pushing") : `${t("push.runPush")} (${selectedCount})` })
       ] })
     ] })
   ] }) });
 }
 
 // src-desktop/components/MatrixWorkspace.tsx
-import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
+import { jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
 var UI_MODE_STORAGE_KEY = "ui_mode";
 var EXACT_SYNC_MERGE = {
   auxiliary: "replace",
@@ -4995,7 +5413,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const activeProfile = useValue(host2.state.profile);
   const activeConnId = useValue(host2.state.connectionId);
   const pushOpen = useValue(pushDrawerAtom);
-  const [uiMode, setUiModeState] = useState6(
+  const [uiMode, setUiModeState] = useState7(
     () => ctx.storage.get(UI_MODE_STORAGE_KEY, "simple") === "advanced" ? "advanced" : "simple"
   );
   const setUiMode = useCallback2(
@@ -5005,28 +5423,28 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     },
     [ctx]
   );
-  const [railMode, setRailMode] = useState6("packs");
-  const [searchText, setSearchText] = useState6("");
-  const [activeTab, setActiveTab] = useState6("auxiliary");
-  const [pack, setPack] = useState6(
+  const [railMode, setRailMode] = useState7("packs");
+  const [searchText, setSearchText] = useState7("");
+  const [activeTab, setActiveTab] = useState7("auxiliary");
+  const [pack, setPack] = useState7(
     () => createBlankPack("live-routing", "Loading Agent\u2026")
   );
-  const [dirty, setDirty] = useState6(false);
-  const [selectedAgentKey, setSelectedAgentKey] = useState6("");
-  const [loadingAgent, setLoadingAgent] = useState6(false);
-  const [sourcePlugins, setSourcePlugins] = useState6([]);
-  const [liveSourceInspection, setLiveSourceInspection] = useState6(null);
+  const [dirty, setDirty] = useState7(false);
+  const [selectedAgentKey, setSelectedAgentKey] = useState7("");
+  const [loadingAgent, setLoadingAgent] = useState7(false);
+  const [sourcePlugins, setSourcePlugins] = useState7([]);
+  const [liveSourceInspection, setLiveSourceInspection] = useState7(null);
   const initialHydratedRef = useRef2(false);
-  const [saveOpen, setSaveOpen] = useState6(false);
-  const [saveTitle, setSaveTitle] = useState6("");
-  const [saveDesc, setSaveDesc] = useState6("");
-  const [importOpen, setImportOpen] = useState6(false);
-  const [importText, setImportText] = useState6("");
-  const [importError, setImportError] = useState6(null);
-  const [exportPack, setExportPack] = useState6(null);
-  const [exportFormat, setExportFormat] = useState6("yaml");
-  const [deleteTargetName, setDeleteTargetName] = useState6(null);
-  const [restoreTarget, setRestoreTarget] = useState6(null);
+  const [saveOpen, setSaveOpen] = useState7(false);
+  const [saveTitle, setSaveTitle] = useState7("");
+  const [saveDesc, setSaveDesc] = useState7("");
+  const [importOpen, setImportOpen] = useState7(false);
+  const [importText, setImportText] = useState7("");
+  const [importError, setImportError] = useState7(null);
+  const [exportPack, setExportPack] = useState7(null);
+  const [exportFormat, setExportFormat] = useState7("yaml");
+  const [deleteTargetName, setDeleteTargetName] = useState7(null);
+  const [restoreTarget, setRestoreTarget] = useState7(null);
   const packsQuery = useQuery({
     queryKey: ["fmm-packs"],
     queryFn: () => listStoredPacks(ctx)
@@ -5195,28 +5613,31 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       (s) => s.label.toLowerCase().includes(q) || s.snapshot_id.toLowerCase().includes(q) || (s.handle || s.profile).toLowerCase().includes(q)
     );
   }, [snapshotsQuery.data, searchText]);
-  const toggleScope = (plane) => {
+  const toggleScope = (plane, jumpToPrimaryOnEnable = false) => {
     const sourceInsp = (selectedAgentKey ? inspections.find((i) => i.ok && i.target.key === selectedAgentKey) : void 0) ?? liveSourceInspection ?? (preferredTarget ? inspections.find((i) => i.ok && i.target.key === preferredTarget.key) : void 0);
+    const enabling = !pack.scope[plane];
     updatePack((prev) => {
-      const enabling = !prev.scope[plane];
       const next = {
         ...prev,
         scope: { ...prev.scope, [plane]: enabling }
       };
-      if (enabling && sourceInsp?.ok) {
-        const raw = sourceInsp.rawConfig;
-        if (plane === "model" && !next.model && isPlainObject(raw.model)) {
-          next.model = stripSecrets(raw.model);
+      if (enabling) {
+        const raw = sourceInsp?.ok ? sourceInsp.rawConfig : {};
+        if (plane === "model" && !next.model) {
+          next.model = isPlainObject(raw.model) ? stripSecrets(raw.model) : { provider: "", default: "", reasoning_effort: "" };
         }
-        if (plane === "fallback_providers" && !next.fallback_providers && Array.isArray(raw.fallback_providers)) {
-          next.fallback_providers = stripSecrets(raw.fallback_providers);
+        if (plane === "fallback_providers" && !next.fallback_providers) {
+          next.fallback_providers = Array.isArray(raw.fallback_providers) ? stripSecrets(raw.fallback_providers) : [];
         }
-        if (plane === "providers" && !next.providers && isPlainObject(raw.providers)) {
-          next.providers = sanitizeProviderStubs(raw.providers);
+        if (plane === "providers" && !next.providers) {
+          next.providers = isPlainObject(raw.providers) ? sanitizeProviderStubs(raw.providers) : {};
         }
       }
       return next;
     });
+    if (jumpToPrimaryOnEnable && enabling && (plane === "model" || plane === "fallback_providers" || plane === "providers")) {
+      setActiveTab("primary");
+    }
   };
   const availableProfilesOnActive = useMemo4(
     () => targets.filter((tgt) => tgt.connectionId === (activeConnId || "local")).map((tgt) => tgt.targetProfile),
@@ -5227,17 +5648,27 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     () => targets.find((tgt) => tgt.key === selectedAgentKey) ?? null,
     [targets, selectedAgentKey]
   );
-  const sourceMainModel = useMemo4(() => {
-    const sourceInsp = selectedAgentKey ? inspections.find((i) => i.ok && i.target.key === selectedAgentKey) ?? (liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey ? liveSourceInspection : void 0) : liveSourceInspection;
-    const rawModel = sourceInsp?.rawConfig?.model;
-    return isPlainObject(rawModel) ? rawModel : void 0;
+  const activeSourceInspection = useMemo4(() => {
+    return selectedAgentKey ? inspections.find((i) => i.ok && i.target.key === selectedAgentKey) ?? (liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey ? liveSourceInspection : void 0) : liveSourceInspection;
   }, [selectedAgentKey, inspections, liveSourceInspection]);
-  return /* @__PURE__ */ jsxs6("div", { className: "fmm-root", children: [
-    /* @__PURE__ */ jsx6(
+  const sourceMainModel = useMemo4(() => {
+    const rawModel = activeSourceInspection?.rawConfig?.model;
+    return isPlainObject(rawModel) ? rawModel : void 0;
+  }, [activeSourceInspection]);
+  const sourceFallbacks = useMemo4(() => {
+    const rawFb = activeSourceInspection?.rawConfig?.fallback_providers;
+    return Array.isArray(rawFb) ? stripSecrets(rawFb) : void 0;
+  }, [activeSourceInspection]);
+  const sourceProviders = useMemo4(() => {
+    const rawProv = activeSourceInspection?.rawConfig?.providers;
+    return isPlainObject(rawProv) ? sanitizeProviderStubs(rawProv) : void 0;
+  }, [activeSourceInspection]);
+  return /* @__PURE__ */ jsxs7("div", { className: "fmm-root", children: [
+    /* @__PURE__ */ jsx7(
       PanelHeader,
       {
-        actions: /* @__PURE__ */ jsxs6("div", { className: "fmm-header-controls", children: [
-          /* @__PURE__ */ jsx6(
+        actions: /* @__PURE__ */ jsxs7("div", { className: "fmm-header-controls", children: [
+          /* @__PURE__ */ jsx7(
             SegmentedControl4,
             {
               onChange: setUiMode,
@@ -5249,12 +5680,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               value: uiMode
             }
           ),
-          /* @__PURE__ */ jsxs6(Button6, { onClick: openSaveDialog, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
-            /* @__PURE__ */ jsx6(Codicon6, { name: "save", size: "0.85rem" }),
-            /* @__PURE__ */ jsx6("span", { children: t("workspace.savePack") })
+          /* @__PURE__ */ jsxs7(Button7, { onClick: openSaveDialog, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
+            /* @__PURE__ */ jsx7(Codicon7, { name: "save", size: "0.85rem" }),
+            /* @__PURE__ */ jsx7("span", { children: t("workspace.savePack") })
           ] }),
-          /* @__PURE__ */ jsxs6(
-            Button6,
+          /* @__PURE__ */ jsxs7(
+            Button7,
             {
               disabled: errorIssues.length > 0 || loadingAgent,
               onClick: () => pushDrawerAtom.set(true),
@@ -5262,22 +5693,22 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               type: "button",
               variant: "default",
               children: [
-                /* @__PURE__ */ jsx6(Codicon6, { name: "cloud-upload", size: "0.85rem" }),
-                /* @__PURE__ */ jsx6("span", { children: t("workspace.pushCta") })
+                /* @__PURE__ */ jsx7(Codicon7, { name: "cloud-upload", size: "0.85rem" }),
+                /* @__PURE__ */ jsx7("span", { children: t("workspace.pushCta") })
               ]
             }
           )
         ] }),
-        meta: dirty ? /* @__PURE__ */ jsx6(Badge6, { size: "xs", variant: "warn", children: t("workspace.unsavedChanges") }) : loadingAgent ? /* @__PURE__ */ jsx6(Badge6, { size: "xs", variant: "muted", children: "Loading\u2026" }) : null,
+        meta: dirty ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "warn", children: t("workspace.unsavedChanges") }) : loadingAgent ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "muted", children: "Loading\u2026" }) : null,
         subtitle: pack.source_hint ? `Loaded from ${pack.source_hint}` : t("plugin.subtitle"),
         title: pack.title || t("plugin.title")
       }
     ),
-    /* @__PURE__ */ jsxs6("div", { className: "fmm-scope-bar", children: [
-      /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-2", children: [
-        /* @__PURE__ */ jsx6("span", { className: "fmm-signal", children: "Agent" }),
-        /* @__PURE__ */ jsxs6(
-          Select5,
+    /* @__PURE__ */ jsxs7("div", { className: "fmm-scope-bar", children: [
+      /* @__PURE__ */ jsxs7("div", { className: "flex flex-wrap items-center gap-2", children: [
+        /* @__PURE__ */ jsx7("span", { className: "fmm-signal", children: "Agent" }),
+        /* @__PURE__ */ jsxs7(
+          Select6,
           {
             disabled: loadingAgent || reachableTargets.length === 0,
             onValueChange: (key) => {
@@ -5286,8 +5717,8 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             },
             value: selectedAgentKey,
             children: [
-              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-60", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Choose an agent to load\u2026" }) }),
-              /* @__PURE__ */ jsx6(SelectContent5, { children: reachableTargets.map((tgt) => /* @__PURE__ */ jsxs6(SelectItem5, { value: tgt.key, children: [
+              /* @__PURE__ */ jsx7(SelectTrigger6, { className: "w-60", size: "sm", children: /* @__PURE__ */ jsx7(SelectValue6, { placeholder: "Choose an agent to load\u2026" }) }),
+              /* @__PURE__ */ jsx7(SelectContent6, { children: reachableTargets.map((tgt) => /* @__PURE__ */ jsxs7(SelectItem6, { value: tgt.key, children: [
                 tgt.displayName || tgt.targetProfile,
                 " (",
                 tgt.handle,
@@ -5297,8 +5728,8 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             ]
           }
         ),
-        /* @__PURE__ */ jsxs6(
-          Button6,
+        /* @__PURE__ */ jsxs7(
+          Button7,
           {
             disabled: loadingAgent || !selectedTargetObj,
             onClick: () => selectedTargetObj && void loadAgentIntoDisplay(selectedTargetObj, true),
@@ -5306,16 +5737,16 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             type: "button",
             variant: "ghost",
             children: [
-              /* @__PURE__ */ jsx6(Codicon6, { name: loadingAgent ? "loading" : "refresh", size: "0.8rem", spinning: loadingAgent }),
-              /* @__PURE__ */ jsx6("span", { children: "Reload" })
+              /* @__PURE__ */ jsx7(Codicon7, { name: loadingAgent ? "loading" : "refresh", size: "0.8rem", spinning: loadingAgent }),
+              /* @__PURE__ */ jsx7("span", { children: "Reload" })
             ]
           }
         )
       ] }),
-      uiMode === "simple" ? (packsQuery.data?.length ?? 0) > 0 ? /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-2", children: [
-        /* @__PURE__ */ jsx6("span", { className: "fmm-signal", children: "Saved Profile" }),
-        /* @__PURE__ */ jsxs6(
-          Select5,
+      uiMode === "simple" ? (packsQuery.data?.length ?? 0) > 0 ? /* @__PURE__ */ jsxs7("div", { className: "flex items-center gap-2", children: [
+        /* @__PURE__ */ jsx7("span", { className: "fmm-signal", children: "Saved Profile" }),
+        /* @__PURE__ */ jsxs7(
+          Select6,
           {
             onValueChange: (name) => {
               const summary = (packsQuery.data ?? []).find((p) => p.name === name);
@@ -5323,67 +5754,67 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             },
             value: !selectedAgentKey ? pack.name : "",
             children: [
-              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-52", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Load saved profile\u2026" }) }),
-              /* @__PURE__ */ jsx6(SelectContent5, { children: (packsQuery.data ?? []).map((summary) => /* @__PURE__ */ jsx6(SelectItem5, { value: summary.name, children: summary.title }, summary.name)) })
+              /* @__PURE__ */ jsx7(SelectTrigger6, { className: "w-52", size: "sm", children: /* @__PURE__ */ jsx7(SelectValue6, { placeholder: "Load saved profile\u2026" }) }),
+              /* @__PURE__ */ jsx7(SelectContent6, { children: (packsQuery.data ?? []).map((summary) => /* @__PURE__ */ jsx7(SelectItem6, { value: summary.name, children: summary.title }, summary.name)) })
             ]
           }
         )
-      ] }) : null : /* @__PURE__ */ jsxs6("div", { className: "fmm-scope-pills", children: [
-        /* @__PURE__ */ jsx6("span", { className: "fmm-signal mr-1", children: t("workspace.scopeLabel") }),
+      ] }) : null : /* @__PURE__ */ jsxs7("div", { className: "fmm-scope-pills", children: [
+        /* @__PURE__ */ jsx7("span", { className: "fmm-signal mr-1", children: t("workspace.scopeLabel") }),
         [
           ["auxiliary", "Auxiliary"],
           ["delegation", "Delegation"],
           ["moa", "MoA"]
-        ].map(([key, label]) => /* @__PURE__ */ jsxs6(
+        ].map(([key, label]) => /* @__PURE__ */ jsxs7(
           "button",
           {
             className: "fmm-scope-chip",
             "data-active": pack.scope[key] ? "true" : "false",
-            onClick: () => toggleScope(key),
+            onClick: () => toggleScope(key, true),
             type: "button",
             children: [
-              /* @__PURE__ */ jsx6(Codicon6, { name: pack.scope[key] ? "check" : "circle-outline", size: "0.75rem" }),
-              /* @__PURE__ */ jsx6("span", { children: label })
+              /* @__PURE__ */ jsx7(Codicon7, { name: pack.scope[key] ? "check" : "circle-outline", size: "0.75rem" }),
+              /* @__PURE__ */ jsx7("span", { children: label })
             ]
           },
           key
         )),
-        /* @__PURE__ */ jsx6(Separator, { className: "mx-1 h-4", orientation: "vertical" }),
+        /* @__PURE__ */ jsx7(Separator, { className: "mx-1 h-4", orientation: "vertical" }),
         [
           ["model", "Main Model"],
           ["fallback_providers", "Fallbacks"],
           ["providers", "Providers"]
-        ].map(([key, label]) => /* @__PURE__ */ jsxs6(
+        ].map(([key, label]) => /* @__PURE__ */ jsxs7(
           "button",
           {
             className: "fmm-scope-chip",
             "data-active": pack.scope[key] ? "true" : "false",
             "data-optin": "true",
-            onClick: () => toggleScope(key),
+            onClick: () => toggleScope(key, true),
             type: "button",
             children: [
-              /* @__PURE__ */ jsx6(Codicon6, { name: pack.scope[key] ? "check" : "add", size: "0.75rem" }),
-              /* @__PURE__ */ jsx6("span", { children: label })
+              /* @__PURE__ */ jsx7(Codicon7, { name: pack.scope[key] ? "check" : "add", size: "0.75rem" }),
+              /* @__PURE__ */ jsx7("span", { children: label })
             ]
           },
           key
         ))
       ] })
     ] }),
-    errorIssues.length > 0 ? /* @__PURE__ */ jsx6("div", { className: "px-5 pt-3", children: /* @__PURE__ */ jsx6("div", { className: "fmm-banner-danger", children: /* @__PURE__ */ jsxs6("div", { children: [
-      /* @__PURE__ */ jsxs6("strong", { children: [
+    errorIssues.length > 0 ? /* @__PURE__ */ jsx7("div", { className: "px-5 pt-3", children: /* @__PURE__ */ jsx7("div", { className: "fmm-banner-danger", children: /* @__PURE__ */ jsxs7("div", { children: [
+      /* @__PURE__ */ jsxs7("strong", { children: [
         errorIssues.length,
         " error(s) to fix before pushing:"
       ] }),
       " ",
       errorIssues[0].message
     ] }) }) }) : null,
-    /* @__PURE__ */ jsxs6(PanelBody, { className: "fmm-panel-body", children: [
-      uiMode === "advanced" ? /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-col", children: [
-        /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-actions", children: [
-          /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-1.5", children: [
-            /* @__PURE__ */ jsxs6(
-              Button6,
+    /* @__PURE__ */ jsxs7(PanelBody, { className: "fmm-panel-body", children: [
+      uiMode === "advanced" ? /* @__PURE__ */ jsxs7("div", { className: "fmm-rail-col", children: [
+        /* @__PURE__ */ jsxs7("div", { className: "fmm-rail-actions", children: [
+          /* @__PURE__ */ jsxs7("div", { className: "flex items-center gap-1.5", children: [
+            /* @__PURE__ */ jsxs7(
+              Button7,
               {
                 className: "flex-1",
                 onClick: () => {
@@ -5394,13 +5825,13 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                 type: "button",
                 variant: "outline",
                 children: [
-                  /* @__PURE__ */ jsx6(Codicon6, { name: "cloud-download", size: "0.75rem" }),
-                  /* @__PURE__ */ jsx6("span", { children: "Import" })
+                  /* @__PURE__ */ jsx7(Codicon7, { name: "cloud-download", size: "0.75rem" }),
+                  /* @__PURE__ */ jsx7("span", { children: "Import" })
                 ]
               }
             ),
-            /* @__PURE__ */ jsxs6(
-              Button6,
+            /* @__PURE__ */ jsxs7(
+              Button7,
               {
                 className: "flex-1",
                 onClick: () => setExportPack(pack),
@@ -5408,13 +5839,13 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                 type: "button",
                 variant: "outline",
                 children: [
-                  /* @__PURE__ */ jsx6(Codicon6, { name: "export", size: "0.75rem" }),
-                  /* @__PURE__ */ jsx6("span", { children: "Export" })
+                  /* @__PURE__ */ jsx7(Codicon7, { name: "export", size: "0.75rem" }),
+                  /* @__PURE__ */ jsx7("span", { children: "Export" })
                 ]
               }
             )
           ] }),
-          /* @__PURE__ */ jsx6(
+          /* @__PURE__ */ jsx7(
             SegmentedControl4,
             {
               className: "w-full",
@@ -5427,21 +5858,21 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             }
           )
         ] }),
-        /* @__PURE__ */ jsx6(
+        /* @__PURE__ */ jsx7(
           PanelList,
           {
             className: "fmm-panel-list",
             onSearchChange: setSearchText,
             searchPlaceholder: t("library.searchPlaceholder"),
             searchValue: searchText,
-            children: railMode === "packs" ? filteredPacks.length === 0 ? /* @__PURE__ */ jsx6(
+            children: railMode === "packs" ? filteredPacks.length === 0 ? /* @__PURE__ */ jsx7(
               PanelEmpty,
               {
                 description: t("library.emptyPacksDesc"),
                 icon: "layers",
                 title: t("library.emptyPacks")
               }
-            ) : filteredPacks.map((summary) => /* @__PURE__ */ jsx6("div", { className: "mb-1", children: /* @__PURE__ */ jsx6(
+            ) : filteredPacks.map((summary) => /* @__PURE__ */ jsx7("div", { className: "mb-1", children: /* @__PURE__ */ jsx7(
               PanelListRow,
               {
                 active: !selectedAgentKey && pack.name === summary.name,
@@ -5462,16 +5893,16 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                     onSelect: () => setDeleteTargetName(summary.name)
                   }
                 ],
-                meta: /* @__PURE__ */ jsxs6("span", { className: "flex items-center gap-1", children: [
-                  summary.scope.auxiliary ? /* @__PURE__ */ jsxs6(PanelPill, { tone: "muted", children: [
+                meta: /* @__PURE__ */ jsxs7("span", { className: "flex items-center gap-1", children: [
+                  summary.scope.auxiliary ? /* @__PURE__ */ jsxs7(PanelPill, { tone: "muted", children: [
                     "AUX ",
                     summary.aux_configured_count
                   ] }) : null,
-                  summary.scope.delegation ? /* @__PURE__ */ jsxs6(PanelPill, { tone: "muted", children: [
+                  summary.scope.delegation ? /* @__PURE__ */ jsxs7(PanelPill, { tone: "muted", children: [
                     "R ",
                     summary.routes_count
                   ] }) : null,
-                  summary.scope.moa ? /* @__PURE__ */ jsxs6(PanelPill, { tone: "muted", children: [
+                  summary.scope.moa ? /* @__PURE__ */ jsxs7(PanelPill, { tone: "muted", children: [
                     "MOA ",
                     summary.moa_presets_count
                   ] }) : null
@@ -5480,14 +5911,14 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                 rowKey: summary.name,
                 title: summary.title
               }
-            ) }, summary.name)) : filteredSnapshots.length === 0 ? /* @__PURE__ */ jsx6(
+            ) }, summary.name)) : filteredSnapshots.length === 0 ? /* @__PURE__ */ jsx7(
               PanelEmpty,
               {
                 description: t("library.emptySnapshotsDesc"),
                 icon: "history",
                 title: t("library.emptySnapshots")
               }
-            ) : filteredSnapshots.map((snap) => /* @__PURE__ */ jsx6(
+            ) : filteredSnapshots.map((snap) => /* @__PURE__ */ jsx7(
               PanelListRow,
               {
                 active: false,
@@ -5502,44 +5933,43 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           }
         )
       ] }) : null,
-      /* @__PURE__ */ jsxs6(PanelDetail, { children: [
-        /* @__PURE__ */ jsx6("div", { className: "fmm-tabs-bar", children: /* @__PURE__ */ jsx6(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs6(TabsList, { children: [
-          /* @__PURE__ */ jsx6(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
-          /* @__PURE__ */ jsx6(TabsTrigger, { value: "delegation", children: t("workspace.tabDelegation") }),
-          /* @__PURE__ */ jsx6(TabsTrigger, { value: "moa", children: t("workspace.tabMoa") })
+      /* @__PURE__ */ jsxs7(PanelDetail, { children: [
+        /* @__PURE__ */ jsx7("div", { className: "fmm-tabs-bar", children: /* @__PURE__ */ jsx7(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs7(TabsList, { children: [
+          /* @__PURE__ */ jsx7(TabsTrigger, { value: "primary", children: t("workspace.tabPrimary") }),
+          /* @__PURE__ */ jsx7(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
+          /* @__PURE__ */ jsx7(TabsTrigger, { value: "delegation", children: t("workspace.tabDelegation") }),
+          /* @__PURE__ */ jsx7(TabsTrigger, { value: "moa", children: t("workspace.tabMoa") })
         ] }) }) }),
-        /* @__PURE__ */ jsxs6("div", { className: "pt-2", children: [
-          pack.scope.model ? /* @__PURE__ */ jsxs6("div", { className: "fmm-section mb-4", children: [
-            /* @__PURE__ */ jsx6(PanelSectionLabel, { className: "mb-2", children: "Primary Agent Model (Opt-in)" }),
-            /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
-              ListRow4,
-              {
-                action: /* @__PURE__ */ jsx6(
-                  ModelSlotPicker,
-                  {
-                    allowAuto: false,
-                    model: pack.model?.default || "",
-                    onChange: (next) => updatePack((prev) => ({
-                      ...prev,
-                      model: {
-                        ...prev.model ?? {},
-                        provider: next.provider,
-                        default: next.model,
-                        reasoning_effort: next.reasoning_effort ?? prev.model?.reasoning_effort
-                      }
-                    })),
-                    ownerConnectionId: activeConnId ?? void 0,
-                    profile: activeProfile,
-                    provider: pack.model?.provider || "",
-                    reasoningEffort: pack.model?.reasoning_effort || ""
-                  }
-                ),
-                description: "Included because Main Model is toggled on for this push.",
-                title: "Primary Model"
-              }
-            ) }) }) })
-          ] }) : null,
-          activeTab === "auxiliary" ? /* @__PURE__ */ jsx6(
+        /* @__PURE__ */ jsxs7("div", { className: "pt-2", children: [
+          activeTab === "primary" ? /* @__PURE__ */ jsx7(
+            PrimaryModelEditor,
+            {
+              onTogglePlane: (plane) => toggleScope(plane, false),
+              onUpdateFallbacks: (nextFallbacks) => updatePack((prev) => ({
+                ...prev,
+                scope: { ...prev.scope, fallback_providers: true },
+                fallback_providers: nextFallbacks
+              })),
+              onUpdateModel: (nextModel) => updatePack((prev) => ({
+                ...prev,
+                scope: { ...prev.scope, model: true },
+                model: nextModel
+              })),
+              onUpdateProviders: (nextProviders) => updatePack((prev) => ({
+                ...prev,
+                scope: { ...prev.scope, providers: true },
+                providers: nextProviders
+              })),
+              ownerConnectionId: activeConnId ?? void 0,
+              pack,
+              profile: activeProfile,
+              simpleMode: uiMode === "simple",
+              sourceFallbacks,
+              sourceMainModel,
+              sourceProviders
+            }
+          ) : null,
+          activeTab === "auxiliary" ? /* @__PURE__ */ jsx7(
             AuxiliaryEditor,
             {
               auxiliary: pack.auxiliary,
@@ -5550,7 +5980,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               simpleMode: uiMode === "simple"
             }
           ) : null,
-          activeTab === "delegation" ? /* @__PURE__ */ jsx6(
+          activeTab === "delegation" ? /* @__PURE__ */ jsx7(
             DelegationEditor,
             {
               availableProfiles: availableProfilesOnActive,
@@ -5562,7 +5992,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               simpleMode: uiMode === "simple"
             }
           ) : null,
-          activeTab === "moa" ? /* @__PURE__ */ jsx6(
+          activeTab === "moa" ? /* @__PURE__ */ jsx7(
             MoaEditor,
             {
               disabled: !pack.scope.moa,
@@ -5576,16 +6006,16 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         ] })
       ] })
     ] }),
-    /* @__PURE__ */ jsx6(Dialog5, { onOpenChange: setSaveOpen, open: saveOpen, children: /* @__PURE__ */ jsxs6(DialogContent5, { children: [
-      /* @__PURE__ */ jsxs6(DialogHeader5, { children: [
-        /* @__PURE__ */ jsx6(DialogTitle5, { children: "Save Settings Profile" }),
-        /* @__PURE__ */ jsx6(DialogDescription5, { children: "Saves these model routing settings as a reusable, secret-free profile you can load and push anytime." })
+    /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: setSaveOpen, open: saveOpen, children: /* @__PURE__ */ jsxs7(DialogContent5, { children: [
+      /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
+        /* @__PURE__ */ jsx7(DialogTitle5, { children: "Save Settings Profile" }),
+        /* @__PURE__ */ jsx7(DialogDescription5, { children: "Saves these model routing settings as a reusable, secret-free profile you can load and push anytime." })
       ] }),
-      /* @__PURE__ */ jsxs6("div", { className: "space-y-3 py-2", children: [
-        /* @__PURE__ */ jsxs6("div", { children: [
-          /* @__PURE__ */ jsx6("div", { className: "fmm-signal mb-1", children: "Profile Name" }),
-          /* @__PURE__ */ jsx6(
-            Input5,
+      /* @__PURE__ */ jsxs7("div", { className: "space-y-3 py-2", children: [
+        /* @__PURE__ */ jsxs7("div", { children: [
+          /* @__PURE__ */ jsx7("div", { className: "fmm-signal mb-1", children: "Profile Name" }),
+          /* @__PURE__ */ jsx7(
+            Input6,
             {
               onChange: (e) => setSaveTitle(e.target.value),
               placeholder: "e.g. Kosmos Standard",
@@ -5593,10 +6023,10 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             }
           )
         ] }),
-        /* @__PURE__ */ jsxs6("div", { children: [
-          /* @__PURE__ */ jsx6("div", { className: "fmm-signal mb-1", children: "Notes (optional)" }),
-          /* @__PURE__ */ jsx6(
-            Input5,
+        /* @__PURE__ */ jsxs7("div", { children: [
+          /* @__PURE__ */ jsx7("div", { className: "fmm-signal mb-1", children: "Notes (optional)" }),
+          /* @__PURE__ */ jsx7(
+            Input6,
             {
               onChange: (e) => setSaveDesc(e.target.value),
               placeholder: "Optional short description",
@@ -5605,18 +6035,18 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           )
         ] })
       ] }),
-      /* @__PURE__ */ jsxs6(DialogFooter5, { children: [
-        /* @__PURE__ */ jsx6(Button6, { onClick: () => setSaveOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx6(Button6, { disabled: !saveTitle.trim(), onClick: handleConfirmSaveProfile, type: "button", children: "Save Profile" })
+      /* @__PURE__ */ jsxs7(DialogFooter5, { children: [
+        /* @__PURE__ */ jsx7(Button7, { onClick: () => setSaveOpen(false), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx7(Button7, { disabled: !saveTitle.trim(), onClick: handleConfirmSaveProfile, type: "button", children: "Save Profile" })
       ] })
     ] }) }),
-    /* @__PURE__ */ jsx6(Dialog5, { onOpenChange: setImportOpen, open: importOpen, children: /* @__PURE__ */ jsxs6(DialogContent5, { className: "max-w-xl", children: [
-      /* @__PURE__ */ jsxs6(DialogHeader5, { children: [
-        /* @__PURE__ */ jsx6(DialogTitle5, { children: t("library.importBtn") }),
-        /* @__PURE__ */ jsx6(DialogDescription5, { children: "Paste YAML or JSON profile content. Literal secrets are automatically stripped on import." })
+    /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: setImportOpen, open: importOpen, children: /* @__PURE__ */ jsxs7(DialogContent5, { className: "max-w-xl", children: [
+      /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
+        /* @__PURE__ */ jsx7(DialogTitle5, { children: t("library.importBtn") }),
+        /* @__PURE__ */ jsx7(DialogDescription5, { children: "Paste YAML or JSON profile content. Literal secrets are automatically stripped on import." })
       ] }),
-      /* @__PURE__ */ jsxs6("div", { className: "space-y-2 py-2", children: [
-        /* @__PURE__ */ jsx6(
+      /* @__PURE__ */ jsxs7("div", { className: "space-y-2 py-2", children: [
+        /* @__PURE__ */ jsx7(
           Textarea,
           {
             className: "fmm-mono fmm-textarea-import",
@@ -5625,28 +6055,28 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             value: importText
           }
         ),
-        importError ? /* @__PURE__ */ jsx6("div", { className: "fmm-banner-danger", children: importError }) : null
+        importError ? /* @__PURE__ */ jsx7("div", { className: "fmm-banner-danger", children: importError }) : null
       ] }),
-      /* @__PURE__ */ jsxs6(DialogFooter5, { children: [
-        /* @__PURE__ */ jsx6(Button6, { onClick: () => setImportOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx6(Button6, { disabled: !importText.trim(), onClick: handleImport, type: "button", children: "Import Profile" })
+      /* @__PURE__ */ jsxs7(DialogFooter5, { children: [
+        /* @__PURE__ */ jsx7(Button7, { onClick: () => setImportOpen(false), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx7(Button7, { disabled: !importText.trim(), onClick: handleImport, type: "button", children: "Import Profile" })
       ] })
     ] }) }),
-    /* @__PURE__ */ jsx6(Dialog5, { onOpenChange: (open) => !open && setExportPack(null), open: exportPack !== null, children: /* @__PURE__ */ jsxs6(DialogContent5, { className: "fmm-dialog-md", children: [
-      /* @__PURE__ */ jsxs6(DialogHeader5, { children: [
-        /* @__PURE__ */ jsxs6(DialogTitle5, { children: [
+    /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: (open) => !open && setExportPack(null), open: exportPack !== null, children: /* @__PURE__ */ jsxs7(DialogContent5, { className: "fmm-dialog-md", children: [
+      /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
+        /* @__PURE__ */ jsxs7(DialogTitle5, { children: [
           "Export Profile \xB7 ",
           exportPack?.title
         ] }),
-        /* @__PURE__ */ jsxs6(DialogDescription5, { children: [
+        /* @__PURE__ */ jsxs7(DialogDescription5, { children: [
           "Secret-free portable bundle (raw API keys removed; only symbolic $",
           "{ENV_VAR}",
           " refs kept)."
         ] })
       ] }),
-      exportPack ? /* @__PURE__ */ jsxs6("div", { className: "space-y-3 py-2", children: [
-        /* @__PURE__ */ jsxs6("div", { className: "flex items-center justify-between", children: [
-          /* @__PURE__ */ jsx6(
+      exportPack ? /* @__PURE__ */ jsxs7("div", { className: "space-y-3 py-2", children: [
+        /* @__PURE__ */ jsxs7("div", { className: "flex items-center justify-between", children: [
+          /* @__PURE__ */ jsx7(
             SegmentedControl4,
             {
               onChange: setExportFormat,
@@ -5658,7 +6088,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               value: exportFormat
             }
           ),
-          /* @__PURE__ */ jsx6(
+          /* @__PURE__ */ jsx7(
             CopyButton,
             {
               appearance: "button",
@@ -5669,11 +6099,11 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             }
           )
         ] }),
-        /* @__PURE__ */ jsx6("pre", { className: "fmm-export-pre", children: serializePack(exportPack, exportFormat) })
+        /* @__PURE__ */ jsx7("pre", { className: "fmm-export-pre", children: serializePack(exportPack, exportFormat) })
       ] }) : null,
-      /* @__PURE__ */ jsx6(DialogFooter5, { children: /* @__PURE__ */ jsx6(Button6, { onClick: () => setExportPack(null), type: "button", variant: "outline", children: "Close" }) })
+      /* @__PURE__ */ jsx7(DialogFooter5, { children: /* @__PURE__ */ jsx7(Button7, { onClick: () => setExportPack(null), type: "button", variant: "outline", children: "Close" }) })
     ] }) }),
-    /* @__PURE__ */ jsx6(
+    /* @__PURE__ */ jsx7(
       ConfirmDialog,
       {
         confirmLabel: "Delete Profile",
@@ -5691,7 +6121,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         title: "Delete Saved Profile?"
       }
     ),
-    /* @__PURE__ */ jsx6(
+    /* @__PURE__ */ jsx7(
       ConfirmDialog,
       {
         confirmLabel: "Restore Backup",
@@ -5715,7 +6145,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         title: "Restore Agent Backup?"
       }
     ),
-    /* @__PURE__ */ jsx6(
+    /* @__PURE__ */ jsx7(
       PushDrawer,
       {
         ctx,
@@ -5734,6 +6164,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         pack,
         simpleMode: uiMode === "simple",
         sourceAgentKey: selectedAgentKey || void 0,
+        sourceFallbacks,
         sourceMainModel,
         sourcePlugins
       }
@@ -5778,6 +6209,7 @@ var MATRIX_BASE_BUNDLES = {
       savePack: "Save Profile\u2026",
       unsavedChanges: "Edited",
       saved: "Saved",
+      tabPrimary: "Main & Fallbacks",
       tabAuxiliary: "Auxiliary",
       tabDelegation: "Delegation",
       tabMoa: "Mixture of Agents",
@@ -5820,7 +6252,7 @@ var MATRIX_SHELL_WORDING = {
 var styles_default = "/* Fleet Model Matrix \u2014 Semantic-token-only flat layout (DESIGN.md) */\n\n.fmm-root {\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  padding: 12px 24px 16px;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-family: var(--portal-font-body, inherit);\n}\n\n.fmm-panel-body {\n  display: flex;\n  flex: 1 1 0%;\n  min-height: 0;\n  flex-direction: row;\n  gap: 20px;\n  overflow: hidden;\n  padding-top: 12px;\n}\n\n.fmm-rail-col {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n}\n\n.fmm-panel-list {\n  width: 100% !important;\n  min-height: 0;\n  flex: 1 1 auto;\n}\n\n.fmm-dialog-wide {\n  max-width: 56rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-dialog-md {\n  max-width: 42rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-detail-min-w {\n  min-width: 14rem;\n}\n\n.fmm-mono-truncate {\n  min-width: 0;\n  max-width: 16rem;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.fmm-catalog-popover {\n  width: 22rem;\n  padding: 0;\n}\n\n.fmm-push-scroll {\n  max-height: 65vh;\n  padding-right: 8px;\n}\n\n.fmm-textarea-import {\n  min-height: 14rem;\n  font-size: 0.75rem;\n}\n\n.fmm-textarea-export {\n  min-height: 16rem;\n  font-size: 0.75rem;\n}\n\n.fmm-meta-caption {\n  font-size: 0.7rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-meta-micro {\n  font-size: 0.68rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-stage-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 12px 16px;\n  padding: 16px 20px 12px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-display-title {\n  margin: 0;\n  font-family: var(--portal-font-display, inherit);\n  font-size: var(--portal-type-display-lg-size, 1.875rem);\n  font-weight: var(--portal-weight-display, 400);\n  letter-spacing: var(--portal-tracking-display, -0.02em);\n  line-height: 1.15;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-subtitle {\n  margin: 4px 0 0;\n  font-size: var(--portal-type-ui-size, 0.875rem);\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-header-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 10px;\n}\n\n.fmm-scope-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 16px;\n  padding: 10px 20px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-scope-pills {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.fmm-scope-chip {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 28px;\n  padding: 0 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: transparent;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.75rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-scope-chip:hover {\n  transition: none;\n  background: var(--portal-surface-row-hover, var(--ui-row-hover-background));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-active='true'] {\n  background: var(--portal-surface-brand-selected, var(--ui-row-active-background));\n  border-color: var(--portal-text-brand, var(--ui-accent));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-optin='true'] {\n  border-style: dashed;\n}\n\n.fmm-mono {\n  font-family: var(--portal-font-mono, monospace);\n}\n\n.fmm-signal {\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: var(--portal-type-caption-size, 0.75rem);\n  letter-spacing: var(--portal-tracking-caption, 0.06em);\n  text-transform: uppercase;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n}\n\n.fmm-workspace-body {\n  display: flex;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: hidden;\n  padding: 0 16px;\n}\n\n.fmm-rail {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  padding: 14px 14px 16px 4px;\n  border-right: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-rail-actions {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-bottom: 10px;\n}\n\n.fmm-rail-row-sub {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  margin-top: 2px;\n  font-size: 0.6875rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-main-stage {\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n  padding: 12px 4px 16px 20px;\n}\n\n.fmm-tabs-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-bottom: 10px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-tabs-bar [role='tablist'] {\n  flex-wrap: wrap;\n  height: auto;\n  max-width: 100%;\n}\n\n.fmm-tab-content {\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  padding: 18px 2px 32px;\n}\n\n/* Flat section rhythm \u2014 Rows, Not Cards-in-Cards */\n.fmm-section {\n  margin-bottom: 24px;\n}\n\n.fmm-section-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 8px;\n}\n\n.fmm-section-title {\n  margin: 0;\n  font-size: var(--portal-type-section-size, 0.875rem);\n  font-weight: 600;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-flat-group {\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n  padding: 0 14px;\n}\n\n.fmm-flat-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 14px;\n  padding: 11px 0;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-flat-row:last-child {\n  border-bottom: none;\n}\n\n.fmm-flat-row:hover {\n  background: transparent;\n}\n\n.fmm-toolbar-strip {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;\n  margin-bottom: 20px;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-slot-trigger {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n  max-width: 100%;\n  overflow: hidden;\n  min-height: 32px;\n  padding: 4px 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: var(--portal-surface-control, transparent);\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-size: 0.78rem;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-slot-trigger:hover {\n  transition: none;\n  background: var(--portal-surface-control-hover, var(--portal-surface-row-hover));\n}\n\n.fmm-slot-trigger[data-auto='true'] {\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-banner-warn {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-badge-warn-fill, var(--portal-surface-card));\n  color: var(--portal-status-attention, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-danger {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-danger, var(--portal-surface-card));\n  border: 1px solid var(--portal-stroke-danger, var(--ui-stroke-secondary));\n  color: var(--portal-text-danger, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-info {\n  display: flex;\n  align-items: flex-start;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-brand-card, var(--ui-bg-card));\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.78rem;\n}\n\n.fmm-table-wrap {\n  width: 100%;\n  overflow-x: auto;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.8125rem;\n}\n\n.fmm-table th {\n  text-align: left;\n  padding: 10px 12px;\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: 0.7rem;\n  font-weight: 500;\n  text-transform: uppercase;\n  letter-spacing: 0.06em;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table td {\n  padding: 10px 12px;\n  vertical-align: middle;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table tr:last-child td {\n  border-bottom: none;\n}\n\n.fmm-table tr:hover td {\n  background: var(--portal-surface-row-hover, transparent);\n}\n\n.fmm-diff-line {\n  display: grid;\n  grid-template-columns: 70px minmax(160px, 1fr) minmax(120px, 1fr) minmax(120px, 1fr);\n  gap: 8px;\n  padding: 6px 8px;\n  font-family: var(--portal-font-mono, monospace);\n  font-size: 0.72rem;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-diff-line:last-child {\n  border-bottom: none;\n}\n\n.fmm-diff-added {\n  color: var(--ui-green, var(--portal-status-online));\n}\n\n.fmm-diff-removed {\n  color: var(--portal-text-danger, var(--ui-text-primary));\n}\n\n.fmm-diff-changed {\n  color: var(--portal-status-attention, var(--ui-text-primary));\n}\n\n.fmm-flow-connector {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 0 8px 14px;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n  font-size: 0.75rem;\n}\n\n.fmm-flow-line {\n  width: 1px;\n  height: 18px;\n  background: var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n}\n\n/* Responsive layouts: Medium (640-1023px) & Compact (<640px) */\n@media (max-width: 960px) {\n  .fmm-panel-body {\n    flex-direction: column !important;\n    gap: 16px;\n    overflow-y: auto;\n  }\n\n  .fmm-rail-col {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n  }\n\n  .fmm-workspace-body {\n    flex-direction: column;\n    overflow-y: auto;\n  }\n\n  .fmm-rail {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n    border-right: none;\n    border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n    padding: 12px 0;\n  }\n\n  .fmm-main-stage {\n    padding: 12px 0 24px;\n    overflow: visible;\n  }\n}\n\n@media (max-width: 639px) {\n  .fmm-root {\n    padding: 10px 12px 14px;\n  }\n\n  .fmm-stage-header {\n    padding: 12px 14px;\n  }\n\n  .fmm-scope-bar {\n    padding: 8px 14px;\n  }\n\n  .fmm-workspace-body {\n    padding: 0 12px;\n  }\n\n  .fmm-diff-line {\n    grid-template-columns: 1fr;\n    gap: 2px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .fmm-scope-chip,\n  .fmm-slot-trigger {\n    transition: none;\n  }\n}\n";
 
 // src-desktop/index.tsx
-import { jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
+import { jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
 var PLUGIN_ID = "fleet-model-matrix";
 var ROUTE_PATH = "/model-matrix";
 var STYLE_ELEMENT_ID = "fleet-model-matrix-styles";
@@ -5843,24 +6275,24 @@ function injectStyles() {
   };
 }
 function MatrixSettingsPage() {
-  return /* @__PURE__ */ jsxs7("div", { className: "space-y-4", children: [
-    /* @__PURE__ */ jsxs7("div", { className: "fmm-flat-group", children: [
-      /* @__PURE__ */ jsx7("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx7("div", { className: "w-full", children: /* @__PURE__ */ jsx7(
+  return /* @__PURE__ */ jsxs8("div", { className: "space-y-4", children: [
+    /* @__PURE__ */ jsxs8("div", { className: "fmm-flat-group", children: [
+      /* @__PURE__ */ jsx8("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx8("div", { className: "w-full", children: /* @__PURE__ */ jsx8(
         ListRow5,
         {
-          action: /* @__PURE__ */ jsxs7(Button7, { onClick: () => host3.navigate(ROUTE_PATH), size: "sm", type: "button", variant: "default", children: [
-            /* @__PURE__ */ jsx7(Codicon7, { name: "layers", size: "0.85rem" }),
-            /* @__PURE__ */ jsx7("span", { children: "Open Model Matrix" })
+          action: /* @__PURE__ */ jsxs8(Button8, { onClick: () => host3.navigate(ROUTE_PATH), size: "sm", type: "button", variant: "default", children: [
+            /* @__PURE__ */ jsx8(Codicon8, { name: "layers", size: "0.85rem" }),
+            /* @__PURE__ */ jsx8("span", { children: "Open Model Matrix" })
           ] }),
           description: "Load live model routing from any agent, edit Auxiliary, Delegation, and MoA settings, save reusable profiles, and push or roll back across local profiles and connected machines.",
           title: "Fleet Model Matrix Workspace"
         }
       ) }) }),
-      /* @__PURE__ */ jsx7("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx7("div", { className: "w-full", children: /* @__PURE__ */ jsx7(
+      /* @__PURE__ */ jsx8("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx8("div", { className: "w-full", children: /* @__PURE__ */ jsx8(
         ListRow5,
         {
-          action: /* @__PURE__ */ jsxs7(
-            Button7,
+          action: /* @__PURE__ */ jsxs8(
+            Button8,
             {
               onClick: () => {
                 openPushDrawerAtom.set(true);
@@ -5870,8 +6302,8 @@ function MatrixSettingsPage() {
               type: "button",
               variant: "outline",
               children: [
-                /* @__PURE__ */ jsx7(Codicon7, { name: "cloud-upload", size: "0.85rem" }),
-                /* @__PURE__ */ jsx7("span", { children: "Push to Agents\u2026" })
+                /* @__PURE__ */ jsx8(Codicon8, { name: "cloud-upload", size: "0.85rem" }),
+                /* @__PURE__ */ jsx8("span", { children: "Push to Agents\u2026" })
               ]
             }
           ),
@@ -5880,9 +6312,9 @@ function MatrixSettingsPage() {
         }
       ) }) })
     ] }),
-    /* @__PURE__ */ jsxs7("div", { className: "fmm-banner-info", children: [
-      /* @__PURE__ */ jsx7(Codicon7, { name: "info", size: "0.9rem" }),
-      /* @__PURE__ */ jsx7("span", { children: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset." })
+    /* @__PURE__ */ jsxs8("div", { className: "fmm-banner-info", children: [
+      /* @__PURE__ */ jsx8(Codicon8, { name: "info", size: "0.9rem" }),
+      /* @__PURE__ */ jsx8("span", { children: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset." })
     ] })
   ] });
 }
@@ -5899,7 +6331,7 @@ var plugin = {
       area: ROUTES_AREA,
       title: "Fleet Model Matrix",
       data: { path: ROUTE_PATH },
-      render: () => /* @__PURE__ */ jsx7(MatrixWorkspace, { ctx, pushDrawerAtom: openPushDrawerAtom })
+      render: () => /* @__PURE__ */ jsx8(MatrixWorkspace, { ctx, pushDrawerAtom: openPushDrawerAtom })
     });
     ctx.register({
       id: "nav",
@@ -5941,7 +6373,7 @@ var plugin = {
       title: "Fleet Model Matrix",
       icon: "layers",
       order: 40,
-      render: () => /* @__PURE__ */ jsx7(MatrixSettingsPage, {})
+      render: () => /* @__PURE__ */ jsx8(MatrixSettingsPage, {})
     });
     ctx.onEvent("plugin", (evt) => {
       if (evt.plugin === PLUGIN_ID) {

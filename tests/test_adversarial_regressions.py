@@ -588,6 +588,82 @@ class TestAdversarialRegressions(unittest.TestCase):
 """
         )
 
+    def test_ts_tier_b_fetches_fallback_providers_and_validates_entries(self) -> None:
+        """Tier-B cli.exec inspection must fetch fallback_providers & providers, and validatePack must validate fallback entries."""
+        _run_ts_probe(
+            """
+  const target: any = {
+    key: 'local::default',
+    connectionId: 'local',
+    connectionLabel: 'This device',
+    connectionKind: 'local',
+    profile: 'default',
+    targetProfile: 'default',
+    handle: '@default',
+    reachable: true,
+    route: { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' }
+  }
+
+  host.requestProfile = async (_r: any, method: string, params: any) => {
+    if (method === 'plugin.fleet-model-matrix.ping') {
+      const err: any = new Error('Method not found')
+      err.code = -32601
+      throw err
+    }
+    if (method === 'config.get' && params?.key === 'mtime') return { mtime: 88 }
+    if (method === 'config.get' && params?.key === 'full') return { config: {} }
+    if (method === 'model.options') return { providers: [{ slug: 'openai-codex', configured: true }] }
+    if (method === 'runtime.describe') return { plugins: [] }
+    if (method === 'cli.exec') {
+      const section = params?.argv?.[4]
+      if (section === 'fallback_providers') {
+        return {
+          code: 0,
+          blocked: false,
+          output: JSON.stringify([
+            { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+            { provider: 'nous', model: 'deepseek/deepseek-v4-pro-0813' }
+          ])
+        }
+      }
+      if (section === 'providers') {
+        return {
+          code: 0,
+          blocked: false,
+          output: JSON.stringify({
+            'custom-lan': { base_url: 'http://127.0.0.1:8000/v1', api_key: 'sk-secret-strip', key_env: 'LAN_KEY' }
+          })
+        }
+      }
+      return { code: 1, blocked: false, output: '' }
+    }
+    return {}
+  }
+
+  const insp = await inspectTarget(target, { foreground: true })
+  assert.equal(insp.ok, true)
+  assert.equal(Array.isArray(insp.rawConfig.fallback_providers), true)
+  assert.equal((insp.rawConfig.fallback_providers as any[]).length, 2)
+  assert.equal((insp.rawConfig.providers as any)['custom-lan'].api_key, '')
+
+  const goodPack = basePack()
+  goodPack.scope.fallback_providers = true
+  goodPack.fallback_providers = [
+    { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+    { provider: 'nous', model: 'deepseek/deepseek-v4-pro-0813' }
+  ]
+  assert.equal(validatePack(goodPack).filter(i => i.severity === 'error').length, 0)
+
+  const badPack = basePack()
+  badPack.scope.fallback_providers = true
+  badPack.fallback_providers = [{ provider: 'openai-codex', model: '' }]
+  assert.equal(
+    validatePack(badPack).some(i => i.severity === 'error' && i.code === 'missing_fallback_model'),
+    true
+  )
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

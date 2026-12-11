@@ -99,7 +99,7 @@ async function fetchCliJsonConfig(
   route: PluginProfileRoute,
   options?: { spawnPriority?: 'background' | 'foreground' }
 ): Promise<Record<string, unknown> | null> {
-  const sections = ['auxiliary', 'delegation', 'moa', 'model'] as const
+  const sections = ['auxiliary', 'delegation', 'moa', 'model', 'fallback_providers', 'providers'] as const
   const combined: Record<string, unknown> = {}
   let foundAny = false
   const routeArg = resolveRouteArg(route)

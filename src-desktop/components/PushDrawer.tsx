@@ -37,6 +37,7 @@ import {
 } from '../transport'
 import type {
   AgentPluginRow,
+  FallbackProviderEntry,
   ModelMatrixPack,
   PushTargetDecision,
   PushTargetOutcome,
@@ -52,6 +53,7 @@ interface PushDrawerProps {
   inspections: TargetInspection[]
   sourceAgentKey?: string
   sourceMainModel?: Record<string, unknown>
+  sourceFallbacks?: FallbackProviderEntry[]
   sourcePlugins: AgentPluginRow[]
   simpleMode?: boolean
   dirty: boolean
@@ -77,6 +79,7 @@ export function PushDrawer({
   inspections,
   sourceAgentKey,
   sourceMainModel,
+  sourceFallbacks,
   sourcePlugins,
   simpleMode,
   dirty,
@@ -88,6 +91,7 @@ export function PushDrawer({
   const [decisions, setDecisions] = useState<Record<string, PushTargetDecision>>({})
   const [autoEnablePlugins, setAutoEnablePlugins] = useState(true)
   const [copyMainModel, setCopyMainModel] = useState(false)
+  const [copyFallbacks, setCopyFallbacks] = useState(false)
   const [groups, setGroups] = useState<TargetGroup[]>(() => loadTargetGroups(ctx))
   const [newGroupName, setNewGroupName] = useState('')
   const [running, setRunning] = useState(false)
@@ -96,27 +100,34 @@ export function PushDrawer({
   useEffect(() => {
     if (!open) return
     setCopyMainModel(Boolean(pack.scope.model))
-  }, [open, pack.scope.model])
+    setCopyFallbacks(Boolean(pack.scope.fallback_providers))
+  }, [open, pack.scope.model, pack.scope.fallback_providers])
 
   const effectivePushPack = useMemo<ModelMatrixPack>(() => {
     if (!simpleMode) return pack
+    const nextScope = {
+      ...pack.scope,
+      model: copyMainModel,
+      fallback_providers: copyFallbacks
+    }
+    const next: ModelMatrixPack = {
+      ...pack,
+      scope: nextScope
+    }
     if (copyMainModel) {
-      return {
-        ...pack,
-        scope: { ...pack.scope, model: true },
-        model:
-          pack.model ??
-          (sourceMainModel ? (stripSecrets(sourceMainModel) as ModelMatrixPack['model']) : undefined)
-      }
+      next.model =
+        pack.model ??
+        (sourceMainModel ? (stripSecrets(sourceMainModel) as ModelMatrixPack['model']) : undefined)
     }
-    if (pack.scope.model) {
-      return {
-        ...pack,
-        scope: { ...pack.scope, model: false }
-      }
+    if (copyFallbacks) {
+      next.fallback_providers =
+        pack.fallback_providers ??
+        (Array.isArray(sourceFallbacks)
+          ? (stripSecrets(sourceFallbacks) as ModelMatrixPack['fallback_providers'])
+          : [])
     }
-    return pack
-  }, [simpleMode, copyMainModel, pack, sourceMainModel])
+    return next
+  }, [simpleMode, copyMainModel, copyFallbacks, pack, sourceMainModel, sourceFallbacks])
 
   const effectiveAutoEnable = simpleMode ? true : autoEnablePlugins
 
@@ -327,20 +338,42 @@ export function PushDrawer({
             )
           ) : null}
 
-          {/* Optional Primary Agent Model Copy (Simple Mode) */}
-          {simpleMode && (sourceMainModel || pack.model) ? (
+          {/* Optional Primary Agent Model & Fallbacks Copy (Simple Mode) */}
+          {simpleMode &&
+          (sourceMainModel ||
+            pack.model ||
+            (sourceFallbacks && sourceFallbacks.length > 0) ||
+            (pack.fallback_providers && pack.fallback_providers.length > 0) ||
+            pack.scope.fallback_providers) ? (
             <div className="fmm-flat-group mb-4">
-              <div className="fmm-flat-row">
-                <div className="w-full">
-                  <ToggleRow
-                    checked={copyMainModel}
-                    description="Keep off if each destination agent should keep its own primary chat model."
-                    disabled={running}
-                    label="Also copy Primary Agent Model"
-                    onChange={setCopyMainModel}
-                  />
+              {sourceMainModel || pack.model ? (
+                <div className="fmm-flat-row">
+                  <div className="w-full">
+                    <ToggleRow
+                      checked={copyMainModel}
+                      description="Keep off if each destination agent should keep its own primary chat model."
+                      disabled={running}
+                      label="Also copy Primary Agent Model"
+                      onChange={setCopyMainModel}
+                    />
+                  </div>
                 </div>
-              </div>
+              ) : null}
+              {(sourceFallbacks && sourceFallbacks.length > 0) ||
+              (pack.fallback_providers && pack.fallback_providers.length > 0) ||
+              pack.scope.fallback_providers ? (
+                <div className="fmm-flat-row">
+                  <div className="w-full">
+                    <ToggleRow
+                      checked={copyFallbacks}
+                      description={`Keep off if each destination agent should keep its own failover list (${(pack.fallback_providers ?? sourceFallbacks ?? []).length} configured).`}
+                      disabled={running}
+                      label="Also copy Primary Model Fallbacks"
+                      onChange={setCopyFallbacks}
+                    />
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

@@ -36,6 +36,7 @@ export const MATRIX_BASE_BUNDLES: PluginLocaleBundles = {
       savePack: 'Save Profile…',
       unsavedChanges: 'Edited',
       saved: 'Saved',
+      tabPrimary: 'Main & Fallbacks',
       tabAuxiliary: 'Auxiliary',
       tabDelegation: 'Delegation',
       tabMoa: 'Mixture of Agents',

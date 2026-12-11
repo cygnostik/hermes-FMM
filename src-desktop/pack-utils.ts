@@ -763,11 +763,13 @@ export function normalizePack(raw: unknown): ModelMatrixPack {
   if (scope.model && isPlainObject(src.model)) {
     pack.model = stripSecrets(src.model) as ModelMatrixPack['model']
   }
-  if (scope.fallback_providers && Array.isArray(src.fallback_providers)) {
-    pack.fallback_providers = stripSecrets(src.fallback_providers) as ModelMatrixPack['fallback_providers']
+  if (scope.fallback_providers) {
+    pack.fallback_providers = Array.isArray(src.fallback_providers)
+      ? (stripSecrets(src.fallback_providers) as ModelMatrixPack['fallback_providers'])
+      : []
   }
-  if (scope.providers && isPlainObject(src.providers)) {
-    pack.providers = sanitizeProviderStubs(src.providers)
+  if (scope.providers) {
+    pack.providers = isPlainObject(src.providers) ? sanitizeProviderStubs(src.providers) : {}
   }
 
   return pack
@@ -1034,6 +1036,50 @@ export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
           issues.push(...validateThinkingEffort(preset.aggregator.provider, preset.aggregator.model, preset.aggregator.reasoning_effort, `${basePath}.aggregator.reasoning_effort`))
         }
       }
+    }
+  }
+
+  if (pack.scope.fallback_providers && pack.fallback_providers !== undefined) {
+    if (!Array.isArray(pack.fallback_providers)) {
+      issues.push({
+        severity: 'error',
+        path: 'fallback_providers',
+        code: 'invalid_fallback_providers',
+        message: 'fallback_providers must be a list.'
+      })
+    } else {
+      pack.fallback_providers.forEach((fb, idx) => {
+        const fpath = `fallback_providers[${idx}]`
+        if (!isPlainObject(fb)) {
+          issues.push({
+            severity: 'error',
+            path: fpath,
+            code: 'invalid_fallback_entry',
+            message: `Fallback #${idx + 1} must be an object.`
+          })
+          return
+        }
+        const model = String(fb.model ?? '').trim()
+        const provider = String(fb.provider ?? '').trim()
+        const baseUrl = String(fb.base_url ?? '').trim()
+        if (!model) {
+          issues.push({
+            severity: 'error',
+            path: `${fpath}.model`,
+            code: 'missing_fallback_model',
+            message: `Fallback #${idx + 1} requires a model.`
+          })
+        }
+        if (!provider && !baseUrl) {
+          issues.push({
+            severity: 'error',
+            path: `${fpath}.provider`,
+            code: 'missing_fallback_provider',
+            message: `Fallback #${idx + 1} requires a provider or base_url.`
+          })
+        }
+        issues.push(...validateThinkingEffort(provider, model, fb.reasoning_effort, `${fpath}.reasoning_effort`))
+      })
     }
   }
 
