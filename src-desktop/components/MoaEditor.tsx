@@ -30,6 +30,7 @@ interface MoaEditorProps {
   disabled?: boolean
   ownerConnectionId?: string
   profile?: string
+  simpleMode?: boolean
   onChange: (next: MoaConfig) => void
 }
 
@@ -38,6 +39,7 @@ export function MoaEditor({
   disabled = false,
   ownerConnectionId,
   profile,
+  simpleMode = false,
   onChange
 }: MoaEditorProps) {
   const presetNames = Object.keys(moa.presets)
@@ -134,6 +136,17 @@ export function MoaEditor({
           })}
         </div>
         <div className="flex items-center gap-1.5">
+          {simpleMode && moa.default_preset !== activeName ? (
+            <Button
+              disabled={disabled}
+              onClick={() => onChange({ ...moa, default_preset: activeName })}
+              size="xs"
+              type="button"
+              variant="outline"
+            >
+              Set as Default
+            </Button>
+          ) : null}
           <Button disabled={disabled} onClick={() => setNewPresetOpen(true)} size="xs" type="button" variant="outline">
             <Codicon name="add" size="0.8rem" />
             <span>New Preset</span>
@@ -153,144 +166,146 @@ export function MoaEditor({
       </div>
 
       {/* Preset Controls & Cadence */}
-      <div className="fmm-section">
-        <div className="fmm-section-head">
-          <h3 className="fmm-section-title">Preset · {activeName}</h3>
-          <div className="flex items-center gap-2">
-            <Button
-              disabled={disabled || moa.default_preset === activeName}
-              onClick={() => onChange({ ...moa, default_preset: activeName })}
-              size="xs"
-              type="button"
-              variant={moa.default_preset === activeName ? 'secondary' : 'outline'}
-            >
-              {moa.default_preset === activeName ? 'Default Preset' : 'Set as Default'}
-            </Button>
-          </div>
-        </div>
-        <div className="fmm-flat-group">
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ToggleRow
-                checked={currentPreset.enabled !== false}
-                description="Allow this preset to be invoked when selected"
-                disabled={disabled}
-                hint={`moa.presets.${activeName}.enabled`}
-                label="Preset Enabled"
-                onChange={checked => updatePreset({ enabled: checked })}
-              />
+      {!simpleMode ? (
+        <div className="fmm-section">
+          <div className="fmm-section-head">
+            <h3 className="fmm-section-title">Preset · {activeName}</h3>
+            <div className="flex items-center gap-2">
+              <Button
+                disabled={disabled || moa.default_preset === activeName}
+                onClick={() => onChange({ ...moa, default_preset: activeName })}
+                size="xs"
+                type="button"
+                variant={moa.default_preset === activeName ? 'secondary' : 'outline'}
+              >
+                {moa.default_preset === activeName ? 'Default Preset' : 'Set as Default'}
+              </Button>
             </div>
           </div>
+          <div className="fmm-flat-group">
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ToggleRow
+                  checked={currentPreset.enabled !== false}
+                  description="Allow this preset to be invoked when selected"
+                  disabled={disabled}
+                  hint={`moa.presets.${activeName}.enabled`}
+                  label="Preset Enabled"
+                  onChange={checked => updatePreset({ enabled: checked })}
+                />
+              </div>
+            </div>
 
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <div className="flex items-center gap-2">
-                    <SegmentedControl
-                      disabled={disabled}
-                      onChange={mode =>
-                        updatePreset({
-                          fanout: mode === 'every_n' ? `every_n:${fanoutN}` : mode
-                        })
-                      }
-                      options={[
-                        { id: 'user_turn', label: 'Once per user turn' },
-                        { id: 'every_n', label: 'Every Nth iteration' },
-                        { id: 'per_iteration', label: 'Every iteration' }
-                      ]}
-                      sizing="content"
-                      value={fanoutMode as 'user_turn' | 'every_n' | 'per_iteration'}
-                    />
-                    {fanoutMode === 'every_n' ? (
-                      <Input
-                        className="w-16"
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <div className="flex items-center gap-2">
+                      <SegmentedControl
                         disabled={disabled}
-                        min={2}
-                        onChange={e =>
+                        onChange={mode =>
                           updatePreset({
-                            fanout: `every_n:${Math.max(2, Math.trunc(Number(e.target.value) || 2))}`
+                            fanout: mode === 'every_n' ? `every_n:${fanoutN}` : mode
                           })
                         }
-                        type="number"
-                        value={fanoutN}
+                        options={[
+                          { id: 'user_turn', label: 'Once per user turn' },
+                          { id: 'every_n', label: 'Every Nth iteration' },
+                          { id: 'per_iteration', label: 'Every iteration' }
+                        ]}
+                        sizing="content"
+                        value={fanoutMode as 'user_turn' | 'every_n' | 'per_iteration'}
                       />
-                    ) : null}
-                  </div>
-                }
-                description="How frequently advisor fan-out runs during multi-step tool loops"
-                hint={`moa.presets.${activeName}.fanout`}
-                title="Fan-Out Cadence"
-              />
+                      {fanoutMode === 'every_n' ? (
+                        <Input
+                          className="w-16"
+                          disabled={disabled}
+                          min={2}
+                          onChange={e =>
+                            updatePreset({
+                              fanout: `every_n:${Math.max(2, Math.trunc(Number(e.target.value) || 2))}`
+                            })
+                          }
+                          type="number"
+                          value={fanoutN}
+                        />
+                      ) : null}
+                    </div>
+                  }
+                  description="How frequently advisor fan-out runs during multi-step tool loops"
+                  hint={`moa.presets.${activeName}.fanout`}
+                  title="Fan-Out Cadence"
+                />
+              </div>
             </div>
-          </div>
 
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <SegmentedControl
-                    disabled={disabled}
-                    onChange={val => onChange({ ...moa, privacy_filter: val === 'off' ? '' : val })}
-                    options={[
-                      { id: 'off', label: 'Off' },
-                      { id: 'display', label: 'Display' },
-                      { id: 'full', label: 'Full' }
-                    ]}
-                    sizing="content"
-                    value={moa.privacy_filter || 'off'}
-                  />
-                }
-                description="Redact PII / secrets before sending prompts to external MoA advisors"
-                hint="moa.privacy_filter"
-                title="Privacy Filter (Global)"
-              />
-            </div>
-          </div>
-
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Select
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <SegmentedControl
                       disabled={disabled}
-                      onValueChange={val =>
-                        updatePreset({ degraded_reference_policy: val as 'loud' | 'silent' })
-                      }
-                      value={currentPreset.degraded_reference_policy ?? 'loud'}
-                    >
-                      <SelectTrigger className="w-36" size="sm">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="loud">Loud (warn)</SelectItem>
-                        <SelectItem value="silent">Silent (skip)</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <Input
-                      className="w-28"
-                      disabled={disabled}
-                      min={1}
-                      onChange={e =>
-                        updatePreset({
-                          reference_timeout: e.target.value ? Math.max(1, Number(e.target.value)) : null
-                        })
-                      }
-                      placeholder="Timeout (s)"
-                      type="number"
-                      value={currentPreset.reference_timeout ?? ''}
+                      onChange={val => onChange({ ...moa, privacy_filter: val === 'off' ? '' : val })}
+                      options={[
+                        { id: 'off', label: 'Off' },
+                        { id: 'display', label: 'Display' },
+                        { id: 'full', label: 'Full' }
+                      ]}
+                      sizing="content"
+                      value={moa.privacy_filter || 'off'}
                     />
-                  </div>
-                }
-                description="Policy and timeout when a reference advisor fails or times out"
-                hint="degraded_reference_policy · reference_timeout"
-                title="Degraded Advisor Policy & Timeout"
-              />
+                  }
+                  description="Redact PII / secrets before sending prompts to external MoA advisors"
+                  hint="moa.privacy_filter"
+                  title="Privacy Filter (Global)"
+                />
+              </div>
+            </div>
+
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select
+                        disabled={disabled}
+                        onValueChange={val =>
+                          updatePreset({ degraded_reference_policy: val as 'loud' | 'silent' })
+                        }
+                        value={currentPreset.degraded_reference_policy ?? 'loud'}
+                      >
+                        <SelectTrigger className="w-36" size="sm">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="loud">Loud (warn)</SelectItem>
+                          <SelectItem value="silent">Silent (skip)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Input
+                        className="w-28"
+                        disabled={disabled}
+                        min={1}
+                        onChange={e =>
+                          updatePreset({
+                            reference_timeout: e.target.value ? Math.max(1, Number(e.target.value)) : null
+                          })
+                        }
+                        placeholder="Timeout (s)"
+                        type="number"
+                        value={currentPreset.reference_timeout ?? ''}
+                      />
+                    </div>
+                  }
+                  description="Policy and timeout when a reference advisor fails or times out"
+                  hint="degraded_reference_policy · reference_timeout"
+                  title="Degraded Advisor Policy & Timeout"
+                />
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      ) : null}
 
       {/* Visual Fan-Out Flow: Reference Advisors -> Aggregator */}
       <div className="fmm-section">

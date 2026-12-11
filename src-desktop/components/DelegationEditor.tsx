@@ -36,6 +36,7 @@ interface DelegationEditorProps {
   ownerConnectionId?: string
   profile?: string
   availableProfiles?: string[]
+  simpleMode?: boolean
   onChange: (next: DelegationConfig) => void
 }
 
@@ -47,6 +48,7 @@ export function DelegationEditor({
   ownerConnectionId,
   profile,
   availableProfiles = [],
+  simpleMode = false,
   onChange
 }: DelegationEditorProps) {
   const [newPresetName, setNewPresetName] = useState('')
@@ -247,62 +249,64 @@ export function DelegationEditor({
       {mode === 'model_map' ? (
         <>
           {/* Preset Switcher (list-shaped presets[]) */}
-          <div className="fmm-section">
-            <div className="fmm-section-head">
-              <h3 className="fmm-section-title">Delegation Route Presets</h3>
-              <Button disabled={disabled} onClick={() => setShowPresetModal(true)} size="xs" type="button" variant="outline">
-                <Codicon name="save" size="0.8rem" />
-                <span>Save Current as Preset…</span>
-              </Button>
-            </div>
-            <div className="fmm-flat-group">
-              {modelMap.presets.length === 0 ? (
-                <div className="fmm-flat-row">
-                  <span className="text-xs text-muted-foreground">
-                    No saved delegation presets yet. Save your current routes as a reusable list-shaped preset.
-                  </span>
-                </div>
-              ) : (
-                modelMap.presets.map(preset => {
-                  const isActive = modelMap.active_preset === preset.name
-                  return (
-                    <div className="fmm-flat-row" key={preset.name}>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="fmm-mono text-sm font-medium">{preset.name}</span>
-                          {isActive ? <Badge variant="default">Active</Badge> : null}
-                          <Badge variant="muted">{preset.options.length} routes</Badge>
-                          {preset.default ? (
-                            <span className="fmm-mono text-xs text-muted-foreground">default: {preset.default}</span>
-                          ) : null}
+          {!simpleMode ? (
+            <div className="fmm-section">
+              <div className="fmm-section-head">
+                <h3 className="fmm-section-title">Delegation Route Presets</h3>
+                <Button disabled={disabled} onClick={() => setShowPresetModal(true)} size="xs" type="button" variant="outline">
+                  <Codicon name="save" size="0.8rem" />
+                  <span>Save Current as Preset…</span>
+                </Button>
+              </div>
+              <div className="fmm-flat-group">
+                {modelMap.presets.length === 0 ? (
+                  <div className="fmm-flat-row">
+                    <span className="text-xs text-muted-foreground">
+                      No saved delegation presets yet. Save your current routes as a reusable list-shaped preset.
+                    </span>
+                  </div>
+                ) : (
+                  modelMap.presets.map(preset => {
+                    const isActive = modelMap.active_preset === preset.name
+                    return (
+                      <div className="fmm-flat-row" key={preset.name}>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="fmm-mono text-sm font-medium">{preset.name}</span>
+                            {isActive ? <Badge variant="default">Active</Badge> : null}
+                            <Badge variant="muted">{preset.options.length} routes</Badge>
+                            {preset.default ? (
+                              <span className="fmm-mono text-xs text-muted-foreground">default: {preset.default}</span>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            disabled={disabled}
+                            onClick={() => applyPreset(preset.name)}
+                            size="xs"
+                            type="button"
+                            variant={isActive ? 'secondary' : 'outline'}
+                          >
+                            {isActive ? 'Re-Apply' : 'Load Preset'}
+                          </Button>
+                          <Button
+                            disabled={disabled}
+                            onClick={() => deletePreset(preset.name)}
+                            size="icon-xs"
+                            type="button"
+                            variant="ghost"
+                          >
+                            <Codicon name="trash" size="0.8rem" />
+                          </Button>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          disabled={disabled}
-                          onClick={() => applyPreset(preset.name)}
-                          size="xs"
-                          type="button"
-                          variant={isActive ? 'secondary' : 'outline'}
-                        >
-                          {isActive ? 'Re-Apply' : 'Load Preset'}
-                        </Button>
-                        <Button
-                          disabled={disabled}
-                          onClick={() => deletePreset(preset.name)}
-                          size="icon-xs"
-                          type="button"
-                          variant="ghost"
-                        >
-                          <Codicon name="trash" size="0.8rem" />
-                        </Button>
-                      </div>
-                    </div>
-                  )
-                })
-              )}
+                    )
+                  })
+                )}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {/* Model Map Options Table */}
           <div className="fmm-section">
@@ -320,14 +324,14 @@ export function DelegationEditor({
                     <th>Default</th>
                     <th>Route &amp; Description</th>
                     <th>Model &amp; Reasoning</th>
-                    <th>Tier / Daybreak</th>
+                    {!simpleMode ? <th>Tier / Daybreak</th> : null}
                     <th />
                   </tr>
                 </thead>
                 <tbody>
                   {modelMap.options.length === 0 ? (
                     <tr>
-                      <td className="text-xs text-muted-foreground" colSpan={5}>
+                      <td className="text-xs text-muted-foreground" colSpan={simpleMode ? 4 : 5}>
                         No routes configured yet. Click Add Route to define named subagent options.
                       </td>
                     </tr>
@@ -387,36 +391,38 @@ export function DelegationEditor({
                               serviceTier={opt.service_tier}
                             />
                           </td>
-                          <td>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Select
-                                disabled={disabled}
-                                onValueChange={v =>
-                                  updateRoute(idx, { service_tier: (v === 'none' ? '' : v) as ServiceTierValue })
-                                }
-                                value={opt.service_tier || 'none'}
-                              >
-                                <SelectTrigger className="w-24" size="sm">
-                                  <SelectValue placeholder="Tier" />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="none">Auto tier</SelectItem>
-                                  <SelectItem value="normal">normal</SelectItem>
-                                  <SelectItem value="fast">fast</SelectItem>
-                                  <SelectItem value="ultrafast">ultrafast</SelectItem>
-                                </SelectContent>
-                              </Select>
-                              <Button
-                                disabled={disabled}
-                                onClick={() => updateRoute(idx, { daybreak: !opt.daybreak })}
-                                size="xs"
-                                type="button"
-                                variant={opt.daybreak ? 'default' : 'outline'}
-                              >
-                                Daybreak
-                              </Button>
-                            </div>
-                          </td>
+                          {!simpleMode ? (
+                            <td>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Select
+                                  disabled={disabled}
+                                  onValueChange={v =>
+                                    updateRoute(idx, { service_tier: (v === 'none' ? '' : v) as ServiceTierValue })
+                                  }
+                                  value={opt.service_tier || 'none'}
+                                >
+                                  <SelectTrigger className="w-24" size="sm">
+                                    <SelectValue placeholder="Tier" />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="none">Auto tier</SelectItem>
+                                    <SelectItem value="normal">normal</SelectItem>
+                                    <SelectItem value="fast">fast</SelectItem>
+                                    <SelectItem value="ultrafast">ultrafast</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <Button
+                                  disabled={disabled}
+                                  onClick={() => updateRoute(idx, { daybreak: !opt.daybreak })}
+                                  size="xs"
+                                  type="button"
+                                  variant={opt.daybreak ? 'default' : 'outline'}
+                                >
+                                  Daybreak
+                                </Button>
+                              </div>
+                            </td>
+                          ) : null}
                           <td>
                             <Button
                               aria-label={`Remove ${opt.name}`}
@@ -518,100 +524,102 @@ export function DelegationEditor({
       ) : null}
 
       {/* Concurrency & Limits */}
-      <div className="fmm-section">
-        <div className="fmm-section-head">
-          <h3 className="fmm-section-title">Execution Bounds</h3>
+      {!simpleMode ? (
+        <div className="fmm-section">
+          <div className="fmm-section-head">
+            <h3 className="fmm-section-title">Execution Bounds</h3>
+          </div>
+          <div className="fmm-flat-group">
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <Input
+                      className="w-24"
+                      disabled={disabled}
+                      min={1}
+                      onChange={e =>
+                        onChange({
+                          ...delegation,
+                          max_concurrent_children: e.target.value ? Math.max(1, Number(e.target.value)) : undefined
+                        })
+                      }
+                      placeholder="Auto"
+                      type="number"
+                      value={delegation.max_concurrent_children ?? ''}
+                    />
+                  }
+                  description="Maximum parallel subagents per turn"
+                  hint="delegation.max_concurrent_children"
+                  title="Max Concurrent Children"
+                />
+              </div>
+            </div>
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <Input
+                      className="w-24"
+                      disabled={disabled}
+                      min={1}
+                      onChange={e =>
+                        onChange({
+                          ...delegation,
+                          max_iterations: e.target.value ? Math.max(1, Number(e.target.value)) : undefined
+                        })
+                      }
+                      placeholder="Auto"
+                      type="number"
+                      value={delegation.max_iterations ?? ''}
+                    />
+                  }
+                  description="Maximum tool-call turns granted to a delegated subagent"
+                  hint="delegation.max_iterations"
+                  title="Max Iterations"
+                />
+              </div>
+            </div>
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <Input
+                      className="w-24"
+                      disabled={disabled}
+                      min={1}
+                      onChange={e =>
+                        onChange({
+                          ...delegation,
+                          max_spawn_depth: e.target.value ? Math.max(1, Number(e.target.value)) : undefined
+                        })
+                      }
+                      placeholder="Auto"
+                      type="number"
+                      value={delegation.max_spawn_depth ?? ''}
+                    />
+                  }
+                  description="Maximum nested subagent recursion depth"
+                  hint="delegation.max_spawn_depth"
+                  title="Max Spawn Depth"
+                />
+              </div>
+            </div>
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ToggleRow
+                  checked={delegation.inherit_mcp_toolsets !== false}
+                  description="Allow child subagents to inherit parent MCP toolsets"
+                  disabled={disabled}
+                  hint="delegation.inherit_mcp_toolsets"
+                  label="Inherit MCP Toolsets"
+                  onChange={checked => onChange({ ...delegation, inherit_mcp_toolsets: checked })}
+                />
+              </div>
+            </div>
+          </div>
         </div>
-        <div className="fmm-flat-group">
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <Input
-                    className="w-24"
-                    disabled={disabled}
-                    min={1}
-                    onChange={e =>
-                      onChange({
-                        ...delegation,
-                        max_concurrent_children: e.target.value ? Math.max(1, Number(e.target.value)) : undefined
-                      })
-                    }
-                    placeholder="Auto"
-                    type="number"
-                    value={delegation.max_concurrent_children ?? ''}
-                  />
-                }
-                description="Maximum parallel subagents per turn"
-                hint="delegation.max_concurrent_children"
-                title="Max Concurrent Children"
-              />
-            </div>
-          </div>
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <Input
-                    className="w-24"
-                    disabled={disabled}
-                    min={1}
-                    onChange={e =>
-                      onChange({
-                        ...delegation,
-                        max_iterations: e.target.value ? Math.max(1, Number(e.target.value)) : undefined
-                      })
-                    }
-                    placeholder="Auto"
-                    type="number"
-                    value={delegation.max_iterations ?? ''}
-                  />
-                }
-                description="Maximum tool-call turns granted to a delegated subagent"
-                hint="delegation.max_iterations"
-                title="Max Iterations"
-              />
-            </div>
-          </div>
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <Input
-                    className="w-24"
-                    disabled={disabled}
-                    min={1}
-                    onChange={e =>
-                      onChange({
-                        ...delegation,
-                        max_spawn_depth: e.target.value ? Math.max(1, Number(e.target.value)) : undefined
-                      })
-                    }
-                    placeholder="Auto"
-                    type="number"
-                    value={delegation.max_spawn_depth ?? ''}
-                  />
-                }
-                description="Maximum nested subagent recursion depth"
-                hint="delegation.max_spawn_depth"
-                title="Max Spawn Depth"
-              />
-            </div>
-          </div>
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ToggleRow
-                checked={delegation.inherit_mcp_toolsets !== false}
-                description="Allow child subagents to inherit parent MCP toolsets"
-                disabled={disabled}
-                hint="delegation.inherit_mcp_toolsets"
-                label="Inherit MCP Toolsets"
-                onChange={checked => onChange({ ...delegation, inherit_mcp_toolsets: checked })}
-              />
-            </div>
-          </div>
-        </div>
-      </div>
+      ) : null}
 
       {/* Save Preset Modal */}
       <Dialog onOpenChange={setShowPresetModal} open={showPresetModal}>

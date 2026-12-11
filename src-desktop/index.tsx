@@ -53,7 +53,7 @@ function MatrixSettingsPage() {
                   <span>Open Model Matrix</span>
                 </Button>
               }
-              description="Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines."
+              description="Load live model routing from any agent, edit Auxiliary, Delegation, and MoA settings, save reusable profiles, and push or roll back across local profiles and connected machines."
               title="Fleet Model Matrix Workspace"
             />
           </div>
@@ -72,11 +72,11 @@ function MatrixSettingsPage() {
                   variant="outline"
                 >
                   <Codicon name="cloud-upload" size="0.85rem" />
-                  <span>Preview &amp; Push…</span>
+                  <span>Push to Agents…</span>
                 </Button>
               }
-              description="Runs preflight checks, structural diff preview, and readback verification across selected targets."
-              title="Fleet Sync &amp; Preflight"
+              description="Choose destination agents, run preflight credential and plugin checks, push settings, and verify readback across your fleet."
+              title="Push Settings to Agents"
             />
           </div>
         </div>
@@ -96,7 +96,7 @@ const plugin: HermesPlugin = {
   id: PLUGIN_ID,
   name: 'Fleet Model Matrix',
   description:
-    'Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines.',
+    'Load, edit, save, push, and roll back Auxiliary, Delegation, and MoA model routing across local profiles and connected machines.',
   register(ctx: PluginContext) {
     const disposeStyles = injectStyles()
     ctx.onDispose(disposeStyles)
@@ -133,7 +133,7 @@ const plugin: HermesPlugin = {
     const pushContrib: PaletteContribution = {
       id: 'palette-push',
       label: ctx.i18n.t('plugin.palettePush'),
-      keywords: ['push', 'fleet', 'sync', 'diff', 'model', 'matrix'],
+      keywords: ['push', 'fleet', 'sync', 'model', 'matrix'],
       run: () => {
         openPushDrawerAtom.set(true)
         host.navigate(ROUTE_PATH)

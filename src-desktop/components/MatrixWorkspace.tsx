@@ -89,6 +89,9 @@ interface MatrixWorkspaceProps {
 
 type MainTab = 'auxiliary' | 'delegation' | 'moa'
 type RailMode = 'packs' | 'history'
+type UiMode = 'simple' | 'advanced'
+
+const UI_MODE_STORAGE_KEY = 'ui_mode'
 
 const EXACT_SYNC_MERGE = {
   auxiliary: 'replace' as const,
@@ -138,6 +141,17 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const activeProfile = useValue(host.state.profile)
   const activeConnId = useValue(host.state.connectionId)
   const pushOpen = useValue(pushDrawerAtom)
+
+  const [uiMode, setUiModeState] = useState<UiMode>(() =>
+    ctx.storage.get<UiMode>(UI_MODE_STORAGE_KEY, 'simple') === 'advanced' ? 'advanced' : 'simple'
+  )
+  const setUiMode = useCallback(
+    (next: UiMode) => {
+      setUiModeState(next)
+      ctx.storage.set(UI_MODE_STORAGE_KEY, next)
+    },
+    [ctx]
+  )
 
   const [railMode, setRailMode] = useState<RailMode>('packs')
   const [searchText, setSearchText] = useState('')
@@ -403,6 +417,16 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     () => targets.find(tgt => tgt.key === selectedAgentKey) ?? null,
     [targets, selectedAgentKey]
   )
+  const sourceMainModel = useMemo(() => {
+    const sourceInsp = selectedAgentKey
+      ? inspections.find(i => i.ok && i.target.key === selectedAgentKey) ??
+        (liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey
+          ? liveSourceInspection
+          : undefined)
+      : liveSourceInspection
+    const rawModel = sourceInsp?.rawConfig?.model
+    return isPlainObject(rawModel) ? rawModel : undefined
+  }, [selectedAgentKey, inspections, liveSourceInspection])
 
   return (
     <div className="fmm-root">
@@ -410,6 +434,15 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       <PanelHeader
         actions={
           <div className="fmm-header-controls">
+            <SegmentedControl
+              onChange={setUiMode}
+              options={[
+                { id: 'simple', label: 'Simple' },
+                { id: 'advanced', label: 'Advanced' }
+              ]}
+              sizing="content"
+              value={uiMode}
+            />
             <Button onClick={openSaveDialog} size="sm" type="button" variant={dirty ? 'secondary' : 'outline'}>
               <Codicon name="save" size="0.85rem" />
               <span>{t('workspace.savePack')}</span>
@@ -481,49 +514,75 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           </Button>
         </div>
 
-        <div className="fmm-scope-pills">
-          <span className="fmm-signal mr-1">{t('workspace.scopeLabel')}</span>
-          {(
-            [
-              ['auxiliary', 'Auxiliary'],
-              ['delegation', 'Delegation'],
-              ['moa', 'MoA']
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              className="fmm-scope-chip"
-              data-active={pack.scope[key] ? 'true' : 'false'}
-              key={key}
-              onClick={() => toggleScope(key)}
-              type="button"
-            >
-              <Codicon name={pack.scope[key] ? 'check' : 'circle-outline'} size="0.75rem" />
-              <span>{label}</span>
-            </button>
-          ))}
+        {uiMode === 'simple' ? (
+          (packsQuery.data?.length ?? 0) > 0 ? (
+            <div className="flex items-center gap-2">
+              <span className="fmm-signal">Saved Profile</span>
+              <Select
+                onValueChange={name => {
+                  const summary = (packsQuery.data ?? []).find(p => p.name === name)
+                  if (summary) void selectSavedProfile(summary)
+                }}
+                value={!selectedAgentKey ? pack.name : ''}
+              >
+                <SelectTrigger className="w-52" size="sm">
+                  <SelectValue placeholder="Load saved profile…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(packsQuery.data ?? []).map(summary => (
+                    <SelectItem key={summary.name} value={summary.name}>
+                      {summary.title}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null
+        ) : (
+          <div className="fmm-scope-pills">
+            <span className="fmm-signal mr-1">{t('workspace.scopeLabel')}</span>
+            {(
+              [
+                ['auxiliary', 'Auxiliary'],
+                ['delegation', 'Delegation'],
+                ['moa', 'MoA']
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                className="fmm-scope-chip"
+                data-active={pack.scope[key] ? 'true' : 'false'}
+                key={key}
+                onClick={() => toggleScope(key)}
+                type="button"
+              >
+                <Codicon name={pack.scope[key] ? 'check' : 'circle-outline'} size="0.75rem" />
+                <span>{label}</span>
+              </button>
+            ))}
 
-          <Separator className="mx-1 h-4" orientation="vertical" />
+            <Separator className="mx-1 h-4" orientation="vertical" />
 
-          {(
-            [
-              ['model', 'Main Model'],
-              ['fallback_providers', 'Fallbacks'],
-              ['providers', 'Providers']
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              className="fmm-scope-chip"
-              data-active={pack.scope[key] ? 'true' : 'false'}
-              data-optin="true"
-              key={key}
-              onClick={() => toggleScope(key)}
-              type="button"
-            >
-              <Codicon name={pack.scope[key] ? 'check' : 'add'} size="0.75rem" />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
+            {(
+              [
+                ['model', 'Main Model'],
+                ['fallback_providers', 'Fallbacks'],
+                ['providers', 'Providers']
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                className="fmm-scope-chip"
+                data-active={pack.scope[key] ? 'true' : 'false'}
+                data-optin="true"
+                key={key}
+                onClick={() => toggleScope(key)}
+                type="button"
+              >
+                <Codicon name={pack.scope[key] ? 'check' : 'add'} size="0.75rem" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Validation Banner (hard errors only) */}
@@ -540,8 +599,9 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
 
       {/* Master-Detail Body */}
       <PanelBody className="fmm-panel-body">
-        {/* Left Column: Saved Profiles & Backups */}
-        <div className="fmm-rail-col">
+        {/* Left Column: Saved Profiles & Backups (Advanced mode only) */}
+        {uiMode === 'advanced' ? (
+          <div className="fmm-rail-col">
           <div className="fmm-rail-actions">
             <div className="flex items-center gap-1.5">
               <Button
@@ -650,6 +710,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
             )}
           </PanelList>
         </div>
+        ) : null}
 
         {/* Center/Main Stage: 3 clean routing tabs only */}
         <PanelDetail>
@@ -708,6 +769,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 onChange={nextAux => updatePack(prev => ({ ...prev, auxiliary: nextAux }))}
                 ownerConnectionId={activeConnId ?? undefined}
                 profile={activeProfile}
+                simpleMode={uiMode === 'simple'}
               />
             ) : null}
 
@@ -719,6 +781,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 onChange={nextDel => updatePack(prev => ({ ...prev, delegation: nextDel }))}
                 ownerConnectionId={activeConnId ?? undefined}
                 profile={activeProfile}
+                simpleMode={uiMode === 'simple'}
               />
             ) : null}
 
@@ -729,6 +792,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 onChange={nextMoa => updatePack(prev => ({ ...prev, moa: nextMoa }))}
                 ownerConnectionId={activeConnId ?? undefined}
                 profile={activeProfile}
+                simpleMode={uiMode === 'simple'}
               />
             ) : null}
           </div>
@@ -902,7 +966,9 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         }}
         open={pushOpen}
         pack={pack}
+        simpleMode={uiMode === 'simple'}
         sourceAgentKey={selectedAgentKey || undefined}
+        sourceMainModel={sourceMainModel}
         sourcePlugins={sourcePlugins}
       />
     </div>

@@ -40,6 +40,7 @@ interface AuxiliaryEditorProps {
   disabled?: boolean
   ownerConnectionId?: string
   profile?: string
+  simpleMode?: boolean
   onChange: (next: AuxiliaryConfig) => void
 }
 
@@ -48,6 +49,7 @@ export function AuxiliaryEditor({
   disabled = false,
   ownerConnectionId,
   profile,
+  simpleMode = false,
   onChange
 }: AuxiliaryEditorProps) {
   const [expandedSlot, setExpandedSlot] = useState<string | null>(null)
@@ -164,15 +166,17 @@ export function AuxiliaryEditor({
                   provider={slot.provider || 'auto'}
                   reasoningEffort={isMoaFallbackSlot ? '' : slot.reasoning_effort}
                 />
-                <Button
-                  aria-label={`Configure ${meta.label} options`}
-                  onClick={() => setExpandedSlot(isOpen ? null : slotKey)}
-                  size="icon-xs"
-                  type="button"
-                  variant="ghost"
-                >
-                  <DisclosureCaret open={isOpen} />
-                </Button>
+                {!simpleMode ? (
+                  <Button
+                    aria-label={`Configure ${meta.label} options`}
+                    onClick={() => setExpandedSlot(isOpen ? null : slotKey)}
+                    size="icon-xs"
+                    type="button"
+                    variant="ghost"
+                  >
+                    <DisclosureCaret open={isOpen} />
+                  </Button>
+                ) : null}
               </div>
             }
             description={meta.description}
@@ -195,7 +199,7 @@ export function AuxiliaryEditor({
             }
           />
 
-          {isOpen ? (
+          {!simpleMode && isOpen ? (
             <div className="mt-2 grid gap-3 pb-2 pl-2 sm:grid-cols-2 lg:grid-cols-3">
               <div>
                 <div className="fmm-signal mb-1">Base URL Override</div>
@@ -366,32 +370,36 @@ export function AuxiliaryEditor({
             sizing="content"
             value={effectiveFilter}
           />
-          <Button
-            disabled={disabled}
-            onClick={() => {
-              setBulkPick({ provider: 'auto', model: '' })
-              setBulkMode('unpinned')
-            }}
-            size="xs"
-            type="button"
-            variant="outline"
-          >
-            <Codicon name="layers" size="0.8rem" />
-            <span>Set all unpinned…</span>
-          </Button>
-          <Button
-            disabled={disabled}
-            onClick={() => {
-              setBulkPick({ provider: 'auto', model: '' })
-              setBulkMode('side_jobs')
-            }}
-            size="xs"
-            type="button"
-            variant="outline"
-          >
-            <Codicon name="zap" size="0.8rem" />
-            <span>Assign side-jobs…</span>
-          </Button>
+          {!simpleMode ? (
+            <>
+              <Button
+                disabled={disabled}
+                onClick={() => {
+                  setBulkPick({ provider: 'auto', model: '' })
+                  setBulkMode('unpinned')
+                }}
+                size="xs"
+                type="button"
+                variant="outline"
+              >
+                <Codicon name="layers" size="0.8rem" />
+                <span>Set all unpinned…</span>
+              </Button>
+              <Button
+                disabled={disabled}
+                onClick={() => {
+                  setBulkPick({ provider: 'auto', model: '' })
+                  setBulkMode('side_jobs')
+                }}
+                size="xs"
+                type="button"
+                variant="outline"
+              >
+                <Codicon name="zap" size="0.8rem" />
+                <span>Assign side-jobs…</span>
+              </Button>
+            </>
+          ) : null}
         </div>
         <Button disabled={disabled} onClick={resetAllToAuto} size="xs" type="button" variant="ghost">
           <Codicon name="discard" size="0.8rem" />
@@ -429,23 +437,25 @@ export function AuxiliaryEditor({
       ) : null}
 
       {/* Dynamic Plugin-Registered Tasks */}
-      {(pluginSlots.length > 0 || effectiveFilter === 'all' || showAddPluginSlot) ? (
+      {(pluginSlots.length > 0 || (!simpleMode && (effectiveFilter === 'all' || showAddPluginSlot))) ? (
         <div className="fmm-section">
           <div className="fmm-section-head">
             <h3 className="fmm-section-title">Plugin Auxiliary Tasks</h3>
-            <Button
-              disabled={disabled}
-              onClick={() => setShowAddPluginSlot(v => !v)}
-              size="xs"
-              type="button"
-              variant="outline"
-            >
-              <Codicon name="add" size="0.8rem" />
-              <span>Add Plugin Slot</span>
-            </Button>
+            {!simpleMode ? (
+              <Button
+                disabled={disabled}
+                onClick={() => setShowAddPluginSlot(v => !v)}
+                size="xs"
+                type="button"
+                variant="outline"
+              >
+                <Codicon name="add" size="0.8rem" />
+                <span>Add Plugin Slot</span>
+              </Button>
+            ) : null}
           </div>
 
-          {showAddPluginSlot ? (
+          {!simpleMode && showAddPluginSlot ? (
             <div className="fmm-toolbar-strip">
               <Input
                 onChange={e => setNewPluginSlot(e.target.value)}
@@ -478,78 +488,80 @@ export function AuxiliaryEditor({
       ) : null}
 
       {/* Global Auxiliary Options (collapsed by default unless non-default) */}
-      <div className="fmm-section">
-        <div className="fmm-section-head">
-          <Button
-            onClick={() => setShowGlobalOpts(v => !v)}
-            size="xs"
-            type="button"
-            variant="ghost"
-          >
-            <DisclosureCaret open={showGlobalOpts} />
-            <span>Global Retry &amp; Fallback Options</span>
-          </Button>
-        </div>
-        {showGlobalOpts ? (
-          <div className="fmm-flat-group">
-            <div className="fmm-flat-row">
-              <div className="w-full">
-                <ListRow
-                  action={
-                    <Input
-                      className="w-24"
-                      disabled={disabled}
-                      max={6}
-                      min={0}
-                      onChange={e =>
-                        onChange({
-                          ...auxiliary,
-                          transient_retries: Math.max(0, Math.min(6, Math.trunc(Number(e.target.value) || 0)))
-                        })
-                      }
-                      type="number"
-                      value={auxiliary.transient_retries ?? 2}
-                    />
-                  }
-                  description="Automatic retry count for transient auxiliary provider failures (0–6)"
-                  hint="auxiliary.transient_retries"
-                  title="Transient Retries"
-                />
-              </div>
-            </div>
-            <div className="fmm-flat-row">
-              <div className="w-full">
-                <ToggleRow
-                  checked={Boolean(auxiliary.free_only)}
-                  description="Skip OpenRouter auto-fallback unless model carries :free"
-                  disabled={disabled}
-                  hint="auxiliary.free_only"
-                  label="Free-Only Auto-Fallback"
-                  onChange={checked => onChange({ ...auxiliary, free_only: checked })}
-                />
-              </div>
-            </div>
-            <div className="fmm-flat-row">
-              <div className="w-full">
-                <ListRow
-                  action={
-                    <Input
-                      className="w-64"
-                      disabled={disabled}
-                      onChange={e => onChange({ ...auxiliary, openrouter_model: e.target.value })}
-                      placeholder="e.g. google/gemini-3.5-flash-lite"
-                      value={auxiliary.openrouter_model ?? ''}
-                    />
-                  }
-                  description="Optional OpenRouter fallback slug when auto-routing"
-                  hint="auxiliary.openrouter_model"
-                  title="OpenRouter Fallback Model"
-                />
-              </div>
-            </div>
+      {!simpleMode ? (
+        <div className="fmm-section">
+          <div className="fmm-section-head">
+            <Button
+              onClick={() => setShowGlobalOpts(v => !v)}
+              size="xs"
+              type="button"
+              variant="ghost"
+            >
+              <DisclosureCaret open={showGlobalOpts} />
+              <span>Global Retry &amp; Fallback Options</span>
+            </Button>
           </div>
-        ) : null}
-      </div>
+          {showGlobalOpts ? (
+            <div className="fmm-flat-group">
+              <div className="fmm-flat-row">
+                <div className="w-full">
+                  <ListRow
+                    action={
+                      <Input
+                        className="w-24"
+                        disabled={disabled}
+                        max={6}
+                        min={0}
+                        onChange={e =>
+                          onChange({
+                            ...auxiliary,
+                            transient_retries: Math.max(0, Math.min(6, Math.trunc(Number(e.target.value) || 0)))
+                          })
+                        }
+                        type="number"
+                        value={auxiliary.transient_retries ?? 2}
+                      />
+                    }
+                    description="Automatic retry count for transient auxiliary provider failures (0–6)"
+                    hint="auxiliary.transient_retries"
+                    title="Transient Retries"
+                  />
+                </div>
+              </div>
+              <div className="fmm-flat-row">
+                <div className="w-full">
+                  <ToggleRow
+                    checked={Boolean(auxiliary.free_only)}
+                    description="Skip OpenRouter auto-fallback unless model carries :free"
+                    disabled={disabled}
+                    hint="auxiliary.free_only"
+                    label="Free-Only Auto-Fallback"
+                    onChange={checked => onChange({ ...auxiliary, free_only: checked })}
+                  />
+                </div>
+              </div>
+              <div className="fmm-flat-row">
+                <div className="w-full">
+                  <ListRow
+                    action={
+                      <Input
+                        className="w-64"
+                        disabled={disabled}
+                        onChange={e => onChange({ ...auxiliary, openrouter_model: e.target.value })}
+                        placeholder="e.g. google/gemini-3.5-flash-lite"
+                        value={auxiliary.openrouter_model ?? ''}
+                      />
+                    }
+                    description="Optional OpenRouter fallback slug when auto-routing"
+                    hint="auxiliary.openrouter_model"
+                    title="OpenRouter Fallback Model"
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Bulk Assign Dialog */}
       <Dialog onOpenChange={open => !open && setBulkMode(null)} open={bulkMode !== null}>

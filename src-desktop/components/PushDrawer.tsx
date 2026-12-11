@@ -26,6 +26,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useEffect, useMemo, useState } from 'react'
 
+import { stripSecrets } from '../pack-utils'
 import {
   detectRequiredPluginsForPack,
   evaluateTargetPreflight,
@@ -50,7 +51,9 @@ interface PushDrawerProps {
   pack: ModelMatrixPack
   inspections: TargetInspection[]
   sourceAgentKey?: string
+  sourceMainModel?: Record<string, unknown>
   sourcePlugins: AgentPluginRow[]
+  simpleMode?: boolean
   dirty: boolean
   onRefreshFleet: () => void
   onInspectionsUpdated?: (fresh: TargetInspection[]) => void
@@ -73,7 +76,9 @@ export function PushDrawer({
   pack,
   inspections,
   sourceAgentKey,
+  sourceMainModel,
   sourcePlugins,
+  simpleMode,
   dirty,
   onRefreshFleet,
   onInspectionsUpdated,
@@ -82,14 +87,42 @@ export function PushDrawer({
   const t = usePluginI18n('fleet-model-matrix')
   const [decisions, setDecisions] = useState<Record<string, PushTargetDecision>>({})
   const [autoEnablePlugins, setAutoEnablePlugins] = useState(true)
+  const [copyMainModel, setCopyMainModel] = useState(false)
   const [groups, setGroups] = useState<TargetGroup[]>(() => loadTargetGroups(ctx))
   const [newGroupName, setNewGroupName] = useState('')
   const [running, setRunning] = useState(false)
   const [outcomes, setOutcomes] = useState<Record<string, PushTargetOutcome>>({})
 
+  useEffect(() => {
+    if (!open) return
+    setCopyMainModel(Boolean(pack.scope.model))
+  }, [open, pack.scope.model])
+
+  const effectivePushPack = useMemo<ModelMatrixPack>(() => {
+    if (!simpleMode) return pack
+    if (copyMainModel) {
+      return {
+        ...pack,
+        scope: { ...pack.scope, model: true },
+        model:
+          pack.model ??
+          (sourceMainModel ? (stripSecrets(sourceMainModel) as ModelMatrixPack['model']) : undefined)
+      }
+    }
+    if (pack.scope.model) {
+      return {
+        ...pack,
+        scope: { ...pack.scope, model: false }
+      }
+    }
+    return pack
+  }, [simpleMode, copyMainModel, pack, sourceMainModel])
+
+  const effectiveAutoEnable = simpleMode ? true : autoEnablePlugins
+
   const requiredPlugins = useMemo(
-    () => detectRequiredPluginsForPack(pack, pack.scope, sourcePlugins),
-    [pack, sourcePlugins]
+    () => detectRequiredPluginsForPack(effectivePushPack, effectivePushPack.scope, sourcePlugins),
+    [effectivePushPack, sourcePlugins]
   )
 
   useEffect(() => {
@@ -147,14 +180,14 @@ export function PushDrawer({
       const machineProfiles = profilesByMachine.get(insp.target.connectionId) ?? []
       map.set(
         insp.target.key,
-        evaluateTargetPreflight(insp, pack, machineProfiles, dec, {
-          autoEnablePlugins,
+        evaluateTargetPreflight(insp, effectivePushPack, machineProfiles, dec, {
+          autoEnablePlugins: effectiveAutoEnable,
           sourcePlugins
         })
       )
     }
     return map
-  }, [decisions, inspections, pack, profilesByMachine, autoEnablePlugins, sourcePlugins])
+  }, [decisions, inspections, effectivePushPack, profilesByMachine, effectiveAutoEnable, sourcePlugins])
 
   const selectedCount = Object.values(decisions).filter(d => d.selected).length
 
@@ -230,12 +263,12 @@ export function PushDrawer({
       const results = await pushPackToFleet(
         ctx,
         inspections,
-        pack,
+        effectivePushPack,
         decisions,
         outcome => {
           setOutcomes(prev => ({ ...prev, [outcome.targetKey]: outcome }))
         },
-        { autoEnablePlugins, sourcePlugins }
+        { autoEnablePlugins: effectiveAutoEnable, sourcePlugins }
       )
       const pushedKeys = new Set(
         results.filter(r => r.status === 'verified').map(r => r.targetKey)
@@ -268,17 +301,43 @@ export function PushDrawer({
         </DialogHeader>
 
         <ScrollArea className="fmm-push-scroll">
-          {/* Required Plugins Auto-Enable Toggle */}
+          {/* Required Plugins Auto-Enable */}
           {requiredPlugins.length > 0 ? (
+            simpleMode ? (
+              <div className="fmm-banner-info mb-4">
+                <Codicon name="info" size="0.9rem" />
+                <span>
+                  Required plugins ({requiredPlugins.map(p => p.name).join(', ')}) will be installed and enabled automatically on selected agents.
+                </span>
+              </div>
+            ) : (
+              <div className="fmm-flat-group mb-4">
+                <div className="fmm-flat-row">
+                  <div className="w-full">
+                    <ToggleRow
+                      checked={autoEnablePlugins}
+                      description={`Ensures ${requiredPlugins.map(p => p.name).join(', ')} are installed and enabled on selected agents before applying settings.`}
+                      disabled={running}
+                      label="Auto-install & enable required plugins on destination agents"
+                      onChange={setAutoEnablePlugins}
+                    />
+                  </div>
+                </div>
+              </div>
+            )
+          ) : null}
+
+          {/* Optional Primary Agent Model Copy (Simple Mode) */}
+          {simpleMode && (sourceMainModel || pack.model) ? (
             <div className="fmm-flat-group mb-4">
               <div className="fmm-flat-row">
                 <div className="w-full">
                   <ToggleRow
-                    checked={autoEnablePlugins}
-                    description={`Ensures ${requiredPlugins.map(p => p.name).join(', ')} are installed and enabled on selected agents before applying settings.`}
+                    checked={copyMainModel}
+                    description="Keep off if each destination agent should keep its own primary chat model."
                     disabled={running}
-                    label="Auto-install & enable required plugins on destination agents"
-                    onChange={setAutoEnablePlugins}
+                    label="Also copy Primary Agent Model"
+                    onChange={setCopyMainModel}
                   />
                 </div>
               </div>
@@ -314,17 +373,19 @@ export function PushDrawer({
                 </Select>
               ) : null}
             </div>
-            <div className="flex items-center gap-1.5">
-              <Input
-                className="h-7 w-36 text-xs"
-                onChange={e => setNewGroupName(e.target.value)}
-                placeholder="Save selection…"
-                value={newGroupName}
-              />
-              <Button disabled={!newGroupName.trim() || selectedCount === 0} onClick={saveGroup} size="xs" type="button" variant="outline">
-                {t('push.saveGroupBtn')}
-              </Button>
-            </div>
+            {!simpleMode ? (
+              <div className="flex items-center gap-1.5">
+                <Input
+                  className="h-7 w-36 text-xs"
+                  onChange={e => setNewGroupName(e.target.value)}
+                  placeholder="Save selection…"
+                  value={newGroupName}
+                />
+                <Button disabled={!newGroupName.trim() || selectedCount === 0} onClick={saveGroup} size="xs" type="button" variant="outline">
+                  {t('push.saveGroupBtn')}
+                </Button>
+              </div>
+            ) : null}
           </div>
 
           {/* Machine & Agent Target Tree */}

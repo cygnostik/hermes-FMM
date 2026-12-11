@@ -3056,6 +3056,7 @@ function AuxiliaryEditor({
   disabled = false,
   ownerConnectionId,
   profile,
+  simpleMode = false,
   onChange
 }) {
   const [expandedSlot, setExpandedSlot] = useState2(null);
@@ -3159,7 +3160,7 @@ function AuxiliaryEditor({
                 reasoningEffort: isMoaFallbackSlot ? "" : slot.reasoning_effort
               }
             ),
-            /* @__PURE__ */ jsx2(
+            !simpleMode ? /* @__PURE__ */ jsx2(
               Button2,
               {
                 "aria-label": `Configure ${meta.label} options`,
@@ -3169,7 +3170,7 @@ function AuxiliaryEditor({
                 variant: "ghost",
                 children: /* @__PURE__ */ jsx2(DisclosureCaret, { open: isOpen })
               }
-            )
+            ) : null
           ] }),
           description: meta.description,
           hint: /* @__PURE__ */ jsxs2("span", { className: "flex flex-wrap items-center gap-2", children: [
@@ -3190,7 +3191,7 @@ function AuxiliaryEditor({
           ] })
         }
       ),
-      isOpen ? /* @__PURE__ */ jsxs2("div", { className: "mt-2 grid gap-3 pb-2 pl-2 sm:grid-cols-2 lg:grid-cols-3", children: [
+      !simpleMode && isOpen ? /* @__PURE__ */ jsxs2("div", { className: "mt-2 grid gap-3 pb-2 pl-2 sm:grid-cols-2 lg:grid-cols-3", children: [
         /* @__PURE__ */ jsxs2("div", { children: [
           /* @__PURE__ */ jsx2("div", { className: "fmm-signal mb-1", children: "Base URL Override" }),
           /* @__PURE__ */ jsx2(
@@ -3361,40 +3362,42 @@ function AuxiliaryEditor({
             value: effectiveFilter
           }
         ),
-        /* @__PURE__ */ jsxs2(
-          Button2,
-          {
-            disabled,
-            onClick: () => {
-              setBulkPick({ provider: "auto", model: "" });
-              setBulkMode("unpinned");
-            },
-            size: "xs",
-            type: "button",
-            variant: "outline",
-            children: [
-              /* @__PURE__ */ jsx2(Codicon2, { name: "layers", size: "0.8rem" }),
-              /* @__PURE__ */ jsx2("span", { children: "Set all unpinned\u2026" })
-            ]
-          }
-        ),
-        /* @__PURE__ */ jsxs2(
-          Button2,
-          {
-            disabled,
-            onClick: () => {
-              setBulkPick({ provider: "auto", model: "" });
-              setBulkMode("side_jobs");
-            },
-            size: "xs",
-            type: "button",
-            variant: "outline",
-            children: [
-              /* @__PURE__ */ jsx2(Codicon2, { name: "zap", size: "0.8rem" }),
-              /* @__PURE__ */ jsx2("span", { children: "Assign side-jobs\u2026" })
-            ]
-          }
-        )
+        !simpleMode ? /* @__PURE__ */ jsxs2(Fragment, { children: [
+          /* @__PURE__ */ jsxs2(
+            Button2,
+            {
+              disabled,
+              onClick: () => {
+                setBulkPick({ provider: "auto", model: "" });
+                setBulkMode("unpinned");
+              },
+              size: "xs",
+              type: "button",
+              variant: "outline",
+              children: [
+                /* @__PURE__ */ jsx2(Codicon2, { name: "layers", size: "0.8rem" }),
+                /* @__PURE__ */ jsx2("span", { children: "Set all unpinned\u2026" })
+              ]
+            }
+          ),
+          /* @__PURE__ */ jsxs2(
+            Button2,
+            {
+              disabled,
+              onClick: () => {
+                setBulkPick({ provider: "auto", model: "" });
+                setBulkMode("side_jobs");
+              },
+              size: "xs",
+              type: "button",
+              variant: "outline",
+              children: [
+                /* @__PURE__ */ jsx2(Codicon2, { name: "zap", size: "0.8rem" }),
+                /* @__PURE__ */ jsx2("span", { children: "Assign side-jobs\u2026" })
+              ]
+            }
+          )
+        ] }) : null
       ] }),
       /* @__PURE__ */ jsxs2(Button2, { disabled, onClick: resetAllToAuto, size: "xs", type: "button", variant: "ghost", children: [
         /* @__PURE__ */ jsx2(Codicon2, { name: "discard", size: "0.8rem" }),
@@ -3424,10 +3427,10 @@ function AuxiliaryEditor({
         " more built-in Auto slot(s)"
       ] })
     ] }) }) : null,
-    pluginSlots.length > 0 || effectiveFilter === "all" || showAddPluginSlot ? /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
+    pluginSlots.length > 0 || !simpleMode && (effectiveFilter === "all" || showAddPluginSlot) ? /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
       /* @__PURE__ */ jsxs2("div", { className: "fmm-section-head", children: [
         /* @__PURE__ */ jsx2("h3", { className: "fmm-section-title", children: "Plugin Auxiliary Tasks" }),
-        /* @__PURE__ */ jsxs2(
+        !simpleMode ? /* @__PURE__ */ jsxs2(
           Button2,
           {
             disabled,
@@ -3440,9 +3443,9 @@ function AuxiliaryEditor({
               /* @__PURE__ */ jsx2("span", { children: "Add Plugin Slot" })
             ]
           }
-        )
+        ) : null
       ] }),
-      showAddPluginSlot ? /* @__PURE__ */ jsxs2("div", { className: "fmm-toolbar-strip", children: [
+      !simpleMode && showAddPluginSlot ? /* @__PURE__ */ jsxs2("div", { className: "fmm-toolbar-strip", children: [
         /* @__PURE__ */ jsx2(
           Input,
           {
@@ -3458,7 +3461,7 @@ function AuxiliaryEditor({
       ] }) : null,
       pluginSlots.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: pluginSlots.map((slot) => renderSlotRow(slot, true)) }) : /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx2("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx2("span", { className: "text-xs text-muted-foreground", children: "No custom plugin auxiliary slots configured." }) }) })
     ] }) : null,
-    /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
+    !simpleMode ? /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
       /* @__PURE__ */ jsx2("div", { className: "fmm-section-head", children: /* @__PURE__ */ jsxs2(
         Button2,
         {
@@ -3526,7 +3529,7 @@ function AuxiliaryEditor({
           }
         ) }) })
       ] }) : null
-    ] }),
+    ] }) : null,
     /* @__PURE__ */ jsx2(Dialog, { onOpenChange: (open) => !open && setBulkMode(null), open: bulkMode !== null, children: /* @__PURE__ */ jsxs2(DialogContent, { children: [
       /* @__PURE__ */ jsxs2(DialogHeader, { children: [
         /* @__PURE__ */ jsx2(DialogTitle, { children: bulkMode === "side_jobs" ? "Bulk-Assign Side-Jobs" : "Assign All Unpinned Auxiliary Slots" }),
@@ -3588,6 +3591,7 @@ function DelegationEditor({
   ownerConnectionId,
   profile,
   availableProfiles = [],
+  simpleMode = false,
   onChange
 }) {
   const [newPresetName, setNewPresetName] = useState3("");
@@ -3757,7 +3761,7 @@ function DelegationEditor({
       ) }) }) })
     ] }) : null,
     mode === "model_map" ? /* @__PURE__ */ jsxs3(Fragment2, { children: [
-      /* @__PURE__ */ jsxs3("div", { className: "fmm-section", children: [
+      !simpleMode ? /* @__PURE__ */ jsxs3("div", { className: "fmm-section", children: [
         /* @__PURE__ */ jsxs3("div", { className: "fmm-section-head", children: [
           /* @__PURE__ */ jsx3("h3", { className: "fmm-section-title", children: "Delegation Route Presets" }),
           /* @__PURE__ */ jsxs3(Button3, { disabled, onClick: () => setShowPresetModal(true), size: "xs", type: "button", variant: "outline", children: [
@@ -3806,7 +3810,7 @@ function DelegationEditor({
             ] })
           ] }, preset.name);
         }) })
-      ] }),
+      ] }) : null,
       /* @__PURE__ */ jsxs3("div", { className: "fmm-section", children: [
         /* @__PURE__ */ jsxs3("div", { className: "fmm-section-head", children: [
           /* @__PURE__ */ jsxs3("h3", { className: "fmm-section-title", children: [
@@ -3824,10 +3828,10 @@ function DelegationEditor({
             /* @__PURE__ */ jsx3("th", { children: "Default" }),
             /* @__PURE__ */ jsx3("th", { children: "Route & Description" }),
             /* @__PURE__ */ jsx3("th", { children: "Model & Reasoning" }),
-            /* @__PURE__ */ jsx3("th", { children: "Tier / Daybreak" }),
+            !simpleMode ? /* @__PURE__ */ jsx3("th", { children: "Tier / Daybreak" }) : null,
             /* @__PURE__ */ jsx3("th", {})
           ] }) }),
-          /* @__PURE__ */ jsx3("tbody", { children: modelMap.options.length === 0 ? /* @__PURE__ */ jsx3("tr", { children: /* @__PURE__ */ jsx3("td", { className: "text-xs text-muted-foreground", colSpan: 5, children: "No routes configured yet. Click Add Route to define named subagent options." }) }) : modelMap.options.map((opt, idx) => {
+          /* @__PURE__ */ jsx3("tbody", { children: modelMap.options.length === 0 ? /* @__PURE__ */ jsx3("tr", { children: /* @__PURE__ */ jsx3("td", { className: "text-xs text-muted-foreground", colSpan: simpleMode ? 4 : 5, children: "No routes configured yet. Click Add Route to define named subagent options." }) }) : modelMap.options.map((opt, idx) => {
             const isDef = modelMap.default === opt.name;
             return /* @__PURE__ */ jsxs3("tr", { children: [
               /* @__PURE__ */ jsx3("td", { children: /* @__PURE__ */ jsx3(
@@ -3884,7 +3888,7 @@ function DelegationEditor({
                   serviceTier: opt.service_tier
                 }
               ) }),
-              /* @__PURE__ */ jsx3("td", { children: /* @__PURE__ */ jsxs3("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+              !simpleMode ? /* @__PURE__ */ jsx3("td", { children: /* @__PURE__ */ jsxs3("div", { className: "flex flex-wrap items-center gap-1.5", children: [
                 /* @__PURE__ */ jsxs3(
                   Select2,
                   {
@@ -3913,7 +3917,7 @@ function DelegationEditor({
                     children: "Daybreak"
                   }
                 )
-              ] }) }),
+              ] }) }) : null,
               /* @__PURE__ */ jsx3("td", { children: /* @__PURE__ */ jsx3(
                 Button3,
                 {
@@ -4004,7 +4008,7 @@ function DelegationEditor({
         ] }, `${idx}-${pr.name}`);
       }) })
     ] }) : null,
-    /* @__PURE__ */ jsxs3("div", { className: "fmm-section", children: [
+    !simpleMode ? /* @__PURE__ */ jsxs3("div", { className: "fmm-section", children: [
       /* @__PURE__ */ jsx3("div", { className: "fmm-section-head", children: /* @__PURE__ */ jsx3("h3", { className: "fmm-section-title", children: "Execution Bounds" }) }),
       /* @__PURE__ */ jsxs3("div", { className: "fmm-flat-group", children: [
         /* @__PURE__ */ jsx3("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx3("div", { className: "w-full", children: /* @__PURE__ */ jsx3(
@@ -4088,7 +4092,7 @@ function DelegationEditor({
           }
         ) }) })
       ] })
-    ] }),
+    ] }) : null,
     /* @__PURE__ */ jsx3(Dialog2, { onOpenChange: setShowPresetModal, open: showPresetModal, children: /* @__PURE__ */ jsxs3(DialogContent2, { children: [
       /* @__PURE__ */ jsxs3(DialogHeader2, { children: [
         /* @__PURE__ */ jsx3(DialogTitle2, { children: "Save Delegation Preset" }),
@@ -4139,6 +4143,7 @@ function MoaEditor({
   disabled = false,
   ownerConnectionId,
   profile,
+  simpleMode = false,
   onChange
 }) {
   const presetNames = Object.keys(moa.presets);
@@ -4221,6 +4226,17 @@ function MoaEditor({
         })
       ] }),
       /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-1.5", children: [
+        simpleMode && moa.default_preset !== activeName ? /* @__PURE__ */ jsx4(
+          Button4,
+          {
+            disabled,
+            onClick: () => onChange({ ...moa, default_preset: activeName }),
+            size: "xs",
+            type: "button",
+            variant: "outline",
+            children: "Set as Default"
+          }
+        ) : null,
         /* @__PURE__ */ jsxs4(Button4, { disabled, onClick: () => setNewPresetOpen(true), size: "xs", type: "button", variant: "outline", children: [
           /* @__PURE__ */ jsx4(Codicon4, { name: "add", size: "0.8rem" }),
           /* @__PURE__ */ jsx4("span", { children: "New Preset" })
@@ -4238,7 +4254,7 @@ function MoaEditor({
         ) : null
       ] })
     ] }),
-    /* @__PURE__ */ jsxs4("div", { className: "fmm-section", children: [
+    !simpleMode ? /* @__PURE__ */ jsxs4("div", { className: "fmm-section", children: [
       /* @__PURE__ */ jsxs4("div", { className: "fmm-section-head", children: [
         /* @__PURE__ */ jsxs4("h3", { className: "fmm-section-title", children: [
           "Preset \xB7 ",
@@ -4369,7 +4385,7 @@ function MoaEditor({
           }
         ) }) })
       ] })
-    ] }),
+    ] }) : null,
     /* @__PURE__ */ jsxs4("div", { className: "fmm-section", children: [
       /* @__PURE__ */ jsxs4("div", { className: "fmm-section-head", children: [
         /* @__PURE__ */ jsxs4("h3", { className: "fmm-section-title", children: [
@@ -4545,7 +4561,9 @@ function PushDrawer({
   pack,
   inspections,
   sourceAgentKey,
+  sourceMainModel,
   sourcePlugins,
+  simpleMode,
   dirty,
   onRefreshFleet,
   onInspectionsUpdated,
@@ -4554,13 +4572,36 @@ function PushDrawer({
   const t = usePluginI18n("fleet-model-matrix");
   const [decisions, setDecisions] = useState5({});
   const [autoEnablePlugins, setAutoEnablePlugins] = useState5(true);
+  const [copyMainModel, setCopyMainModel] = useState5(false);
   const [groups, setGroups] = useState5(() => loadTargetGroups(ctx));
   const [newGroupName, setNewGroupName] = useState5("");
   const [running, setRunning] = useState5(false);
   const [outcomes, setOutcomes] = useState5({});
+  useEffect(() => {
+    if (!open) return;
+    setCopyMainModel(Boolean(pack.scope.model));
+  }, [open, pack.scope.model]);
+  const effectivePushPack = useMemo3(() => {
+    if (!simpleMode) return pack;
+    if (copyMainModel) {
+      return {
+        ...pack,
+        scope: { ...pack.scope, model: true },
+        model: pack.model ?? (sourceMainModel ? stripSecrets(sourceMainModel) : void 0)
+      };
+    }
+    if (pack.scope.model) {
+      return {
+        ...pack,
+        scope: { ...pack.scope, model: false }
+      };
+    }
+    return pack;
+  }, [simpleMode, copyMainModel, pack, sourceMainModel]);
+  const effectiveAutoEnable = simpleMode ? true : autoEnablePlugins;
   const requiredPlugins = useMemo3(
-    () => detectRequiredPluginsForPack(pack, pack.scope, sourcePlugins),
-    [pack, sourcePlugins]
+    () => detectRequiredPluginsForPack(effectivePushPack, effectivePushPack.scope, sourcePlugins),
+    [effectivePushPack, sourcePlugins]
   );
   useEffect(() => {
     if (!open) return;
@@ -4605,14 +4646,14 @@ function PushDrawer({
       const machineProfiles = profilesByMachine.get(insp.target.connectionId) ?? [];
       map.set(
         insp.target.key,
-        evaluateTargetPreflight(insp, pack, machineProfiles, dec, {
-          autoEnablePlugins,
+        evaluateTargetPreflight(insp, effectivePushPack, machineProfiles, dec, {
+          autoEnablePlugins: effectiveAutoEnable,
           sourcePlugins
         })
       );
     }
     return map;
-  }, [decisions, inspections, pack, profilesByMachine, autoEnablePlugins, sourcePlugins]);
+  }, [decisions, inspections, effectivePushPack, profilesByMachine, effectiveAutoEnable, sourcePlugins]);
   const selectedCount = Object.values(decisions).filter((d) => d.selected).length;
   const toggleTarget = (key, checked) => {
     setDecisions((prev) => ({
@@ -4674,12 +4715,12 @@ function PushDrawer({
       const results = await pushPackToFleet(
         ctx,
         inspections,
-        pack,
+        effectivePushPack,
         decisions,
         (outcome) => {
           setOutcomes((prev) => ({ ...prev, [outcome.targetKey]: outcome }));
         },
-        { autoEnablePlugins, sourcePlugins }
+        { autoEnablePlugins: effectiveAutoEnable, sourcePlugins }
       );
       const pushedKeys = new Set(
         results.filter((r) => r.status === "verified").map((r) => r.targetKey)
@@ -4707,7 +4748,14 @@ function PushDrawer({
       ] })
     ] }),
     /* @__PURE__ */ jsxs5(ScrollArea, { className: "fmm-push-scroll", children: [
-      requiredPlugins.length > 0 ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+      requiredPlugins.length > 0 ? simpleMode ? /* @__PURE__ */ jsxs5("div", { className: "fmm-banner-info mb-4", children: [
+        /* @__PURE__ */ jsx5(Codicon5, { name: "info", size: "0.9rem" }),
+        /* @__PURE__ */ jsxs5("span", { children: [
+          "Required plugins (",
+          requiredPlugins.map((p) => p.name).join(", "),
+          ") will be installed and enabled automatically on selected agents."
+        ] })
+      ] }) : /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
         ToggleRow4,
         {
           checked: autoEnablePlugins,
@@ -4715,6 +4763,16 @@ function PushDrawer({
           disabled: running,
           label: "Auto-install & enable required plugins on destination agents",
           onChange: setAutoEnablePlugins
+        }
+      ) }) }) }) : null,
+      simpleMode && (sourceMainModel || pack.model) ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+        ToggleRow4,
+        {
+          checked: copyMainModel,
+          description: "Keep off if each destination agent should keep its own primary chat model.",
+          disabled: running,
+          label: "Also copy Primary Agent Model",
+          onChange: setCopyMainModel
         }
       ) }) }) }) : null,
       /* @__PURE__ */ jsxs5("div", { className: "fmm-toolbar-strip", children: [
@@ -4732,7 +4790,7 @@ function PushDrawer({
             ] }, g.id)) })
           ] }) : null
         ] }),
-        /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-1.5", children: [
+        !simpleMode ? /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-1.5", children: [
           /* @__PURE__ */ jsx5(
             Input4,
             {
@@ -4743,7 +4801,7 @@ function PushDrawer({
             }
           ),
           /* @__PURE__ */ jsx5(Button5, { disabled: !newGroupName.trim() || selectedCount === 0, onClick: saveGroup, size: "xs", type: "button", variant: "outline", children: t("push.saveGroupBtn") })
-        ] })
+        ] }) : null
       ] }),
       /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
         /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
@@ -4903,6 +4961,7 @@ function PushDrawer({
 
 // src-desktop/components/MatrixWorkspace.tsx
 import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
+var UI_MODE_STORAGE_KEY = "ui_mode";
 var EXACT_SYNC_MERGE = {
   auxiliary: "replace",
   delegation: "replace",
@@ -4936,6 +4995,16 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const activeProfile = useValue(host2.state.profile);
   const activeConnId = useValue(host2.state.connectionId);
   const pushOpen = useValue(pushDrawerAtom);
+  const [uiMode, setUiModeState] = useState6(
+    () => ctx.storage.get(UI_MODE_STORAGE_KEY, "simple") === "advanced" ? "advanced" : "simple"
+  );
+  const setUiMode = useCallback2(
+    (next) => {
+      setUiModeState(next);
+      ctx.storage.set(UI_MODE_STORAGE_KEY, next);
+    },
+    [ctx]
+  );
   const [railMode, setRailMode] = useState6("packs");
   const [searchText, setSearchText] = useState6("");
   const [activeTab, setActiveTab] = useState6("auxiliary");
@@ -5158,11 +5227,28 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     () => targets.find((tgt) => tgt.key === selectedAgentKey) ?? null,
     [targets, selectedAgentKey]
   );
+  const sourceMainModel = useMemo4(() => {
+    const sourceInsp = selectedAgentKey ? inspections.find((i) => i.ok && i.target.key === selectedAgentKey) ?? (liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey ? liveSourceInspection : void 0) : liveSourceInspection;
+    const rawModel = sourceInsp?.rawConfig?.model;
+    return isPlainObject(rawModel) ? rawModel : void 0;
+  }, [selectedAgentKey, inspections, liveSourceInspection]);
   return /* @__PURE__ */ jsxs6("div", { className: "fmm-root", children: [
     /* @__PURE__ */ jsx6(
       PanelHeader,
       {
         actions: /* @__PURE__ */ jsxs6("div", { className: "fmm-header-controls", children: [
+          /* @__PURE__ */ jsx6(
+            SegmentedControl4,
+            {
+              onChange: setUiMode,
+              options: [
+                { id: "simple", label: "Simple" },
+                { id: "advanced", label: "Advanced" }
+              ],
+              sizing: "content",
+              value: uiMode
+            }
+          ),
           /* @__PURE__ */ jsxs6(Button6, { onClick: openSaveDialog, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
             /* @__PURE__ */ jsx6(Codicon6, { name: "save", size: "0.85rem" }),
             /* @__PURE__ */ jsx6("span", { children: t("workspace.savePack") })
@@ -5226,7 +5312,23 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           }
         )
       ] }),
-      /* @__PURE__ */ jsxs6("div", { className: "fmm-scope-pills", children: [
+      uiMode === "simple" ? (packsQuery.data?.length ?? 0) > 0 ? /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-2", children: [
+        /* @__PURE__ */ jsx6("span", { className: "fmm-signal", children: "Saved Profile" }),
+        /* @__PURE__ */ jsxs6(
+          Select5,
+          {
+            onValueChange: (name) => {
+              const summary = (packsQuery.data ?? []).find((p) => p.name === name);
+              if (summary) void selectSavedProfile(summary);
+            },
+            value: !selectedAgentKey ? pack.name : "",
+            children: [
+              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-52", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Load saved profile\u2026" }) }),
+              /* @__PURE__ */ jsx6(SelectContent5, { children: (packsQuery.data ?? []).map((summary) => /* @__PURE__ */ jsx6(SelectItem5, { value: summary.name, children: summary.title }, summary.name)) })
+            ]
+          }
+        )
+      ] }) : null : /* @__PURE__ */ jsxs6("div", { className: "fmm-scope-pills", children: [
         /* @__PURE__ */ jsx6("span", { className: "fmm-signal mr-1", children: t("workspace.scopeLabel") }),
         [
           ["auxiliary", "Auxiliary"],
@@ -5277,7 +5379,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       errorIssues[0].message
     ] }) }) }) : null,
     /* @__PURE__ */ jsxs6(PanelBody, { className: "fmm-panel-body", children: [
-      /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-col", children: [
+      uiMode === "advanced" ? /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-col", children: [
         /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-actions", children: [
           /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-1.5", children: [
             /* @__PURE__ */ jsxs6(
@@ -5399,7 +5501,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             ))
           }
         )
-      ] }),
+      ] }) : null,
       /* @__PURE__ */ jsxs6(PanelDetail, { children: [
         /* @__PURE__ */ jsx6("div", { className: "fmm-tabs-bar", children: /* @__PURE__ */ jsx6(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs6(TabsList, { children: [
           /* @__PURE__ */ jsx6(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
@@ -5444,7 +5546,8 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               disabled: !pack.scope.auxiliary,
               onChange: (nextAux) => updatePack((prev) => ({ ...prev, auxiliary: nextAux })),
               ownerConnectionId: activeConnId ?? void 0,
-              profile: activeProfile
+              profile: activeProfile,
+              simpleMode: uiMode === "simple"
             }
           ) : null,
           activeTab === "delegation" ? /* @__PURE__ */ jsx6(
@@ -5455,7 +5558,8 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               disabled: !pack.scope.delegation,
               onChange: (nextDel) => updatePack((prev) => ({ ...prev, delegation: nextDel })),
               ownerConnectionId: activeConnId ?? void 0,
-              profile: activeProfile
+              profile: activeProfile,
+              simpleMode: uiMode === "simple"
             }
           ) : null,
           activeTab === "moa" ? /* @__PURE__ */ jsx6(
@@ -5465,7 +5569,8 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               moa: pack.moa,
               onChange: (nextMoa) => updatePack((prev) => ({ ...prev, moa: nextMoa })),
               ownerConnectionId: activeConnId ?? void 0,
-              profile: activeProfile
+              profile: activeProfile,
+              simpleMode: uiMode === "simple"
             }
           ) : null
         ] })
@@ -5627,7 +5732,9 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         },
         open: pushOpen,
         pack,
+        simpleMode: uiMode === "simple",
         sourceAgentKey: selectedAgentKey || void 0,
+        sourceMainModel,
         sourcePlugins
       }
     )
@@ -5745,7 +5852,7 @@ function MatrixSettingsPage() {
             /* @__PURE__ */ jsx7(Codicon7, { name: "layers", size: "0.85rem" }),
             /* @__PURE__ */ jsx7("span", { children: "Open Model Matrix" })
           ] }),
-          description: "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines.",
+          description: "Load live model routing from any agent, edit Auxiliary, Delegation, and MoA settings, save reusable profiles, and push or roll back across local profiles and connected machines.",
           title: "Fleet Model Matrix Workspace"
         }
       ) }) }),
@@ -5764,12 +5871,12 @@ function MatrixSettingsPage() {
               variant: "outline",
               children: [
                 /* @__PURE__ */ jsx7(Codicon7, { name: "cloud-upload", size: "0.85rem" }),
-                /* @__PURE__ */ jsx7("span", { children: "Preview & Push\u2026" })
+                /* @__PURE__ */ jsx7("span", { children: "Push to Agents\u2026" })
               ]
             }
           ),
-          description: "Runs preflight checks, structural diff preview, and readback verification across selected targets.",
-          title: "Fleet Sync & Preflight"
+          description: "Choose destination agents, run preflight credential and plugin checks, push settings, and verify readback across your fleet.",
+          title: "Push Settings to Agents"
         }
       ) }) })
     ] }),
@@ -5782,7 +5889,7 @@ function MatrixSettingsPage() {
 var plugin = {
   id: PLUGIN_ID,
   name: "Fleet Model Matrix",
-  description: "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines.",
+  description: "Load, edit, save, push, and roll back Auxiliary, Delegation, and MoA model routing across local profiles and connected machines.",
   register(ctx) {
     const disposeStyles = injectStyles();
     ctx.onDispose(disposeStyles);
@@ -5813,7 +5920,7 @@ var plugin = {
     const pushContrib = {
       id: "palette-push",
       label: ctx.i18n.t("plugin.palettePush"),
-      keywords: ["push", "fleet", "sync", "diff", "model", "matrix"],
+      keywords: ["push", "fleet", "sync", "model", "matrix"],
       run: () => {
         openPushDrawerAtom.set(true);
         host3.navigate(ROUTE_PATH);
