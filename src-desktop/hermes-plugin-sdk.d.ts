@@ -32,6 +32,7 @@ declare module '@hermes/plugin-sdk' {
     error: TError | null
     isLoading: boolean
     isFetching: boolean
+    isSuccess: boolean
     refetch: () => Promise<unknown>
   }
 
@@ -115,11 +116,21 @@ declare module '@hermes/plugin-sdk' {
     error?: string
   }
 
+  export interface PluginFilesTextResult {
+    ok: boolean
+    text?: string
+    error?: string
+    message?: string
+  }
+
   export interface PluginFiles {
-    read(folder: PluginFolder, relPath: string): Promise<string>
-    write(folder: PluginFolder, relPath: string, content: string): Promise<void>
+    readText?(folder: PluginFolder, name: string): Promise<PluginFilesTextResult>
+    writeText?(folder: PluginFolder, name: string, text: string): Promise<PluginFilesTextResult>
+    trash?(folder: PluginFolder, name: string): Promise<PluginFilesTextResult>
+    read?(folder: PluginFolder, relPath: string): Promise<string>
+    write?(folder: PluginFolder, relPath: string, content: string): Promise<void>
     delete?(folder: PluginFolder, relPath: string): Promise<void>
-    list(folder: PluginFolder, relPath?: string): Promise<PluginFileEntry[]>
+    list?(folder: PluginFolder, relPath?: string): Promise<PluginFileEntry[]>
     exists?(folder: PluginFolder, relPath: string): Promise<boolean>
   }
 

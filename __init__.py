@@ -67,6 +67,27 @@ def _get_profile_name(ctx: Any) -> str:
     return str(prof or "default").strip() or "default"
 
 
+def _check_requested_profile(ctx: Any, params: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Reject cross-profile RPCs when a multiplexed gateway routes another profile here."""
+    req_prof = params.get("profile") if isinstance(params, Mapping) else None
+    if isinstance(req_prof, str) and req_prof.strip():
+        owner = _get_profile_name(ctx)
+        if req_prof.strip() != owner:
+            return _json_safe(
+                {
+                    "ok": False,
+                    "code": "profile_mismatch",
+                    "profile": owner,
+                    "requested_profile": req_prof.strip(),
+                    "detail": (
+                        f"Plugin instance belongs to profile '{owner}', "
+                        f"not '{req_prof.strip()}'."
+                    ),
+                }
+            )
+    return None
+
+
 def _get_max_snapshots(ctx: Any) -> int:
     getter = getattr(ctx, "get_config", None)
     if callable(getter):
@@ -207,7 +228,10 @@ def register(ctx: PluginContext) -> None:
     def handle_ping(
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
-        del params, session_id, kwargs
+        del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         return _json_safe(
             {
                 "ok": True,
@@ -223,7 +247,10 @@ def register(ctx: PluginContext) -> None:
     def handle_inspect_profile(
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
-        del params, session_id, kwargs
+        del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         try:
             state = writer.inspect_profile_state()
             return _json_safe({"ok": True, "profile": _get_profile_name(ctx), **state})
@@ -236,6 +263,9 @@ def register(ctx: PluginContext) -> None:
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
         try:
             pack_obj = _resolve_pack_from_params(params, base_dir=base_dir)
@@ -256,6 +286,9 @@ def register(ctx: PluginContext) -> None:
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
         try:
             pack_obj = _resolve_pack_from_params(params, base_dir=base_dir)
@@ -357,6 +390,9 @@ def register(ctx: PluginContext) -> None:
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
         snapshot_id = str(params.get("snapshot_id") or "").strip()
         try:

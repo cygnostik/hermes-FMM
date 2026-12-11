@@ -72,31 +72,130 @@ function isManagedLockError(err: unknown): boolean {
   return msg.includes('4030') || msg.includes('managed') || msg.includes('locked')
 }
 
-async function retainRouteSocket(route: PluginProfileRoute): Promise<() => void> {
+function resolveRouteArg(route: PluginProfileRoute): PluginProfileRoute | string {
+  if (typeof window !== 'undefined' && !('hermesDesktop' in window) && route.mode === 'local') {
+    return route.targetProfile
+  }
+  return route
+}
+
+async function retainRouteSocket(
+  route: PluginProfileRoute,
+  options?: { spawnPriority?: 'background' | 'foreground' }
+): Promise<() => void> {
   if (typeof host.retainProfileSocket !== 'function') {
     return () => {}
   }
-  const res = await host.retainProfileSocket(route)
+  const res = await host.retainProfileSocket(resolveRouteArg(route), options)
   return typeof res === 'function' ? res : () => {}
 }
 
-async function fetchCliJsonConfig(route: PluginProfileRoute): Promise<Record<string, unknown> | null> {
-  try {
-    const res = await host.requestProfile<{ code?: number; stdout?: string; blocked?: boolean }>(
-      route,
-      'cli.exec',
-      { argv: ['-p', route.targetProfile, 'config', 'get', '--json'] },
-      20_000
-    )
-    if (res?.blocked || res?.code !== 0 || typeof res?.stdout !== 'string') return null
-    const raw = res.stdout.trim()
-    const start = raw.indexOf('{')
-    if (start < 0) return null
-    const parsed = JSON.parse(raw.slice(start))
-    return isPlainObject(parsed) ? parsed : null
-  } catch {
-    return null
-  }
+async function fetchCliJsonConfig(
+  route: PluginProfileRoute,
+  options?: { spawnPriority?: 'background' | 'foreground' }
+): Promise<Record<string, unknown> | null> {
+  const sections = ['auxiliary', 'delegation', 'moa', 'model'] as const
+  const combined: Record<string, unknown> = {}
+  let foundAny = false
+  const routeArg = resolveRouteArg(route)
+
+  await Promise.all(
+    sections.map(async section => {
+      try {
+        const res = await host.requestProfile<{
+          code?: number
+          output?: string
+          stdout?: string
+          blocked?: boolean
+        }>(
+          routeArg,
+          'cli.exec',
+          { argv: ['-p', route.targetProfile, 'config', 'get', section, '--json'] },
+          15_000,
+          options
+        )
+        const text = typeof res?.output === 'string' ? res.output : typeof res?.stdout === 'string' ? res.stdout : ''
+        if (res?.blocked || res?.code !== 0 || !text) return
+        const raw = text.trim()
+        const objStart = raw.indexOf('{')
+        const arrStart = raw.indexOf('[')
+        let start = -1
+        if (objStart >= 0 && arrStart >= 0) start = Math.min(objStart, arrStart)
+        else start = Math.max(objStart, arrStart)
+        if (start < 0) return
+        const parsed = JSON.parse(raw.slice(start))
+        if (parsed !== null && parsed !== undefined) {
+          combined[section] = parsed
+          foundAny = true
+        }
+      } catch {
+        // Section may be unset or CLI unavailable
+      }
+    })
+  )
+
+  return foundAny ? combined : null
+}
+
+export function findPreferredTarget(
+  targets: FleetTarget[],
+  activeConnId?: string | null,
+  activeProfile?: string | null
+): FleetTarget | null {
+  if (!targets.length) return null
+  const conn = activeConnId || 'local'
+  const prof = activeProfile || 'default'
+  const reachable = targets.filter(t => t.reachable)
+  const pool = reachable.length > 0 ? reachable : targets
+
+  return (
+    pool.find(t => t.connectionId === conn && t.targetProfile === prof) ??
+    pool.find(t => t.connectionId === 'local' && t.targetProfile === prof) ??
+    pool.find(t => t.connectionId === 'local' && t.targetProfile === 'default') ??
+    pool.find(t => t.connectionId === 'local') ??
+    pool[0] ??
+    null
+  )
+}
+
+export async function inspectFleetTargetsBatched(
+  targets: FleetTarget[],
+  activeConnId?: string | null,
+  activeProfile?: string | null,
+  maxConcurrency = 4
+): Promise<TargetInspection[]> {
+  if (targets.length === 0) return []
+  const preferred = findPreferredTarget(targets, activeConnId, activeProfile)
+  const preferredKey = preferred?.key ?? ''
+
+  const indexed = targets.map((target, index) => ({
+    target,
+    index,
+    priority:
+      target.key === preferredKey
+        ? 0
+        : target.connectionId === 'local' || target.connectionKind === 'local'
+          ? 1
+          : 2
+  }))
+  indexed.sort((a, b) => a.priority - b.priority || a.index - b.index)
+
+  const results: TargetInspection[] = new Array(targets.length)
+  let cursor = 0
+  const workerCount = Math.min(Math.max(1, maxConcurrency), indexed.length)
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < indexed.length) {
+      const item = indexed[cursor]
+      cursor += 1
+      results[item.index] = await inspectTarget(item.target, {
+        foreground: item.target.key === preferredKey
+      })
+    }
+  })
+
+  await Promise.all(workers)
+  return results
 }
 
 export async function discoverFleetTargets(): Promise<{
@@ -198,7 +297,10 @@ export async function discoverFleetTargets(): Promise<{
   return { targets, unreachableSources }
 }
 
-export async function inspectTarget(target: FleetTarget): Promise<TargetInspection> {
+export async function inspectTarget(
+  target: FleetTarget,
+  opts?: { foreground?: boolean }
+): Promise<TargetInspection> {
   if (!target.reachable) {
     return {
       target,
@@ -226,23 +328,55 @@ export async function inspectTarget(target: FleetTarget): Promise<TargetInspecti
     }
   }
 
-  const release = await retainRouteSocket(target.route)
+  const reqOpts = opts?.foreground ? { spawnPriority: 'foreground' as const } : undefined
+  const routeArg = resolveRouteArg(target.route)
+  const fullTimeout = opts?.foreground ? 25_000 : 15_000
+  const optsTimeout = opts?.foreground ? 15_000 : 8_000
+
+  const release = await retainRouteSocket(target.route, reqOpts)
   try {
     const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = await Promise.all([
-      host.requestProfile<{ config?: Record<string, unknown> }>(target.route, 'config.get', { key: 'full' }, 30_000),
-      host.requestProfile<{ mtime?: number }>(target.route, 'config.get', { key: 'mtime' }, 15_000),
+      host.requestProfile<{ config?: Record<string, unknown> }>(
+        routeArg,
+        'config.get',
+        { key: 'full' },
+        fullTimeout,
+        reqOpts
+      ),
       host
-        .requestProfile<ModelOptionsResult>(target.route, 'model.options', { explicit_only: true }, 30_000)
+        .requestProfile<{ mtime?: number }>(routeArg, 'config.get', { key: 'mtime' }, 10_000, reqOpts)
         .catch(() => null),
       host
-        .requestProfile<{ capabilities?: string[]; plugins?: unknown }>(target.route, 'runtime.describe', {}, 10_000)
+        .requestProfile<ModelOptionsResult>(
+          routeArg,
+          'model.options',
+          { explicit_only: true },
+          optsTimeout,
+          reqOpts
+        )
+        .catch(() => null),
+      host
+        .requestProfile<{ capabilities?: string[]; plugins?: unknown }>(
+          routeArg,
+          'runtime.describe',
+          {},
+          5_000,
+          reqOpts
+        )
         .catch(() => null),
       host
         .requestProfile<{
           ok?: boolean
+          profile?: string
           advanced_delegation_active?: boolean
           supports_file_tooling?: boolean
-        }>(target.route, 'plugin.fleet-model-matrix.ping', {}, 10_000)
+        }>(
+          routeArg,
+          'plugin.fleet-model-matrix.ping',
+          { profile: target.targetProfile },
+          5_000,
+          reqOpts
+        )
         .catch(() => null)
     ])
 
@@ -253,6 +387,7 @@ export async function inspectTarget(target: FleetTarget): Promise<TargetInspecti
     // Optional Tier-A rich inspection for managed/locked & profile state
     type TierAInspectResult = {
       ok?: boolean
+      profile?: string
       mtime?: number
       auxiliary?: unknown
       delegation?: Record<string, unknown> & { advanced_delegation_active?: boolean }
@@ -265,11 +400,22 @@ export async function inspectTarget(target: FleetTarget): Promise<TargetInspecti
       advanced_delegation_active?: boolean
     }
     let tierAState: TierAInspectResult | null = null
-    const hasPluginRpc = Boolean(pingRes?.ok)
+    const hasPluginRpc = Boolean(
+      pingRes?.ok && (!pingRes.profile || pingRes.profile === target.targetProfile)
+    )
     if (hasPluginRpc) {
-      tierAState = await host
-        .requestProfile<TierAInspectResult>(target.route, 'plugin.fleet-model-matrix.inspect_profile', {}, 15_000)
+      const candidate = await host
+        .requestProfile<TierAInspectResult>(
+          routeArg,
+          'plugin.fleet-model-matrix.inspect_profile',
+          { profile: target.targetProfile },
+          10_000,
+          reqOpts
+        )
         .catch(() => null)
+      if (candidate?.ok && (!candidate.profile || candidate.profile === target.targetProfile)) {
+        tierAState = candidate
+      }
     }
 
     if (tierAState) {
@@ -282,8 +428,8 @@ export async function inspectTarget(target: FleetTarget): Promise<TargetInspecti
       }
       safeConfig = { ...safeConfig, ...stripSecrets(tierASections) }
     } else if (!('auxiliary' in safeConfig) && !('delegation' in safeConfig) && !('moa' in safeConfig)) {
-      // Tier-B fallback: gateway config.get(full) omits auxiliary/delegation/moa; read masked cli config get --json
-      const cliCfg = await fetchCliJsonConfig(target.route)
+      // Tier-B fallback: gateway config.get(full) omits auxiliary/delegation/moa; read masked cli config get <section> --json
+      const cliCfg = await fetchCliJsonConfig(target.route, reqOpts)
       if (cliCfg) {
         safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
       }
@@ -451,9 +597,9 @@ export function evaluateTargetPreflight(
 
   // 4. Pack validation / thinking bounds
   for (const vIssue of validatePack(effectivePack)) {
-    if (vIssue.severity === 'error') {
+    if (vIssue.severity === 'error' || vIssue.severity === 'warning') {
       issues.push({
-        severity: 'error',
+        severity: vIssue.severity,
         code: 'thinking_bounds',
         message: vIssue.message
       })
@@ -467,13 +613,34 @@ export function evaluateTargetPreflight(
 const PACKS_INDEX_FILE = 'packs/index.json'
 const SNAPSHOTS_INDEX_FILE = 'snapshots/index.json'
 
+function toFlatDataFilename(relPath: string): string {
+  if (relPath === PACKS_INDEX_FILE) return 'packs-index.json'
+  if (relPath === SNAPSHOTS_INDEX_FILE) return 'snapshots-index.json'
+  if (relPath.startsWith('packs/')) return `pack--${relPath.slice('packs/'.length)}`
+  if (relPath.startsWith('snapshots/')) return `snap--${relPath.slice('snapshots/'.length)}`
+  return relPath.replace(/\//g, '--')
+}
+
 async function readJsonFile<T>(ctx: PluginContext, relPath: string, fallback: T): Promise<T> {
   if (ctx.files) {
-    try {
-      const raw = await ctx.files.read('data', relPath)
-      if (raw) return JSON.parse(raw) as T
-    } catch {
-      // Fall back to ctx.storage mirror (e.g. webapp browser mode)
+    const flat = toFlatDataFilename(relPath)
+    if (typeof ctx.files.readText === 'function') {
+      try {
+        const res = await ctx.files.readText('data', flat)
+        if (res?.ok && typeof res.text === 'string' && res.text.trim()) {
+          return JSON.parse(res.text) as T
+        }
+      } catch {
+        // Fall through to legacy read / ctx.storage
+      }
+    }
+    if (typeof ctx.files.read === 'function') {
+      try {
+        const raw = await ctx.files.read('data', relPath)
+        if (raw) return JSON.parse(raw) as T
+      } catch {
+        // Fall back to ctx.storage mirror (e.g. webapp browser mode)
+      }
     }
   }
   return ctx.storage.get<T>(`files_fallback:${relPath}`, fallback)
@@ -482,10 +649,22 @@ async function readJsonFile<T>(ctx: PluginContext, relPath: string, fallback: T)
 async function writeJsonFile(ctx: PluginContext, relPath: string, data: unknown): Promise<void> {
   ctx.storage.set(`files_fallback:${relPath}`, data)
   if (!ctx.files) return
-  try {
-    await ctx.files.write('data', relPath, JSON.stringify(data, null, 2))
-  } catch {
-    // Non-fatal in browser/webapp mode where ctx.files may reject nested writes
+  const serialized = JSON.stringify(data, null, 2)
+  const flat = toFlatDataFilename(relPath)
+  if (typeof ctx.files.writeText === 'function') {
+    try {
+      const res = await ctx.files.writeText('data', flat, serialized)
+      if (res?.ok) return
+    } catch {
+      // Fall through to legacy write
+    }
+  }
+  if (typeof ctx.files.write === 'function') {
+    try {
+      await ctx.files.write('data', relPath, serialized)
+    } catch {
+      // Non-fatal in browser/webapp mode where ctx.files may reject nested writes
+    }
   }
 }
 
@@ -550,7 +729,10 @@ export async function listStoredPacks(ctx: PluginContext): Promise<PackSummary[]
 }
 
 export async function loadStoredPack(ctx: PluginContext, name: string): Promise<ModelMatrixPack | null> {
-  // Prefer Tier-A get_pack RPC if registered, falling back gracefully on -32601 or missing entry
+  const raw = await readJsonFile<ModelMatrixPack | null>(ctx, `packs/${name}.json`, null)
+  if (raw) return normalizePack(raw)
+
+  // Fall back to Tier-A get_pack RPC if registered
   try {
     const res = await host.request<{ ok?: boolean; pack?: ModelMatrixPack }>(
       'plugin.fleet-model-matrix.get_pack',
@@ -560,12 +742,9 @@ export async function loadStoredPack(ctx: PluginContext, name: string): Promise<
     if (res?.pack) return normalizePack(res.pack)
   } catch (err) {
     if (!isMethodNotFoundError(err)) {
-      // Non-fatal: still fall back to ctx.files
+      // Non-fatal: still fall back to ctx.rest
     }
   }
-
-  const raw = await readJsonFile<ModelMatrixPack | null>(ctx, `packs/${name}.json`, null)
-  if (raw) return normalizePack(raw)
 
   if (typeof ctx.rest === 'function') {
     try {
@@ -601,7 +780,14 @@ export async function deleteStoredPack(ctx: PluginContext, name: string): Promis
   delete index[name]
   await writeJsonFile(ctx, PACKS_INDEX_FILE, index)
   ctx.storage.remove(`files_fallback:packs/${name}.json`)
-  if (ctx.files?.delete) {
+  const flat = toFlatDataFilename(`packs/${name}.json`)
+  if (typeof ctx.files?.trash === 'function') {
+    try {
+      await ctx.files.trash('data', flat)
+    } catch {
+      // Ignore if absent or unsupported
+    }
+  } else if (typeof ctx.files?.delete === 'function') {
     try {
       await ctx.files.delete('data', `packs/${name}.json`)
     } catch {
@@ -639,7 +825,7 @@ export async function listAllSnapshots(
     reachable.map(async target => {
       try {
         const res = await host.requestProfile<{ snapshots?: RollbackSnapshot[] }>(
-          target.route,
+          resolveRouteArg(target.route),
           'plugin.fleet-model-matrix.list_snapshots',
           { profile: target.targetProfile },
           8_000
@@ -851,13 +1037,15 @@ async function execCliSet(
   const res = await host.requestProfile<{
     blocked?: boolean
     code?: number
+    output?: string
     stdout?: string
     stderr?: string
     error?: string
-  }>(route, 'cli.exec', { argv }, 30_000)
+  }>(resolveRouteArg(route), 'cli.exec', { argv }, 30_000)
 
   if (res?.blocked || res?.code !== 0) {
-    const detail = res?.stderr || res?.error || res?.stdout || `cli.exec failed (code=${String(res?.code)})`
+    const detail =
+      res?.stderr || res?.error || res?.output || res?.stdout || `cli.exec failed (code=${String(res?.code)})`
     throw new Error(`cli.exec config set ${cmd.key} aborted: ${detail}`)
   }
 }
@@ -882,7 +1070,8 @@ export async function pushPackToTarget(
     return { targetKey: target.key, handle: target.handle, status: 'skipped', message: 'All planes skipped for this target' }
   }
 
-  const release = await retainRouteSocket(target.route)
+  const routeArg = resolveRouteArg(target.route)
+  const release = await retainRouteSocket(target.route, { spawnPriority: 'foreground' })
   try {
     // Try Tier-A atomic plugin RPC first
     if (inspection.tier === 'A') {
@@ -896,9 +1085,10 @@ export async function pushPackToTarget(
           verified?: boolean
           verified_diff?: { total_changes?: number }
         }>(
-          target.route,
+          routeArg,
           'plugin.fleet-model-matrix.apply_pack',
           {
+            profile: target.targetProfile,
             pack: targetPack,
             expected_mtime: inspection.mtime,
             merge_mode: targetPack.merge_mode,
@@ -955,10 +1145,11 @@ export async function pushPackToTarget(
 
     // Tier B: Zero-Install Remote Fallback via cli.exec
     const mtimeCheck = await host.requestProfile<{ mtime?: number }>(
-      target.route,
+      routeArg,
       'config.get',
       { key: 'mtime' },
-      15_000
+      15_000,
+      { spawnPriority: 'foreground' }
     )
     const liveMtime = typeof mtimeCheck?.mtime === 'number' ? mtimeCheck.mtime : 0
     if (Math.abs(liveMtime - inspection.mtime) > 1e-6) {
@@ -1002,10 +1193,11 @@ export async function pushPackToTarget(
     let liveRawForKeyPreservation: Record<string, unknown> = inspection.rawConfig
     try {
       const liveFull = await host.requestProfile<{ config?: Record<string, unknown> }>(
-        target.route,
+        routeArg,
         'config.get',
         { key: 'full' },
-        15_000
+        15_000,
+        { spawnPriority: 'foreground' }
       )
       if (isPlainObject(liveFull?.config)) {
         liveRawForKeyPreservation = liveFull.config
@@ -1021,8 +1213,20 @@ export async function pushPackToTarget(
 
     // Readback verification
     const [afterFull, afterMtime] = await Promise.all([
-      host.requestProfile<{ config?: Record<string, unknown> }>(target.route, 'config.get', { key: 'full' }, 30_000),
-      host.requestProfile<{ mtime?: number }>(target.route, 'config.get', { key: 'mtime' }, 15_000)
+      host.requestProfile<{ config?: Record<string, unknown> }>(
+        routeArg,
+        'config.get',
+        { key: 'full' },
+        30_000,
+        { spawnPriority: 'foreground' }
+      ),
+      host.requestProfile<{ mtime?: number }>(
+        routeArg,
+        'config.get',
+        { key: 'mtime' },
+        15_000,
+        { spawnPriority: 'foreground' }
+      )
     ])
 
     let afterCfg = isPlainObject(afterFull?.config) ? afterFull.config : {}
@@ -1131,14 +1335,15 @@ export async function rollbackSnapshot(
     return { ok: false, message: `Target profile "${snapshot.profile}" not found in connected fleet.` }
   }
 
-  const release = await retainRouteSocket(target.route)
+  const routeArg = resolveRouteArg(target.route)
+  const release = await retainRouteSocket(target.route, { spawnPriority: 'foreground' })
   try {
     if (snapshot.tier === 'A') {
       try {
         const res = await host.requestProfile<{ ok?: boolean; detail?: string; verified?: boolean }>(
-          target.route,
+          routeArg,
           'plugin.fleet-model-matrix.rollback_snapshot',
-          { snapshot_id: snapshot.snapshot_id },
+          { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
           30_000,
           { spawnPriority: 'foreground' }
         )
@@ -1174,7 +1379,7 @@ export async function rollbackSnapshot(
         }
       }
     }
-    await host.requestProfile(target.route, 'config.get', { key: 'full' }, 30_000)
+    await host.requestProfile(routeArg, 'config.get', { key: 'full' }, 30_000, { spawnPriority: 'foreground' })
     return { ok: true, message: `Restored ${target.handle} via Tier-B snapshot ${snapshot.snapshot_id}.` }
   } finally {
     release()

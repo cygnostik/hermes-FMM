@@ -41,20 +41,26 @@ import {
   useValue,
   type WritableAtom
 } from '@hermes/plugin-sdk'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import {
   capturePackFromConfig,
   createBlankPack,
   deepClone,
+  isPlainObject,
   parsePackText,
+  sanitizeProviderStubs,
   serializePack,
+  stripSecrets,
+  summarizePack,
   validatePack
 } from '../pack-utils'
 import {
   deleteStoredPack,
   discoverFleetTargets,
+  findPreferredTarget,
   getStoredActivePackName,
+  inspectFleetTargetsBatched,
   inspectTarget,
   listAllSnapshots,
   listStoredPacks,
@@ -73,6 +79,7 @@ import { AuxiliaryEditor } from './AuxiliaryEditor'
 import { DelegationEditor } from './DelegationEditor'
 import { DriftMatrix } from './DriftMatrix'
 import { MoaEditor } from './MoaEditor'
+import { ModelSlotPicker } from './ModelSlotPicker'
 import { PushDrawer } from './PushDrawer'
 import { SnapshotHistory } from './SnapshotHistory'
 
@@ -98,12 +105,19 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const [dirty, setDirty] = useState(false)
   const [pushPreselectKeys, setPushPreselectKeys] = useState<string[] | undefined>(undefined)
 
-  // Modals
+  // Modals & live pull states
   const [captureOpen, setCaptureOpen] = useState(false)
   const [captureSourceKey, setCaptureSourceKey] = useState('')
   const [captureName, setCaptureName] = useState('fleet-capture')
   const [captureTitle, setCaptureTitle] = useState('Captured Fleet Pack')
   const [captureIncludeModel, setCaptureIncludeModel] = useState(false)
+  const [captureIncludeFallbacks, setCaptureIncludeFallbacks] = useState(false)
+  const [captureIncludeProviders, setCaptureIncludeProviders] = useState(false)
+  const [capturePulling, setCapturePulling] = useState(false)
+  const [pullingActive, setPullingActive] = useState(false)
+
+  const initialHydratedRef = useRef(false)
+  const [liveSourceInspection, setLiveSourceInspection] = useState<TargetInspection | null>(null)
 
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
@@ -119,43 +133,84 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     queryFn: () => listStoredPacks(ctx)
   })
 
-  const fleetQuery = useQuery({
-    queryKey: ['fmm-fleet-targets'],
-    queryFn: async () => {
-      const { targets, unreachableSources } = await discoverFleetTargets()
-      const inspections = await Promise.all(targets.map(tgt => inspectTarget(tgt)))
-      return { targets, inspections, unreachableSources }
-    },
+  const targetsQuery = useQuery({
+    queryKey: ['fmm-targets'],
+    queryFn: () => discoverFleetTargets(),
     staleTime: 20_000
   })
 
-  const targets = fleetQuery.data?.targets ?? []
+  const targets = targetsQuery.data?.targets ?? []
+  const targetKeysSig = targets.map(x => x.key).join(',')
+
+  const fleetQuery = useQuery({
+    queryKey: ['fmm-fleet-targets', targetKeysSig],
+    queryFn: async () => {
+      const inspections = await inspectFleetTargetsBatched(targets, activeConnId, activeProfile)
+      return { targets, inspections, unreachableSources: targetsQuery.data?.unreachableSources ?? [] }
+    },
+    enabled: targets.length > 0,
+    staleTime: 20_000
+  })
+
   const inspections = fleetQuery.data?.inspections ?? []
+  const preferredTarget = useMemo(
+    () => findPreferredTarget(targets, activeConnId, activeProfile),
+    [targets, activeConnId, activeProfile]
+  )
 
   const snapshotsQuery = useQuery({
-    queryKey: ['fmm-snapshots', targets.map(x => x.key).join(',')],
+    queryKey: ['fmm-snapshots', targetKeysSig],
     queryFn: () => listAllSnapshots(ctx, targets),
     enabled: railMode === 'history' || targets.length > 0
   })
 
-  // Load initial pack on first mount
+  // One-time initial hydration: load saved pack if present, else pull live active agent
   useEffect(() => {
+    if (initialHydratedRef.current || !packsQuery.isSuccess) return
     let cancelled = false
-    const storedName = getStoredActivePackName(ctx)
     const list = packsQuery.data ?? []
+    const storedName = getStoredActivePackName(ctx)
     const toLoad = storedName && list.some(p => p.name === storedName) ? storedName : list[0]?.name
-    if (toLoad && !dirty) {
+
+    if (toLoad) {
+      initialHydratedRef.current = true
       loadStoredPack(ctx, toLoad).then(loaded => {
         if (!cancelled && loaded) {
           setPack(loaded)
           setDirty(false)
         }
       })
+      return () => {
+        cancelled = true
+      }
     }
+
+    if (!preferredTarget) return
+    initialHydratedRef.current = true
+    setPullingActive(true)
+    inspectTarget(preferredTarget, { foreground: true })
+      .then(insp => {
+        if (cancelled) return
+        if (insp.ok) {
+          setLiveSourceInspection(insp)
+          const slug = `${preferredTarget.targetProfile.replace(/[^a-zA-Z0-9._-]/g, '-') || 'default'}-live`
+          const hydrated = capturePackFromConfig(insp.rawConfig, {
+            name: slug,
+            title: `${preferredTarget.displayName || preferredTarget.targetProfile} (Live)`,
+            source_hint: insp.target.handle
+          })
+          setPack(hydrated)
+          setDirty(false)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPullingActive(false)
+      })
+
     return () => {
       cancelled = true
     }
-  }, [ctx, packsQuery.data]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ctx, packsQuery.isSuccess, packsQuery.data, preferredTarget])
 
   const selectPack = async (summary: PackSummary) => {
     const loaded = await loadStoredPack(ctx, summary.name)
@@ -185,25 +240,74 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     }
   }
 
-  useEffect(() => {
-    if (captureOpen && !captureSourceKey) {
-      const firstOk = inspections.find(i => i.ok)
-      if (firstOk) setCaptureSourceKey(firstOk.target.key)
+  const handlePullActiveAgent = async () => {
+    const target = preferredTarget
+    if (!target) {
+      host.notifyError('No reachable local agent found to pull from.', 'Pull Failed')
+      return
     }
-  }, [captureOpen, captureSourceKey, inspections])
+    setPullingActive(true)
+    try {
+      const insp = await inspectTarget(target, { foreground: true })
+      if (!insp.ok) {
+        host.notifyError(insp.error || `Could not inspect ${target.handle}`, 'Pull Failed')
+        return
+      }
+      setLiveSourceInspection(insp)
+      const pulled = capturePackFromConfig(insp.rawConfig, {
+        name: pack.name,
+        title: pack.title,
+        source_hint: insp.target.handle,
+        scope: pack.scope
+      })
+      const summary = summarizePack(pulled)
+      setPack(pulled)
+      setDirty(true)
+      host.notify({
+        kind: 'success',
+        title: 'Pulled Live Settings',
+        message: `Loaded ${summary.aux_configured_count} aux slot(s), ${summary.routes_count} route(s), and ${summary.moa_presets_count} MoA preset(s) from ${insp.target.handle}`
+      })
+    } catch (err) {
+      host.notifyError(err, 'Could not pull active agent')
+    } finally {
+      setPullingActive(false)
+    }
+  }
+
+  useEffect(() => {
+    if (captureOpen && !captureSourceKey && preferredTarget) {
+      setCaptureSourceKey(preferredTarget.key)
+    }
+  }, [captureOpen, captureSourceKey, preferredTarget])
 
   const handleCapture = async () => {
-    const insp = inspections.find(i => i.target.key === captureSourceKey && i.ok)
-    if (!insp) return
+    const selectedTarget = targets.find(t => t.key === captureSourceKey)
+    if (!selectedTarget) {
+      host.notifyError('Select a reachable source agent first.', 'Capture Failed')
+      return
+    }
+    setCapturePulling(true)
     try {
+      const liveInsp = await inspectTarget(selectedTarget, { foreground: true })
+      if (!liveInsp.ok) {
+        host.notifyError(liveInsp.error || `Could not read settings from ${selectedTarget.handle}`, 'Capture Failed')
+        return
+      }
+      setLiveSourceInspection(liveInsp)
       const cleanName = captureName.trim().replace(/[^a-zA-Z0-9._-]/g, '-') || 'fleet-capture'
-      const captured = capturePackFromConfig(insp.rawConfig, {
+      const captured = capturePackFromConfig(liveInsp.rawConfig, {
         name: cleanName,
         title: captureTitle.trim() || cleanName,
-        source_hint: insp.target.handle,
-        scope: { model: captureIncludeModel }
+        source_hint: liveInsp.target.handle,
+        scope: {
+          model: captureIncludeModel,
+          fallback_providers: captureIncludeFallbacks,
+          providers: captureIncludeProviders
+        }
       })
       const saved = await saveStoredPack(ctx, captured)
+      const summary = summarizePack(saved)
       setPack(saved)
       setDirty(false)
       setStoredActivePackName(ctx, saved.name)
@@ -213,10 +317,12 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       host.notify({
         kind: 'success',
         title: 'Pack Captured',
-        message: `Captured secret-free pack from ${insp.target.handle}`
+        message: `Captured ${summary.aux_configured_count} aux slot(s), ${summary.routes_count} route(s), and ${summary.moa_presets_count} MoA preset(s) from ${liveInsp.target.handle}`
       })
     } catch (err) {
       host.notifyError(err, 'Could not capture pack')
+    } finally {
+      setCapturePulling(false)
     }
   }
 
@@ -266,10 +372,31 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   }, [snapshotsQuery.data, searchText])
 
   const toggleScope = (plane: PlaneKey) => {
-    updatePack(prev => ({
-      ...prev,
-      scope: { ...prev.scope, [plane]: !prev.scope[plane] }
-    }))
+    const sourceInsp =
+      (pack.source_hint ? inspections.find(i => i.ok && i.target.handle === pack.source_hint) : undefined) ??
+      (preferredTarget ? inspections.find(i => i.ok && i.target.key === preferredTarget.key) : undefined) ??
+      liveSourceInspection
+
+    updatePack(prev => {
+      const enabling = !prev.scope[plane]
+      const next: ModelMatrixPack = {
+        ...prev,
+        scope: { ...prev.scope, [plane]: enabling }
+      }
+      if (enabling && sourceInsp?.ok) {
+        const raw = sourceInsp.rawConfig
+        if (plane === 'model' && !next.model && isPlainObject(raw.model)) {
+          next.model = stripSecrets(raw.model) as ModelMatrixPack['model']
+        }
+        if (plane === 'fallback_providers' && !next.fallback_providers && Array.isArray(raw.fallback_providers)) {
+          next.fallback_providers = stripSecrets(raw.fallback_providers) as ModelMatrixPack['fallback_providers']
+        }
+        if (plane === 'providers' && !next.providers && isPlainObject(raw.providers)) {
+          next.providers = sanitizeProviderStubs(raw.providers)
+        }
+      }
+      return next
+    })
   }
 
   const globalMergeMode: MergeMode =
@@ -415,14 +542,24 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         <div className="fmm-rail-col">
           <div className="fmm-rail-actions">
             <Button
+              disabled={pullingActive || !preferredTarget}
+              onClick={handlePullActiveAgent}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <Codicon name={pullingActive ? 'loading' : 'sync'} size="0.85rem" spinning={pullingActive} />
+              <span>{pullingActive ? 'Pulling Active Agent…' : 'Pull Active Agent'}</span>
+            </Button>
+
+            <Button
               onClick={() => {
-                const firstOk = inspections.find(i => i.ok)
-                if (firstOk) setCaptureSourceKey(firstOk.target.key)
+                if (preferredTarget) setCaptureSourceKey(preferredTarget.key)
                 setCaptureOpen(true)
               }}
               size="sm"
               type="button"
-              variant="secondary"
+              variant="outline"
             >
               <Codicon name="device-camera" size="0.85rem" />
               <span>{t('library.captureBtn')}</span>
@@ -566,6 +703,43 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           </div>
 
           <div className="pt-2">
+            {pack.scope.model && activeTab !== 'drift' ? (
+              <div className="fmm-section mb-4">
+                <PanelSectionLabel className="mb-2">Primary Agent Model (Opt-in)</PanelSectionLabel>
+                <div className="fmm-flat-group">
+                  <div className="fmm-flat-row">
+                    <div className="w-full">
+                      <ListRow
+                        action={
+                          <ModelSlotPicker
+                            allowAuto={false}
+                            model={pack.model?.default || ''}
+                            onChange={next =>
+                              updatePack(prev => ({
+                                ...prev,
+                                model: {
+                                  ...(prev.model ?? {}),
+                                  provider: next.provider,
+                                  default: next.model,
+                                  reasoning_effort: next.reasoning_effort ?? prev.model?.reasoning_effort
+                                }
+                              }))
+                            }
+                            ownerConnectionId={activeConnId ?? undefined}
+                            profile={activeProfile}
+                            provider={pack.model?.provider || ''}
+                            reasoningEffort={pack.model?.reasoning_effort || ''}
+                          />
+                        }
+                        description="Included only because Main Model (Opt-in) is enabled for this pack."
+                        title="Primary Model"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
             {activeTab === 'auxiliary' ? (
               <AuxiliaryEditor
                 auxiliary={pack.auxiliary}
@@ -716,11 +890,11 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                   <SelectValue placeholder="Choose a reachable agent…" />
                 </SelectTrigger>
                 <SelectContent>
-                  {inspections
-                    .filter(i => i.ok)
-                    .map(i => (
-                      <SelectItem key={i.target.key} value={i.target.key}>
-                        {i.target.handle} ({i.target.connectionLabel})
+                  {targets
+                    .filter(tgt => tgt.reachable)
+                    .map(tgt => (
+                      <SelectItem key={tgt.key} value={tgt.key}>
+                        {tgt.handle} ({tgt.connectionLabel})
                       </SelectItem>
                     ))}
                 </SelectContent>
@@ -744,13 +918,32 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
               label="Include Primary Model (Opt-in)"
               onChange={setCaptureIncludeModel}
             />
+            <ToggleRow
+              checked={captureIncludeFallbacks}
+              description="Include ordered fallback_providers list (secrets stripped)."
+              label="Include Fallbacks (Opt-in)"
+              onChange={setCaptureIncludeFallbacks}
+            />
+            <ToggleRow
+              checked={captureIncludeProviders}
+              description="Include non-secret provider endpoint stubs (base_url, api_mode, key_env)."
+              label="Include Provider Stubs (Opt-in)"
+              onChange={setCaptureIncludeProviders}
+            />
           </div>
           <DialogFooter>
-            <Button onClick={() => setCaptureOpen(false)} type="button" variant="outline">
+            <Button disabled={capturePulling} onClick={() => setCaptureOpen(false)} type="button" variant="outline">
               Cancel
             </Button>
-            <Button disabled={!captureSourceKey} onClick={handleCapture} type="button">
-              Capture Pack
+            <Button disabled={!captureSourceKey || capturePulling} onClick={handleCapture} type="button">
+              {capturePulling ? (
+                <>
+                  <Codicon name="loading" size="0.85rem" spinning />
+                  <span>Capturing…</span>
+                </>
+              ) : (
+                <span>Capture Pack</span>
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>

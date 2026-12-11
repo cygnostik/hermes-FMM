@@ -219,11 +219,14 @@ export function clampThinkingEffort(provider: string, model: string, effort: unk
   const ladderIdx = EFFORT_LADDER.indexOf(raw as ReasoningEffortValue)
   const nonEmptyAllowed = allowed.filter(x => x !== '')
   if (nonEmptyAllowed.length === 0) return ''
-  if (ladderIdx < 0) return nonEmptyAllowed[0]
+  // When clamping an enabled thinking level (e.g. 'minimal'), prefer enabled levels over turning thinking off ('none')
+  const enabledAllowed = raw !== 'none' ? nonEmptyAllowed.filter(x => x !== 'none') : nonEmptyAllowed
+  const pool = enabledAllowed.length > 0 ? enabledAllowed : nonEmptyAllowed
+  if (ladderIdx < 0) return pool[0]
   // Find nearest allowed level
-  let best = nonEmptyAllowed[0]
+  let best = pool[0]
   let bestDist = Infinity
-  for (const candidate of nonEmptyAllowed) {
+  for (const candidate of pool) {
     const dist = Math.abs(EFFORT_LADDER.indexOf(candidate) - ladderIdx)
     if (dist < bestDist) {
       bestDist = dist
@@ -258,10 +261,10 @@ export function validateThinkingEffort(
     const suggested = clampThinkingEffort(provider, model, raw)
     return [
       {
-        severity: 'error',
+        severity: 'warning',
         path,
         code: 'thinking_bounds',
-        message: `Model "${model || provider}" does not support reasoning_effort="${raw}" (allowed: ${allowed
+        message: `Model "${model || provider}" clamps reasoning_effort="${raw}" to "${suggested}" at request time (allowed: ${allowed
           .filter(Boolean)
           .join(', ')}).`,
         suggested_effort: suggested

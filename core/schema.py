@@ -383,6 +383,14 @@ def clamp_effort_for_model(provider: str, model: str, effort: str) -> str:
         return eff
     order = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
     idx = order.index(eff) if eff in order else 0
+    # When an enabled effort (such as "minimal") is clamped, prefer the weakest
+    # enabled level (e.g. "low") rather than collapsing thinking off to "none".
+    enabled_allowed = tuple(c for c in allowed if c != "none")
+    if eff != "none" and enabled_allowed:
+        for candidate in reversed(order[: idx + 1]):
+            if candidate in enabled_allowed:
+                return candidate
+        return enabled_allowed[0]
     for candidate in reversed(order[: idx + 1]):
         if candidate in allowed:
             return candidate
@@ -437,10 +445,10 @@ def validate_thinking_effort(
         suggested = clamp_effort_for_model(provider, model, eff)
         issues.append(
             ValidationIssue(
-                severity="error",
+                severity="warning",
                 path=path,
                 message=(
-                    f"reasoning_effort='{eff}' is not supported by {family} "
+                    f"reasoning_effort='{eff}' will be wire-clamped by {family} "
                     f"({provider or 'default'}/{model or '*'}). Allowed: {', '.join(allowed)}"
                     + (f" (closest valid: '{suggested}')." if suggested else ".")
                 ),

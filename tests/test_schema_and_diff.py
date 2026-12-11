@@ -605,6 +605,100 @@ class TestSecretStrippingAndDiffEngine(unittest.TestCase):
             [],
         )
 
+    def test_capture_live_default_profile_with_minimal_effort_and_custom_slots(self) -> None:
+        """Real @default config with minimal effort on gpt-6-luna-900k, custom plugin aux slots,
+        16 model_map routes, and spaced MoA preset names validates with 0 errors and saves cleanly."""
+        import tempfile
+        from pathlib import Path
+        from core import storage
+
+        live_default_cfg = {
+            "model": {
+                "provider": "google-ai-ultra",
+                "default": "gemini-4-hydrogen",
+                "reasoning_effort": "high",
+            },
+            "auxiliary": {
+                "compression": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna-900k",
+                    "reasoning_effort": "minimal",
+                },
+                "title_generation": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna",
+                    "reasoning_effort": "minimal",
+                },
+                "hermes_switchyard_writer": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna",
+                },
+                "hermes_mini_narration": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna",
+                },
+                "alchemy_task_checkpoint": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna",
+                },
+            },
+            "delegation": {
+                "backend": "model_map",
+                "max_iterations": 185,
+                "max_spawn_depth": 2,
+                "backends": {
+                    "model_map": {
+                        "default": "Sol",
+                        "options": [
+                            {
+                                "name": f"Route{i}" if i > 0 else "Sol",
+                                "description": f"Route {i}",
+                                "provider": "openai-codex",
+                                "model": "gpt-6.1-sol",
+                                "reasoning_effort": "high",
+                            }
+                            for i in range(16)
+                        ],
+                    }
+                },
+            },
+            "moa": {
+                "default_preset": "default",
+                "presets": {
+                    name: _valid_moa_block()["presets"]["default"]
+                    for name in [
+                        "default",
+                        "Business Reviews",
+                        "Cross-Model Checks",
+                        "Security",
+                        "Vision",
+                    ]
+                },
+            },
+        }
+
+        pack = capture_pack_from_config(live_default_cfg, name="default-live", title="Default Live")
+        issues = validate_pack(pack)
+        errors = [i for i in issues if i.severity == "error"]
+        warnings = [i for i in issues if i.severity == "warning"]
+        self.assertEqual(errors, [])
+        self.assertTrue(any(w.code == "thinking_effort_out_of_bounds" for w in warnings))
+        self.assertEqual(
+            schema_mod.clamp_effort_for_model("openai-codex", "gpt-6-luna-900k", "minimal"),
+            "low",
+        )
+        for w in warnings:
+            if w.code == "thinking_effort_out_of_bounds":
+                self.assertIn("low", w.message)
+
+        self.assertIn("hermes_switchyard_writer", pack["auxiliary"])
+        self.assertEqual(len(pack["delegation"]["backends"]["model_map"]["options"]), 16)
+        self.assertIn("Business Reviews", pack["moa"]["presets"])
+
+        with tempfile.TemporaryDirectory() as td:
+            saved = storage.save_pack(pack, overwrite=True, base_dir=Path(td))
+            self.assertEqual(saved["name"], "default-live")
+
 
 if __name__ == "__main__":
     unittest.main()

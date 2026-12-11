@@ -53,7 +53,7 @@ import {
   useQueryClient,
   useValue
 } from "@hermes/plugin-sdk";
-import { useEffect as useEffect2, useMemo as useMemo3, useState as useState8 } from "react";
+import { useEffect as useEffect2, useMemo as useMemo3, useRef as useRef2, useState as useState8 } from "react";
 
 // src-desktop/pack-utils.ts
 var AUX_CATEGORIES = [
@@ -227,10 +227,12 @@ function clampThinkingEffort(provider, model, effort) {
   const ladderIdx = EFFORT_LADDER.indexOf(raw);
   const nonEmptyAllowed = allowed.filter((x) => x !== "");
   if (nonEmptyAllowed.length === 0) return "";
-  if (ladderIdx < 0) return nonEmptyAllowed[0];
-  let best = nonEmptyAllowed[0];
+  const enabledAllowed = raw !== "none" ? nonEmptyAllowed.filter((x) => x !== "none") : nonEmptyAllowed;
+  const pool = enabledAllowed.length > 0 ? enabledAllowed : nonEmptyAllowed;
+  if (ladderIdx < 0) return pool[0];
+  let best = pool[0];
   let bestDist = Infinity;
-  for (const candidate of nonEmptyAllowed) {
+  for (const candidate of pool) {
     const dist = Math.abs(EFFORT_LADDER.indexOf(candidate) - ladderIdx);
     if (dist < bestDist) {
       bestDist = dist;
@@ -259,10 +261,10 @@ function validateThinkingEffort(provider, model, effort, path) {
     const suggested = clampThinkingEffort(provider, model, raw);
     return [
       {
-        severity: "error",
+        severity: "warning",
         path,
         code: "thinking_bounds",
-        message: `Model "${model || provider}" does not support reasoning_effort="${raw}" (allowed: ${allowed.filter(Boolean).join(", ")}).`,
+        message: `Model "${model || provider}" clamps reasoning_effort="${raw}" to "${suggested}" at request time (allowed: ${allowed.filter(Boolean).join(", ")}).`,
         suggested_effort: suggested
       }
     ];
@@ -1324,32 +1326,88 @@ function isManagedLockError(err) {
   const msg = String(anyErr.message ?? err).toLowerCase();
   return msg.includes("4030") || msg.includes("managed") || msg.includes("locked");
 }
-async function retainRouteSocket(route) {
+function resolveRouteArg(route) {
+  if (typeof window !== "undefined" && !("hermesDesktop" in window) && route.mode === "local") {
+    return route.targetProfile;
+  }
+  return route;
+}
+async function retainRouteSocket(route, options) {
   if (typeof host.retainProfileSocket !== "function") {
     return () => {
     };
   }
-  const res = await host.retainProfileSocket(route);
+  const res = await host.retainProfileSocket(resolveRouteArg(route), options);
   return typeof res === "function" ? res : () => {
   };
 }
-async function fetchCliJsonConfig(route) {
-  try {
-    const res = await host.requestProfile(
-      route,
-      "cli.exec",
-      { argv: ["-p", route.targetProfile, "config", "get", "--json"] },
-      2e4
-    );
-    if (res?.blocked || res?.code !== 0 || typeof res?.stdout !== "string") return null;
-    const raw = res.stdout.trim();
-    const start = raw.indexOf("{");
-    if (start < 0) return null;
-    const parsed = JSON.parse(raw.slice(start));
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
+async function fetchCliJsonConfig(route, options) {
+  const sections = ["auxiliary", "delegation", "moa", "model"];
+  const combined = {};
+  let foundAny = false;
+  const routeArg = resolveRouteArg(route);
+  await Promise.all(
+    sections.map(async (section) => {
+      try {
+        const res = await host.requestProfile(
+          routeArg,
+          "cli.exec",
+          { argv: ["-p", route.targetProfile, "config", "get", section, "--json"] },
+          15e3,
+          options
+        );
+        const text = typeof res?.output === "string" ? res.output : typeof res?.stdout === "string" ? res.stdout : "";
+        if (res?.blocked || res?.code !== 0 || !text) return;
+        const raw = text.trim();
+        const objStart = raw.indexOf("{");
+        const arrStart = raw.indexOf("[");
+        let start = -1;
+        if (objStart >= 0 && arrStart >= 0) start = Math.min(objStart, arrStart);
+        else start = Math.max(objStart, arrStart);
+        if (start < 0) return;
+        const parsed = JSON.parse(raw.slice(start));
+        if (parsed !== null && parsed !== void 0) {
+          combined[section] = parsed;
+          foundAny = true;
+        }
+      } catch {
+      }
+    })
+  );
+  return foundAny ? combined : null;
+}
+function findPreferredTarget(targets, activeConnId, activeProfile) {
+  if (!targets.length) return null;
+  const conn = activeConnId || "local";
+  const prof = activeProfile || "default";
+  const reachable = targets.filter((t) => t.reachable);
+  const pool = reachable.length > 0 ? reachable : targets;
+  return pool.find((t) => t.connectionId === conn && t.targetProfile === prof) ?? pool.find((t) => t.connectionId === "local" && t.targetProfile === prof) ?? pool.find((t) => t.connectionId === "local" && t.targetProfile === "default") ?? pool.find((t) => t.connectionId === "local") ?? pool[0] ?? null;
+}
+async function inspectFleetTargetsBatched(targets, activeConnId, activeProfile, maxConcurrency = 4) {
+  if (targets.length === 0) return [];
+  const preferred = findPreferredTarget(targets, activeConnId, activeProfile);
+  const preferredKey = preferred?.key ?? "";
+  const indexed = targets.map((target, index) => ({
+    target,
+    index,
+    priority: target.key === preferredKey ? 0 : target.connectionId === "local" || target.connectionKind === "local" ? 1 : 2
+  }));
+  indexed.sort((a, b) => a.priority - b.priority || a.index - b.index);
+  const results = new Array(targets.length);
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, maxConcurrency), indexed.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < indexed.length) {
+      const item = indexed[cursor];
+      cursor += 1;
+      results[item.index] = await inspectTarget(item.target, {
+        foreground: item.target.key === preferredKey
+      });
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 async function discoverFleetTargets() {
   const [connections, roster, routes] = await Promise.all([
@@ -1426,7 +1484,7 @@ async function discoverFleetTargets() {
   const unreachableSources = (roster?.sources ?? []).filter((s) => !s.reachable).map((s) => ({ connectionId: s.connectionId, label: s.label, error: s.error }));
   return { targets, unreachableSources };
 }
-async function inspectTarget(target) {
+async function inspectTarget(target, opts) {
   if (!target.reachable) {
     return {
       target,
@@ -1453,22 +1511,61 @@ async function inspectTarget(target) {
       ]
     };
   }
-  const release = await retainRouteSocket(target.route);
+  const reqOpts = opts?.foreground ? { spawnPriority: "foreground" } : void 0;
+  const routeArg = resolveRouteArg(target.route);
+  const fullTimeout = opts?.foreground ? 25e3 : 15e3;
+  const optsTimeout = opts?.foreground ? 15e3 : 8e3;
+  const release = await retainRouteSocket(target.route, reqOpts);
   try {
     const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = await Promise.all([
-      host.requestProfile(target.route, "config.get", { key: "full" }, 3e4),
-      host.requestProfile(target.route, "config.get", { key: "mtime" }, 15e3),
-      host.requestProfile(target.route, "model.options", { explicit_only: true }, 3e4).catch(() => null),
-      host.requestProfile(target.route, "runtime.describe", {}, 1e4).catch(() => null),
-      host.requestProfile(target.route, "plugin.fleet-model-matrix.ping", {}, 1e4).catch(() => null)
+      host.requestProfile(
+        routeArg,
+        "config.get",
+        { key: "full" },
+        fullTimeout,
+        reqOpts
+      ),
+      host.requestProfile(routeArg, "config.get", { key: "mtime" }, 1e4, reqOpts).catch(() => null),
+      host.requestProfile(
+        routeArg,
+        "model.options",
+        { explicit_only: true },
+        optsTimeout,
+        reqOpts
+      ).catch(() => null),
+      host.requestProfile(
+        routeArg,
+        "runtime.describe",
+        {},
+        5e3,
+        reqOpts
+      ).catch(() => null),
+      host.requestProfile(
+        routeArg,
+        "plugin.fleet-model-matrix.ping",
+        { profile: target.targetProfile },
+        5e3,
+        reqOpts
+      ).catch(() => null)
     ]);
     const rawConfig = isPlainObject(fullRes?.config) ? fullRes.config : {};
     let mtime = typeof mtimeRes?.mtime === "number" ? mtimeRes.mtime : 0;
     let safeConfig = stripSecrets(rawConfig);
     let tierAState = null;
-    const hasPluginRpc = Boolean(pingRes?.ok);
+    const hasPluginRpc = Boolean(
+      pingRes?.ok && (!pingRes.profile || pingRes.profile === target.targetProfile)
+    );
     if (hasPluginRpc) {
-      tierAState = await host.requestProfile(target.route, "plugin.fleet-model-matrix.inspect_profile", {}, 15e3).catch(() => null);
+      const candidate = await host.requestProfile(
+        routeArg,
+        "plugin.fleet-model-matrix.inspect_profile",
+        { profile: target.targetProfile },
+        1e4,
+        reqOpts
+      ).catch(() => null);
+      if (candidate?.ok && (!candidate.profile || candidate.profile === target.targetProfile)) {
+        tierAState = candidate;
+      }
     }
     if (tierAState) {
       if (typeof tierAState.mtime === "number") mtime = tierAState.mtime;
@@ -1480,7 +1577,7 @@ async function inspectTarget(target) {
       }
       safeConfig = { ...safeConfig, ...stripSecrets(tierASections) };
     } else if (!("auxiliary" in safeConfig) && !("delegation" in safeConfig) && !("moa" in safeConfig)) {
-      const cliCfg = await fetchCliJsonConfig(target.route);
+      const cliCfg = await fetchCliJsonConfig(target.route, reqOpts);
       if (cliCfg) {
         safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) };
       }
@@ -1617,9 +1714,9 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
     }
   }
   for (const vIssue of validatePack(effectivePack)) {
-    if (vIssue.severity === "error") {
+    if (vIssue.severity === "error" || vIssue.severity === "warning") {
       issues.push({
-        severity: "error",
+        severity: vIssue.severity,
         code: "thinking_bounds",
         message: vIssue.message
       });
@@ -1629,12 +1726,31 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
 }
 var PACKS_INDEX_FILE = "packs/index.json";
 var SNAPSHOTS_INDEX_FILE = "snapshots/index.json";
+function toFlatDataFilename(relPath) {
+  if (relPath === PACKS_INDEX_FILE) return "packs-index.json";
+  if (relPath === SNAPSHOTS_INDEX_FILE) return "snapshots-index.json";
+  if (relPath.startsWith("packs/")) return `pack--${relPath.slice("packs/".length)}`;
+  if (relPath.startsWith("snapshots/")) return `snap--${relPath.slice("snapshots/".length)}`;
+  return relPath.replace(/\//g, "--");
+}
 async function readJsonFile(ctx, relPath, fallback) {
   if (ctx.files) {
-    try {
-      const raw = await ctx.files.read("data", relPath);
-      if (raw) return JSON.parse(raw);
-    } catch {
+    const flat = toFlatDataFilename(relPath);
+    if (typeof ctx.files.readText === "function") {
+      try {
+        const res = await ctx.files.readText("data", flat);
+        if (res?.ok && typeof res.text === "string" && res.text.trim()) {
+          return JSON.parse(res.text);
+        }
+      } catch {
+      }
+    }
+    if (typeof ctx.files.read === "function") {
+      try {
+        const raw = await ctx.files.read("data", relPath);
+        if (raw) return JSON.parse(raw);
+      } catch {
+      }
     }
   }
   return ctx.storage.get(`files_fallback:${relPath}`, fallback);
@@ -1642,9 +1758,20 @@ async function readJsonFile(ctx, relPath, fallback) {
 async function writeJsonFile(ctx, relPath, data) {
   ctx.storage.set(`files_fallback:${relPath}`, data);
   if (!ctx.files) return;
-  try {
-    await ctx.files.write("data", relPath, JSON.stringify(data, null, 2));
-  } catch {
+  const serialized = JSON.stringify(data, null, 2);
+  const flat = toFlatDataFilename(relPath);
+  if (typeof ctx.files.writeText === "function") {
+    try {
+      const res = await ctx.files.writeText("data", flat, serialized);
+      if (res?.ok) return;
+    } catch {
+    }
+  }
+  if (typeof ctx.files.write === "function") {
+    try {
+      await ctx.files.write("data", relPath, serialized);
+    } catch {
+    }
   }
 }
 function normalizePackSummary(raw) {
@@ -1697,6 +1824,8 @@ async function listStoredPacks(ctx) {
   return localPacks.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
 async function loadStoredPack(ctx, name) {
+  const raw = await readJsonFile(ctx, `packs/${name}.json`, null);
+  if (raw) return normalizePack(raw);
   try {
     const res = await host.request(
       "plugin.fleet-model-matrix.get_pack",
@@ -1708,8 +1837,6 @@ async function loadStoredPack(ctx, name) {
     if (!isMethodNotFoundError(err)) {
     }
   }
-  const raw = await readJsonFile(ctx, `packs/${name}.json`, null);
-  if (raw) return normalizePack(raw);
   if (typeof ctx.rest === "function") {
     try {
       const restRes = await ctx.rest(
@@ -1738,7 +1865,13 @@ async function deleteStoredPack(ctx, name) {
   delete index[name];
   await writeJsonFile(ctx, PACKS_INDEX_FILE, index);
   ctx.storage.remove(`files_fallback:packs/${name}.json`);
-  if (ctx.files?.delete) {
+  const flat = toFlatDataFilename(`packs/${name}.json`);
+  if (typeof ctx.files?.trash === "function") {
+    try {
+      await ctx.files.trash("data", flat);
+    } catch {
+    }
+  } else if (typeof ctx.files?.delete === "function") {
     try {
       await ctx.files.delete("data", `packs/${name}.json`);
     } catch {
@@ -1767,7 +1900,7 @@ async function listAllSnapshots(ctx, targets) {
     reachable.map(async (target) => {
       try {
         const res = await host.requestProfile(
-          target.route,
+          resolveRouteArg(target.route),
           "plugin.fleet-model-matrix.list_snapshots",
           { profile: target.targetProfile },
           8e3
@@ -1939,9 +2072,9 @@ async function execCliSet(route, cmd) {
   const argv = ["-p", route.targetProfile, "config", "set"];
   if (cmd.force) argv.push("--force");
   argv.push(cmd.key, serialized);
-  const res = await host.requestProfile(route, "cli.exec", { argv }, 3e4);
+  const res = await host.requestProfile(resolveRouteArg(route), "cli.exec", { argv }, 3e4);
   if (res?.blocked || res?.code !== 0) {
-    const detail = res?.stderr || res?.error || res?.stdout || `cli.exec failed (code=${String(res?.code)})`;
+    const detail = res?.stderr || res?.error || res?.output || res?.stdout || `cli.exec failed (code=${String(res?.code)})`;
     throw new Error(`cli.exec config set ${cmd.key} aborted: ${detail}`);
   }
 }
@@ -1958,14 +2091,16 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
   if (enabledPlanes.length === 0) {
     return { targetKey: target.key, handle: target.handle, status: "skipped", message: "All planes skipped for this target" };
   }
-  const release = await retainRouteSocket(target.route);
+  const routeArg = resolveRouteArg(target.route);
+  const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
   try {
     if (inspection.tier === "A") {
       try {
         const res = await host.requestProfile(
-          target.route,
+          routeArg,
           "plugin.fleet-model-matrix.apply_pack",
           {
+            profile: target.targetProfile,
             pack: targetPack,
             expected_mtime: inspection.mtime,
             merge_mode: targetPack.merge_mode,
@@ -2018,10 +2153,11 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
       }
     }
     const mtimeCheck = await host.requestProfile(
-      target.route,
+      routeArg,
       "config.get",
       { key: "mtime" },
-      15e3
+      15e3,
+      { spawnPriority: "foreground" }
     );
     const liveMtime = typeof mtimeCheck?.mtime === "number" ? mtimeCheck.mtime : 0;
     if (Math.abs(liveMtime - inspection.mtime) > 1e-6) {
@@ -2060,10 +2196,11 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
     let liveRawForKeyPreservation = inspection.rawConfig;
     try {
       const liveFull = await host.requestProfile(
-        target.route,
+        routeArg,
         "config.get",
         { key: "full" },
-        15e3
+        15e3,
+        { spawnPriority: "foreground" }
       );
       if (isPlainObject(liveFull?.config)) {
         liveRawForKeyPreservation = liveFull.config;
@@ -2075,8 +2212,20 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
       await execCliSet(target.route, cmd);
     }
     const [afterFull, afterMtime] = await Promise.all([
-      host.requestProfile(target.route, "config.get", { key: "full" }, 3e4),
-      host.requestProfile(target.route, "config.get", { key: "mtime" }, 15e3)
+      host.requestProfile(
+        routeArg,
+        "config.get",
+        { key: "full" },
+        3e4,
+        { spawnPriority: "foreground" }
+      ),
+      host.requestProfile(
+        routeArg,
+        "config.get",
+        { key: "mtime" },
+        15e3,
+        { spawnPriority: "foreground" }
+      )
     ]);
     let afterCfg = isPlainObject(afterFull?.config) ? afterFull.config : {};
     if (!("auxiliary" in afterCfg) && !("delegation" in afterCfg) && !("moa" in afterCfg)) {
@@ -2162,14 +2311,15 @@ async function rollbackSnapshot(snapshot, targets) {
   if (!target) {
     return { ok: false, message: `Target profile "${snapshot.profile}" not found in connected fleet.` };
   }
-  const release = await retainRouteSocket(target.route);
+  const routeArg = resolveRouteArg(target.route);
+  const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
   try {
     if (snapshot.tier === "A") {
       try {
         const res = await host.requestProfile(
-          target.route,
+          routeArg,
           "plugin.fleet-model-matrix.rollback_snapshot",
-          { snapshot_id: snapshot.snapshot_id },
+          { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
           3e4,
           { spawnPriority: "foreground" }
         );
@@ -2203,7 +2353,7 @@ async function rollbackSnapshot(snapshot, targets) {
         }
       }
     }
-    await host.requestProfile(target.route, "config.get", { key: "full" }, 3e4);
+    await host.requestProfile(routeArg, "config.get", { key: "full" }, 3e4, { spawnPriority: "foreground" });
     return { ok: true, message: `Restored ${target.handle} via Tier-B snapshot ${snapshot.snapshot_id}.` };
   } finally {
     release();
@@ -4491,7 +4641,7 @@ function SnapshotHistory({ snapshots, targets, onRestored }) {
 }
 
 // src-desktop/components/MatrixWorkspace.tsx
-import { jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
+import { Fragment as Fragment4, jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
 function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const t = usePluginI18n2("fleet-model-matrix");
   const qc = useQueryClient();
@@ -4509,6 +4659,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const [captureName, setCaptureName] = useState8("fleet-capture");
   const [captureTitle, setCaptureTitle] = useState8("Captured Fleet Pack");
   const [captureIncludeModel, setCaptureIncludeModel] = useState8(false);
+  const [captureIncludeFallbacks, setCaptureIncludeFallbacks] = useState8(false);
+  const [captureIncludeProviders, setCaptureIncludeProviders] = useState8(false);
+  const [capturePulling, setCapturePulling] = useState8(false);
+  const [pullingActive, setPullingActive] = useState8(false);
+  const initialHydratedRef = useRef2(false);
+  const [liveSourceInspection, setLiveSourceInspection] = useState8(null);
   const [importOpen, setImportOpen] = useState8(false);
   const [importText, setImportText] = useState8("");
   const [importError, setImportError] = useState8(null);
@@ -4519,39 +4675,73 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     queryKey: ["fmm-packs"],
     queryFn: () => listStoredPacks(ctx)
   });
-  const fleetQuery = useQuery({
-    queryKey: ["fmm-fleet-targets"],
-    queryFn: async () => {
-      const { targets: targets2, unreachableSources } = await discoverFleetTargets();
-      const inspections2 = await Promise.all(targets2.map((tgt) => inspectTarget(tgt)));
-      return { targets: targets2, inspections: inspections2, unreachableSources };
-    },
+  const targetsQuery = useQuery({
+    queryKey: ["fmm-targets"],
+    queryFn: () => discoverFleetTargets(),
     staleTime: 2e4
   });
-  const targets = fleetQuery.data?.targets ?? [];
+  const targets = targetsQuery.data?.targets ?? [];
+  const targetKeysSig = targets.map((x) => x.key).join(",");
+  const fleetQuery = useQuery({
+    queryKey: ["fmm-fleet-targets", targetKeysSig],
+    queryFn: async () => {
+      const inspections2 = await inspectFleetTargetsBatched(targets, activeConnId, activeProfile);
+      return { targets, inspections: inspections2, unreachableSources: targetsQuery.data?.unreachableSources ?? [] };
+    },
+    enabled: targets.length > 0,
+    staleTime: 2e4
+  });
   const inspections = fleetQuery.data?.inspections ?? [];
+  const preferredTarget = useMemo3(
+    () => findPreferredTarget(targets, activeConnId, activeProfile),
+    [targets, activeConnId, activeProfile]
+  );
   const snapshotsQuery = useQuery({
-    queryKey: ["fmm-snapshots", targets.map((x) => x.key).join(",")],
+    queryKey: ["fmm-snapshots", targetKeysSig],
     queryFn: () => listAllSnapshots(ctx, targets),
     enabled: railMode === "history" || targets.length > 0
   });
   useEffect2(() => {
+    if (initialHydratedRef.current || !packsQuery.isSuccess) return;
     let cancelled = false;
-    const storedName = getStoredActivePackName(ctx);
     const list = packsQuery.data ?? [];
+    const storedName = getStoredActivePackName(ctx);
     const toLoad = storedName && list.some((p) => p.name === storedName) ? storedName : list[0]?.name;
-    if (toLoad && !dirty) {
+    if (toLoad) {
+      initialHydratedRef.current = true;
       loadStoredPack(ctx, toLoad).then((loaded) => {
         if (!cancelled && loaded) {
           setPack(loaded);
           setDirty(false);
         }
       });
+      return () => {
+        cancelled = true;
+      };
     }
+    if (!preferredTarget) return;
+    initialHydratedRef.current = true;
+    setPullingActive(true);
+    inspectTarget(preferredTarget, { foreground: true }).then((insp) => {
+      if (cancelled) return;
+      if (insp.ok) {
+        setLiveSourceInspection(insp);
+        const slug = `${preferredTarget.targetProfile.replace(/[^a-zA-Z0-9._-]/g, "-") || "default"}-live`;
+        const hydrated = capturePackFromConfig(insp.rawConfig, {
+          name: slug,
+          title: `${preferredTarget.displayName || preferredTarget.targetProfile} (Live)`,
+          source_hint: insp.target.handle
+        });
+        setPack(hydrated);
+        setDirty(false);
+      }
+    }).finally(() => {
+      if (!cancelled) setPullingActive(false);
+    });
     return () => {
       cancelled = true;
     };
-  }, [ctx, packsQuery.data]);
+  }, [ctx, packsQuery.isSuccess, packsQuery.data, preferredTarget]);
   const selectPack = async (summary) => {
     const loaded = await loadStoredPack(ctx, summary.name);
     if (loaded) {
@@ -4577,24 +4767,72 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       host3.notifyError(err, "Could not save pack");
     }
   };
-  useEffect2(() => {
-    if (captureOpen && !captureSourceKey) {
-      const firstOk = inspections.find((i) => i.ok);
-      if (firstOk) setCaptureSourceKey(firstOk.target.key);
+  const handlePullActiveAgent = async () => {
+    const target = preferredTarget;
+    if (!target) {
+      host3.notifyError("No reachable local agent found to pull from.", "Pull Failed");
+      return;
     }
-  }, [captureOpen, captureSourceKey, inspections]);
-  const handleCapture = async () => {
-    const insp = inspections.find((i) => i.target.key === captureSourceKey && i.ok);
-    if (!insp) return;
+    setPullingActive(true);
     try {
+      const insp = await inspectTarget(target, { foreground: true });
+      if (!insp.ok) {
+        host3.notifyError(insp.error || `Could not inspect ${target.handle}`, "Pull Failed");
+        return;
+      }
+      setLiveSourceInspection(insp);
+      const pulled = capturePackFromConfig(insp.rawConfig, {
+        name: pack.name,
+        title: pack.title,
+        source_hint: insp.target.handle,
+        scope: pack.scope
+      });
+      const summary = summarizePack(pulled);
+      setPack(pulled);
+      setDirty(true);
+      host3.notify({
+        kind: "success",
+        title: "Pulled Live Settings",
+        message: `Loaded ${summary.aux_configured_count} aux slot(s), ${summary.routes_count} route(s), and ${summary.moa_presets_count} MoA preset(s) from ${insp.target.handle}`
+      });
+    } catch (err) {
+      host3.notifyError(err, "Could not pull active agent");
+    } finally {
+      setPullingActive(false);
+    }
+  };
+  useEffect2(() => {
+    if (captureOpen && !captureSourceKey && preferredTarget) {
+      setCaptureSourceKey(preferredTarget.key);
+    }
+  }, [captureOpen, captureSourceKey, preferredTarget]);
+  const handleCapture = async () => {
+    const selectedTarget = targets.find((t2) => t2.key === captureSourceKey);
+    if (!selectedTarget) {
+      host3.notifyError("Select a reachable source agent first.", "Capture Failed");
+      return;
+    }
+    setCapturePulling(true);
+    try {
+      const liveInsp = await inspectTarget(selectedTarget, { foreground: true });
+      if (!liveInsp.ok) {
+        host3.notifyError(liveInsp.error || `Could not read settings from ${selectedTarget.handle}`, "Capture Failed");
+        return;
+      }
+      setLiveSourceInspection(liveInsp);
       const cleanName = captureName.trim().replace(/[^a-zA-Z0-9._-]/g, "-") || "fleet-capture";
-      const captured = capturePackFromConfig(insp.rawConfig, {
+      const captured = capturePackFromConfig(liveInsp.rawConfig, {
         name: cleanName,
         title: captureTitle.trim() || cleanName,
-        source_hint: insp.target.handle,
-        scope: { model: captureIncludeModel }
+        source_hint: liveInsp.target.handle,
+        scope: {
+          model: captureIncludeModel,
+          fallback_providers: captureIncludeFallbacks,
+          providers: captureIncludeProviders
+        }
       });
       const saved = await saveStoredPack(ctx, captured);
+      const summary = summarizePack(saved);
       setPack(saved);
       setDirty(false);
       setStoredActivePackName(ctx, saved.name);
@@ -4604,10 +4842,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       host3.notify({
         kind: "success",
         title: "Pack Captured",
-        message: `Captured secret-free pack from ${insp.target.handle}`
+        message: `Captured ${summary.aux_configured_count} aux slot(s), ${summary.routes_count} route(s), and ${summary.moa_presets_count} MoA preset(s) from ${liveInsp.target.handle}`
       });
     } catch (err) {
       host3.notifyError(err, "Could not capture pack");
+    } finally {
+      setCapturePulling(false);
     }
   };
   const handleImport = async () => {
@@ -4646,10 +4886,27 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     );
   }, [snapshotsQuery.data, searchText]);
   const toggleScope = (plane) => {
-    updatePack((prev) => ({
-      ...prev,
-      scope: { ...prev.scope, [plane]: !prev.scope[plane] }
-    }));
+    const sourceInsp = (pack.source_hint ? inspections.find((i) => i.ok && i.target.handle === pack.source_hint) : void 0) ?? (preferredTarget ? inspections.find((i) => i.ok && i.target.key === preferredTarget.key) : void 0) ?? liveSourceInspection;
+    updatePack((prev) => {
+      const enabling = !prev.scope[plane];
+      const next = {
+        ...prev,
+        scope: { ...prev.scope, [plane]: enabling }
+      };
+      if (enabling && sourceInsp?.ok) {
+        const raw = sourceInsp.rawConfig;
+        if (plane === "model" && !next.model && isPlainObject(raw.model)) {
+          next.model = stripSecrets(raw.model);
+        }
+        if (plane === "fallback_providers" && !next.fallback_providers && Array.isArray(raw.fallback_providers)) {
+          next.fallback_providers = stripSecrets(raw.fallback_providers);
+        }
+        if (plane === "providers" && !next.providers && isPlainObject(raw.providers)) {
+          next.providers = sanitizeProviderStubs(raw.providers);
+        }
+      }
+      return next;
+    });
   };
   const globalMergeMode = pack.merge_mode.moa === "patch" && pack.merge_mode.delegation === "patch" ? "patch" : "replace";
   const setGlobalMergeMode = (mode) => {
@@ -4771,14 +5028,27 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           /* @__PURE__ */ jsxs8(
             Button8,
             {
+              disabled: pullingActive || !preferredTarget,
+              onClick: handlePullActiveAgent,
+              size: "sm",
+              type: "button",
+              variant: "secondary",
+              children: [
+                /* @__PURE__ */ jsx8(Codicon8, { name: pullingActive ? "loading" : "sync", size: "0.85rem", spinning: pullingActive }),
+                /* @__PURE__ */ jsx8("span", { children: pullingActive ? "Pulling Active Agent\u2026" : "Pull Active Agent" })
+              ]
+            }
+          ),
+          /* @__PURE__ */ jsxs8(
+            Button8,
+            {
               onClick: () => {
-                const firstOk = inspections.find((i) => i.ok);
-                if (firstOk) setCaptureSourceKey(firstOk.target.key);
+                if (preferredTarget) setCaptureSourceKey(preferredTarget.key);
                 setCaptureOpen(true);
               },
               size: "sm",
               type: "button",
-              variant: "secondary",
+              variant: "outline",
               children: [
                 /* @__PURE__ */ jsx8(Codicon8, { name: "device-camera", size: "0.85rem" }),
                 /* @__PURE__ */ jsx8("span", { children: t("library.captureBtn") })
@@ -4933,6 +5203,36 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           ) })
         ] }),
         /* @__PURE__ */ jsxs8("div", { className: "pt-2", children: [
+          pack.scope.model && activeTab !== "drift" ? /* @__PURE__ */ jsxs8("div", { className: "fmm-section mb-4", children: [
+            /* @__PURE__ */ jsx8(PanelSectionLabel, { className: "mb-2", children: "Primary Agent Model (Opt-in)" }),
+            /* @__PURE__ */ jsx8("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx8("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx8("div", { className: "w-full", children: /* @__PURE__ */ jsx8(
+              ListRow4,
+              {
+                action: /* @__PURE__ */ jsx8(
+                  ModelSlotPicker,
+                  {
+                    allowAuto: false,
+                    model: pack.model?.default || "",
+                    onChange: (next) => updatePack((prev) => ({
+                      ...prev,
+                      model: {
+                        ...prev.model ?? {},
+                        provider: next.provider,
+                        default: next.model,
+                        reasoning_effort: next.reasoning_effort ?? prev.model?.reasoning_effort
+                      }
+                    })),
+                    ownerConnectionId: activeConnId ?? void 0,
+                    profile: activeProfile,
+                    provider: pack.model?.provider || "",
+                    reasoningEffort: pack.model?.reasoning_effort || ""
+                  }
+                ),
+                description: "Included only because Main Model (Opt-in) is enabled for this pack.",
+                title: "Primary Model"
+              }
+            ) }) }) })
+          ] }) : null,
           activeTab === "auxiliary" ? /* @__PURE__ */ jsx8(
             AuxiliaryEditor,
             {
@@ -5071,12 +5371,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           /* @__PURE__ */ jsx8("div", { className: "fmm-signal mb-1", children: "Source Agent" }),
           /* @__PURE__ */ jsxs8(Select5, { onValueChange: setCaptureSourceKey, value: captureSourceKey, children: [
             /* @__PURE__ */ jsx8(SelectTrigger5, { className: "w-full", children: /* @__PURE__ */ jsx8(SelectValue5, { placeholder: "Choose a reachable agent\u2026" }) }),
-            /* @__PURE__ */ jsx8(SelectContent5, { children: inspections.filter((i) => i.ok).map((i) => /* @__PURE__ */ jsxs8(SelectItem5, { value: i.target.key, children: [
-              i.target.handle,
+            /* @__PURE__ */ jsx8(SelectContent5, { children: targets.filter((tgt) => tgt.reachable).map((tgt) => /* @__PURE__ */ jsxs8(SelectItem5, { value: tgt.key, children: [
+              tgt.handle,
               " (",
-              i.target.connectionLabel,
+              tgt.connectionLabel,
               ")"
-            ] }, i.target.key)) })
+            ] }, tgt.key)) })
           ] })
         ] }),
         /* @__PURE__ */ jsxs8("div", { children: [
@@ -5102,11 +5402,32 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             label: "Include Primary Model (Opt-in)",
             onChange: setCaptureIncludeModel
           }
+        ),
+        /* @__PURE__ */ jsx8(
+          ToggleRow4,
+          {
+            checked: captureIncludeFallbacks,
+            description: "Include ordered fallback_providers list (secrets stripped).",
+            label: "Include Fallbacks (Opt-in)",
+            onChange: setCaptureIncludeFallbacks
+          }
+        ),
+        /* @__PURE__ */ jsx8(
+          ToggleRow4,
+          {
+            checked: captureIncludeProviders,
+            description: "Include non-secret provider endpoint stubs (base_url, api_mode, key_env).",
+            label: "Include Provider Stubs (Opt-in)",
+            onChange: setCaptureIncludeProviders
+          }
         )
       ] }),
       /* @__PURE__ */ jsxs8(DialogFooter5, { children: [
-        /* @__PURE__ */ jsx8(Button8, { onClick: () => setCaptureOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx8(Button8, { disabled: !captureSourceKey, onClick: handleCapture, type: "button", children: "Capture Pack" })
+        /* @__PURE__ */ jsx8(Button8, { disabled: capturePulling, onClick: () => setCaptureOpen(false), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx8(Button8, { disabled: !captureSourceKey || capturePulling, onClick: handleCapture, type: "button", children: capturePulling ? /* @__PURE__ */ jsxs8(Fragment4, { children: [
+          /* @__PURE__ */ jsx8(Codicon8, { name: "loading", size: "0.85rem", spinning: true }),
+          /* @__PURE__ */ jsx8("span", { children: "Capturing\u2026" })
+        ] }) : /* @__PURE__ */ jsx8("span", { children: "Capture Pack" }) })
       ] })
     ] }) }),
     /* @__PURE__ */ jsx8(Dialog5, { onOpenChange: setImportOpen, open: importOpen, children: /* @__PURE__ */ jsxs8(DialogContent5, { className: "max-w-xl", children: [

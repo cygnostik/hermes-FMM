@@ -73,7 +73,7 @@ export function reasoningEffortLabel(v: string): string { return v || 'default' 
 import assert from 'node:assert/strict'
 import {{ host }} from '@hermes/plugin-sdk'
 import {{ normalizePack, stripSecrets, validatePack }} from {json.dumps(pack_utils_ts)}
-import {{ inspectTarget, pushPackToTarget }} from {json.dumps(transport_ts)}
+import {{ deleteStoredPack, inspectTarget, listStoredPacks, loadStoredPack, pushPackToTarget, saveStoredPack }} from {json.dumps(transport_ts)}
 
 function makeCtx() {{
   const store = new Map<string, unknown>()
@@ -366,6 +366,99 @@ class TestAdversarialRegressions(unittest.TestCase):
     selected: true, skipPlanes: {}, keepDefaultDelegation: false, providerRemap: {}
   })
   assert.notEqual(outcome.status, 'verified', 'Tier-B readback mismatch must not report verified')
+"""
+        )
+
+    def test_ts_inspect_cli_output_ctx_files_text_and_profile_guard(self) -> None:
+        """Verify Tier-B cli.exec output field, real ctx.files readText/writeText/trash, and cross-profile Tier-A rejection."""
+        _run_ts_probe(
+            """
+  // 1. Cross-profile Tier-A ping/inspect_profile mismatch must fall back to Tier-B cli.exec (output field)
+  const target: any = {
+    key: 'local::default',
+    connectionId: 'local',
+    connectionLabel: 'This device',
+    connectionKind: 'local',
+    profile: 'default',
+    targetProfile: 'default',
+    handle: '@default',
+    reachable: true,
+    route: { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' }
+  }
+
+  host.requestProfile = async (_r: any, method: string, params: any) => {
+    if (method === 'plugin.fleet-model-matrix.ping') {
+      // Simulates multiplexed gateway answering from citadel instead of default
+      return { ok: true, profile: 'citadel' }
+    }
+    if (method === 'config.get' && params?.key === 'mtime') return { mtime: 77 }
+    if (method === 'config.get' && params?.key === 'full') return { config: { model: { provider: 'google-ai-ultra', default: 'gemini-4-hydrogen' } } }
+    if (method === 'model.options') return { providers: [{ slug: 'openai-codex', configured: true }] }
+    if (method === 'runtime.describe') return { plugins: ['advanced-delegation'] }
+    if (method === 'cli.exec') {
+      const section = params?.argv?.[4]
+      if (section === 'auxiliary') {
+        return { code: 0, blocked: false, output: JSON.stringify({ compression: { provider: 'openai-codex', model: 'gpt-6-luna-900k', reasoning_effort: 'minimal' } }) }
+      }
+      if (section === 'delegation') {
+        return { code: 0, blocked: false, output: JSON.stringify({ backend: 'model_map', backends: { model_map: { default: 'Sol', options: [{ name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }] } } }) }
+      }
+      if (section === 'moa') {
+        return { code: 0, blocked: false, output: JSON.stringify({ default_preset: 'default', presets: { default: { enabled: true, reference_models: [{ provider: 'openai-codex', model: 'gpt-6.1-sol', enabled: true }], aggregator: { provider: 'google-ai-ultra', model: 'gemini-4-carbon' } } } }) }
+      }
+      return { code: 1, blocked: false, output: '' }
+    }
+    return {}
+  }
+
+  const insp = await inspectTarget(target, { foreground: true })
+  assert.equal(insp.ok, true)
+  assert.equal(insp.tier, 'B', 'Mismatched Tier-A profile must be rejected')
+  assert.equal(insp.normalizedAux.compression.model, 'gpt-6-luna-900k')
+  assert.equal(insp.normalizedDelegation.backends.model_map.options.length, 1)
+
+  // 2. Real SDK ctx.files (readText / writeText / trash) with flat filenames
+  const disk = new Map<string, string>()
+  const mem = new Map<string, unknown>()
+  const realSdkCtx: any = {
+    id: 'fleet-model-matrix',
+    storage: {
+      get: (k: string, fb: unknown) => (mem.has(k) ? mem.get(k) : fb),
+      set: (k: string, v: unknown) => { mem.set(k, v) },
+      remove: (k: string) => { mem.delete(k) }
+    },
+    files: {
+      readText: async (_folder: string, name: string) => {
+        if (!disk.has(name)) return { ok: false, error: 'ENOENT' }
+        return { ok: true, text: disk.get(name) }
+      },
+      writeText: async (_folder: string, name: string, text: string) => {
+        assert.equal(name.includes('/'), false, 'Real SDK ctx.files must receive flat filenames')
+        disk.set(name, text)
+        return { ok: true }
+      },
+      trash: async (_folder: string, name: string) => {
+        disk.delete(name)
+        return { ok: true }
+      }
+    }
+  }
+  host.request = async () => { throw new Error('-32601') }
+
+  const p = basePack()
+  p.name = 'flat-sdk-pack'
+  await saveStoredPack(realSdkCtx, p)
+  assert.equal(disk.has('pack--flat-sdk-pack.json'), true)
+  assert.equal(disk.has('packs-index.json'), true)
+
+  mem.clear() // Force read from ctx.files.readText
+  const loaded = await loadStoredPack(realSdkCtx, 'flat-sdk-pack')
+  assert.equal(loaded?.name, 'flat-sdk-pack')
+  const listed = await listStoredPacks(realSdkCtx)
+  assert.equal(listed.length, 1)
+
+  await deleteStoredPack(realSdkCtx, 'flat-sdk-pack')
+  assert.equal(disk.has('pack--flat-sdk-pack.json'), false)
 """
         )
 
