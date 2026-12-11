@@ -174,12 +174,16 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const [saveTitle, setSaveTitle] = useState('')
   const [saveDesc, setSaveDesc] = useState('')
 
-  // Import / Export / Delete / Restore modals
+  // Import / Export / Rename / Delete / Restore modals
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
   const [importError, setImportError] = useState<string | null>(null)
   const [exportPack, setExportPack] = useState<ModelMatrixPack | null>(null)
   const [exportFormat, setExportFormat] = useState<'yaml' | 'json'>('yaml')
+  const [renameTarget, setRenameTarget] = useState<PackSummary | null>(null)
+  const [renameTitle, setRenameTitle] = useState('')
+  const [renameError, setRenameError] = useState<string | null>(null)
+  const [renaming, setRenaming] = useState(false)
   const [deleteTargetName, setDeleteTargetName] = useState<string | null>(null)
   const [restoreTarget, setRestoreTarget] = useState<RollbackSnapshot | null>(null)
 
@@ -344,6 +348,59 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       host.notify({ kind: 'success', title: 'Profile Saved', message: `Saved "${saved.title}"` })
     } catch (err) {
       host.notifyError(err, 'Could not save profile')
+    }
+  }
+
+  const openRenameDialog = (summary: PackSummary) => {
+    setRenameTarget(summary)
+    setRenameTitle(summary.title)
+    setRenameError(null)
+  }
+
+  const handleConfirmRenameProfile = async () => {
+    if (!renameTarget) return
+    const cleanTitle = renameTitle.trim()
+    if (!cleanTitle) {
+      setRenameError('Enter a profile name.')
+      return
+    }
+    const nextSlug = slugifyProfileName(cleanTitle)
+    const existingList = packsQuery.data ?? []
+    if (nextSlug !== renameTarget.name && existingList.some(p => p.name === nextSlug)) {
+      setRenameError(`A saved profile named "${cleanTitle}" already exists.`)
+      return
+    }
+    setRenaming(true)
+    setRenameError(null)
+    try {
+      const loaded = await loadStoredPack(ctx, renameTarget.name)
+      if (!loaded) {
+        setRenameError('Could not load saved profile to rename.')
+        return
+      }
+      const renamed = await saveStoredPack(ctx, {
+        ...loaded,
+        name: nextSlug,
+        title: cleanTitle
+      })
+      if (nextSlug !== renameTarget.name) {
+        await deleteStoredPack(ctx, renameTarget.name)
+      }
+      if (!selectedAgentKey && pack.name === renameTarget.name) {
+        setPack(prev => ({ ...prev, name: renamed.name, title: renamed.title }))
+        setStoredActivePackName(ctx, renamed.name)
+      }
+      await qc.invalidateQueries({ queryKey: ['fmm-packs'] })
+      host.notify({
+        kind: 'success',
+        title: 'Profile Renamed',
+        message: `Renamed "${renameTarget.title}" to "${renamed.title}"`
+      })
+      setRenameTarget(null)
+    } catch (err) {
+      setRenameError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRenaming(false)
     }
   }
 
@@ -576,6 +633,34 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                   ))}
                 </SelectContent>
               </Select>
+              {(() => {
+                const activeSaved = !selectedAgentKey
+                  ? (packsQuery.data ?? []).find(p => p.name === pack.name)
+                  : undefined
+                if (!activeSaved) return null
+                return (
+                  <div className="flex items-center gap-1">
+                    <Button
+                      aria-label="Rename saved profile"
+                      onClick={() => openRenameDialog(activeSaved)}
+                      size="icon-xs"
+                      type="button"
+                      variant="ghost"
+                    >
+                      <Codicon name="edit" size="0.8rem" />
+                    </Button>
+                    <Button
+                      aria-label="Delete saved profile"
+                      onClick={() => setDeleteTargetName(activeSaved.name)}
+                      size="icon-xs"
+                      type="button"
+                      variant="ghost"
+                    >
+                      <Codicon name="trash" size="0.8rem" />
+                    </Button>
+                  </div>
+                )
+              })()}
             </div>
           ) : null
         ) : (
@@ -707,6 +792,11 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                             const loaded = await loadStoredPack(ctx, summary.name)
                             if (loaded) setExportPack(loaded)
                           }
+                        },
+                        {
+                          icon: 'edit',
+                          label: 'Rename Profile',
+                          onSelect: () => openRenameDialog(summary)
                         },
                         {
                           icon: 'trash',
@@ -939,6 +1029,50 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           <DialogFooter>
             <Button onClick={() => setExportPack(null)} type="button" variant="outline">
               Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rename Saved Profile Dialog */}
+      <Dialog onOpenChange={open => !open && !renaming && setRenameTarget(null)} open={renameTarget !== null}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Rename Saved Profile</DialogTitle>
+            <DialogDescription>
+              Updates the name of "{renameTarget?.title ?? ''}". Live agent configs are not modified.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <div className="fmm-signal">New Profile Name</div>
+            <Input
+              autoFocus
+              disabled={renaming}
+              onChange={e => {
+                setRenameTitle(e.target.value)
+                if (renameError) setRenameError(null)
+              }}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && renameTitle.trim() && !renaming) {
+                  e.preventDefault()
+                  void handleConfirmRenameProfile()
+                }
+              }}
+              placeholder="e.g. Kosmos Standard"
+              value={renameTitle}
+            />
+            {renameError ? <div className="fmm-banner-danger">{renameError}</div> : null}
+          </div>
+          <DialogFooter>
+            <Button disabled={renaming} onClick={() => setRenameTarget(null)} type="button" variant="outline">
+              Cancel
+            </Button>
+            <Button
+              disabled={!renameTitle.trim() || renaming}
+              onClick={() => void handleConfirmRenameProfile()}
+              type="button"
+            >
+              {renaming ? 'Renaming…' : 'Rename Profile'}
             </Button>
           </DialogFooter>
         </DialogContent>

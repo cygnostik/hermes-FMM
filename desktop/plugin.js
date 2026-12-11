@@ -5492,6 +5492,10 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const [importError, setImportError] = useState7(null);
   const [exportPack, setExportPack] = useState7(null);
   const [exportFormat, setExportFormat] = useState7("yaml");
+  const [renameTarget, setRenameTarget] = useState7(null);
+  const [renameTitle, setRenameTitle] = useState7("");
+  const [renameError, setRenameError] = useState7(null);
+  const [renaming, setRenaming] = useState7(false);
   const [deleteTargetName, setDeleteTargetName] = useState7(null);
   const [restoreTarget, setRestoreTarget] = useState7(null);
   const packsQuery = useQuery({
@@ -5634,6 +5638,57 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       host2.notify({ kind: "success", title: "Profile Saved", message: `Saved "${saved.title}"` });
     } catch (err) {
       host2.notifyError(err, "Could not save profile");
+    }
+  };
+  const openRenameDialog = (summary) => {
+    setRenameTarget(summary);
+    setRenameTitle(summary.title);
+    setRenameError(null);
+  };
+  const handleConfirmRenameProfile = async () => {
+    if (!renameTarget) return;
+    const cleanTitle = renameTitle.trim();
+    if (!cleanTitle) {
+      setRenameError("Enter a profile name.");
+      return;
+    }
+    const nextSlug = slugifyProfileName(cleanTitle);
+    const existingList = packsQuery.data ?? [];
+    if (nextSlug !== renameTarget.name && existingList.some((p) => p.name === nextSlug)) {
+      setRenameError(`A saved profile named "${cleanTitle}" already exists.`);
+      return;
+    }
+    setRenaming(true);
+    setRenameError(null);
+    try {
+      const loaded = await loadStoredPack(ctx, renameTarget.name);
+      if (!loaded) {
+        setRenameError("Could not load saved profile to rename.");
+        return;
+      }
+      const renamed = await saveStoredPack(ctx, {
+        ...loaded,
+        name: nextSlug,
+        title: cleanTitle
+      });
+      if (nextSlug !== renameTarget.name) {
+        await deleteStoredPack(ctx, renameTarget.name);
+      }
+      if (!selectedAgentKey && pack.name === renameTarget.name) {
+        setPack((prev) => ({ ...prev, name: renamed.name, title: renamed.title }));
+        setStoredActivePackName(ctx, renamed.name);
+      }
+      await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
+      host2.notify({
+        kind: "success",
+        title: "Profile Renamed",
+        message: `Renamed "${renameTarget.title}" to "${renamed.title}"`
+      });
+      setRenameTarget(null);
+    } catch (err) {
+      setRenameError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenaming(false);
     }
   };
   const handleImport = async () => {
@@ -5816,7 +5871,35 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               /* @__PURE__ */ jsx7(SelectContent6, { children: (packsQuery.data ?? []).map((summary) => /* @__PURE__ */ jsx7(SelectItem6, { value: summary.name, children: summary.title }, summary.name)) })
             ]
           }
-        )
+        ),
+        (() => {
+          const activeSaved = !selectedAgentKey ? (packsQuery.data ?? []).find((p) => p.name === pack.name) : void 0;
+          if (!activeSaved) return null;
+          return /* @__PURE__ */ jsxs7("div", { className: "flex items-center gap-1", children: [
+            /* @__PURE__ */ jsx7(
+              Button7,
+              {
+                "aria-label": "Rename saved profile",
+                onClick: () => openRenameDialog(activeSaved),
+                size: "icon-xs",
+                type: "button",
+                variant: "ghost",
+                children: /* @__PURE__ */ jsx7(Codicon7, { name: "edit", size: "0.8rem" })
+              }
+            ),
+            /* @__PURE__ */ jsx7(
+              Button7,
+              {
+                "aria-label": "Delete saved profile",
+                onClick: () => setDeleteTargetName(activeSaved.name),
+                size: "icon-xs",
+                type: "button",
+                variant: "ghost",
+                children: /* @__PURE__ */ jsx7(Codicon7, { name: "trash", size: "0.8rem" })
+              }
+            )
+          ] });
+        })()
       ] }) : null : /* @__PURE__ */ jsxs7("div", { className: "fmm-scope-pills", children: [
         /* @__PURE__ */ jsx7("span", { className: "fmm-signal mr-1", children: t("workspace.scopeLabel") }),
         [
@@ -5943,6 +6026,11 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                       const loaded = await loadStoredPack(ctx, summary.name);
                       if (loaded) setExportPack(loaded);
                     }
+                  },
+                  {
+                    icon: "edit",
+                    label: "Rename Profile",
+                    onSelect: () => openRenameDialog(summary)
                   },
                   {
                     icon: "trash",
@@ -6160,6 +6248,51 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         /* @__PURE__ */ jsx7("pre", { className: "fmm-export-pre", children: serializePack(exportPack, exportFormat) })
       ] }) : null,
       /* @__PURE__ */ jsx7(DialogFooter5, { children: /* @__PURE__ */ jsx7(Button7, { onClick: () => setExportPack(null), type: "button", variant: "outline", children: "Close" }) })
+    ] }) }),
+    /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: (open) => !open && !renaming && setRenameTarget(null), open: renameTarget !== null, children: /* @__PURE__ */ jsxs7(DialogContent5, { children: [
+      /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
+        /* @__PURE__ */ jsx7(DialogTitle5, { children: "Rename Saved Profile" }),
+        /* @__PURE__ */ jsxs7(DialogDescription5, { children: [
+          'Updates the name of "',
+          renameTarget?.title ?? "",
+          '". Live agent configs are not modified.'
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxs7("div", { className: "space-y-2 py-2", children: [
+        /* @__PURE__ */ jsx7("div", { className: "fmm-signal", children: "New Profile Name" }),
+        /* @__PURE__ */ jsx7(
+          Input6,
+          {
+            autoFocus: true,
+            disabled: renaming,
+            onChange: (e) => {
+              setRenameTitle(e.target.value);
+              if (renameError) setRenameError(null);
+            },
+            onKeyDown: (e) => {
+              if (e.key === "Enter" && renameTitle.trim() && !renaming) {
+                e.preventDefault();
+                void handleConfirmRenameProfile();
+              }
+            },
+            placeholder: "e.g. Kosmos Standard",
+            value: renameTitle
+          }
+        ),
+        renameError ? /* @__PURE__ */ jsx7("div", { className: "fmm-banner-danger", children: renameError }) : null
+      ] }),
+      /* @__PURE__ */ jsxs7(DialogFooter5, { children: [
+        /* @__PURE__ */ jsx7(Button7, { disabled: renaming, onClick: () => setRenameTarget(null), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx7(
+          Button7,
+          {
+            disabled: !renameTitle.trim() || renaming,
+            onClick: () => void handleConfirmRenameProfile(),
+            type: "button",
+            children: renaming ? "Renaming\u2026" : "Rename Profile"
+          }
+        )
+      ] })
     ] }) }),
     /* @__PURE__ */ jsx7(
       ConfirmDialog,
