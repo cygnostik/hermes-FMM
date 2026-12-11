@@ -664,6 +664,85 @@ class TestAdversarialRegressions(unittest.TestCase):
 """
         )
 
+    def test_ts_quick_inspect_skips_slow_probes_and_rescues_timeout_via_cli(self) -> None:
+        """quick: true must load model_map routing using only config.get without calling model.options, and rescue config.get failure via cli.exec."""
+        _run_ts_probe(
+            """
+  const target: any = {
+    key: 'local::default',
+    connectionId: 'local',
+    connectionLabel: 'This device',
+    connectionKind: 'local',
+    profile: 'default',
+    targetProfile: 'default',
+    handle: '@default',
+    reachable: true,
+    route: { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' }
+  }
+
+  // 1. Happy path: quick mode must NOT invoke slow model.options / runtime.describe / cli.exec
+  const called: string[] = []
+  host.requestProfile = async (_r: any, method: string, params: any) => {
+    called.push(method)
+    if (method === 'config.get' && params?.key === 'full') {
+      return {
+        config: {
+          delegation: {
+            backend: 'model_map',
+            backends: {
+              model_map: {
+                default: 'Sol',
+                options: [
+                  { name: 'Sol', description: 'Primary route', provider: 'openai-codex', model: 'gpt-6.1-sol' },
+                  { name: 'Security', description: 'Security route', provider: 'nous', model: 'moonshotai/kimi-k3' }
+                ]
+              }
+            }
+          },
+          auxiliary: { vision: { provider: 'openai-codex', model: 'gpt-6.1-terra-900k' } },
+          fallback_providers: [{ provider: 'openai-codex', model: 'gpt-6.2-sol' }]
+        }
+      }
+    }
+    if (method === 'config.get' && params?.key === 'mtime') return { mtime: 99 }
+    throw new Error(`Unexpected slow method in quick mode: ${method}`)
+  }
+
+  const fastInsp = await inspectTarget(target, { foreground: true, quick: true })
+  assert.equal(fastInsp.ok, true)
+  assert.equal(fastInsp.normalizedDelegation.backend, 'model_map')
+  assert.equal(fastInsp.normalizedDelegation.backends?.model_map?.options.length, 2)
+  assert.equal(called.includes('model.options'), false)
+  assert.equal(called.includes('cli.exec'), false)
+
+  // 2. Rescue path: if config.get(full) throws/times out, quick mode rescues via throttled cli.exec
+  host.requestProfile = async (_r: any, method: string, params: any) => {
+    if (method === 'config.get' && params?.key === 'full') throw new Error('Timed out')
+    if (method === 'config.get' && params?.key === 'mtime') return { mtime: 100 }
+    if (method === 'cli.exec') {
+      const section = params?.argv?.[4]
+      if (section === 'delegation') {
+        return {
+          code: 0,
+          blocked: false,
+          output: JSON.stringify({
+            backend: 'model_map',
+            backends: { model_map: { default: 'Sol', options: [{ name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }] } }
+          })
+        }
+      }
+      return { code: 1, blocked: false, output: '' }
+    }
+    throw new Error('Method not found')
+  }
+
+  const rescued = await inspectTarget(target, { foreground: true, quick: true })
+  assert.equal(rescued.ok, true)
+  assert.equal(rescued.normalizedDelegation.backend, 'model_map')
+  assert.equal(rescued.normalizedDelegation.backends?.model_map?.options.length, 1)
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,6 +165,9 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const [sourcePlugins, setSourcePlugins] = useState<AgentPluginRow[]>([])
   const [liveSourceInspection, setLiveSourceInspection] = useState<TargetInspection | null>(null)
   const initialHydratedRef = useRef(false)
+  const loadSeqRef = useRef(0)
+  const dirtyRef = useRef(false)
+  dirtyRef.current = dirty
 
   // Save Profile dialog
   const [saveOpen, setSaveOpen] = useState(false)
@@ -204,7 +207,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         unreachableSources: targetsQuery.data?.unreachableSources ?? []
       }
     },
-    enabled: targets.length > 0,
+    enabled: pushOpen && targets.length > 0,
     staleTime: 20_000
   })
 
@@ -217,7 +220,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const snapshotsQuery = useQuery({
     queryKey: ['fmm-snapshots', targetKeysSig],
     queryFn: () => listAllSnapshots(ctx, targets),
-    enabled: railMode === 'history' || targets.length > 0
+    enabled: uiMode === 'advanced' && railMode === 'history' && targets.length > 0
   })
 
   const upsertInspections = useCallback(
@@ -241,14 +244,13 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
 
   const loadAgentIntoDisplay = useCallback(
     async (target: FleetTarget, notify = false) => {
+      const seq = ++loadSeqRef.current
       setSelectedAgentKey(target.key)
       setLoadingAgent(true)
       try {
-        const [insp, plugins] = await Promise.all([
-          inspectTarget(target, { foreground: true }),
-          fetchAgentPluginInventory(target.route)
-        ])
-        setSourcePlugins(plugins)
+        // Fast foreground config load (~25ms) — never blocked on slow provider/plugin probes
+        const insp = await inspectTarget(target, { foreground: true, quick: true })
+        if (seq !== loadSeqRef.current) return
         if (!insp.ok) {
           host.notifyError(insp.error || `Could not read settings from ${target.handle}`, 'Load Failed')
           return
@@ -262,8 +264,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           source_hint: target.handle,
           merge_mode: EXACT_SYNC_MERGE
         })
-        const cleaned = pruneDisabledPluginAuxSlots(captured, plugins)
-        setPack(cleaned)
+        setPack(captured)
         setDirty(false)
         if (notify) {
           host.notify({
@@ -272,10 +273,25 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
             message: `Loaded live model routing from ${title} (${target.handle})`
           })
         }
+
+        // Load plugin inventory in the background without blocking the UI
+        void fetchAgentPluginInventory(target.route)
+          .then(plugins => {
+            if (seq !== loadSeqRef.current) return
+            setSourcePlugins(plugins)
+            if (!dirtyRef.current && plugins.length > 0) {
+              setPack(prev => pruneDisabledPluginAuxSlots(prev, plugins))
+            }
+          })
+          .catch(() => {})
       } catch (err) {
-        host.notifyError(err, 'Could not load agent settings')
+        if (seq === loadSeqRef.current) {
+          host.notifyError(err, 'Could not load agent settings')
+        }
       } finally {
-        setLoadingAgent(false)
+        if (seq === loadSeqRef.current) {
+          setLoadingAgent(false)
+        }
       }
     },
     [upsertInspections]
@@ -977,6 +993,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         ctx={ctx}
         dirty={dirty}
         inspections={inspections}
+        loadingFleet={fleetQuery.isFetching}
         onInspectionsUpdated={upsertInspections}
         onOpenChange={open => pushDrawerAtom.set(open)}
         onPushCompleted={() => {

@@ -1639,29 +1639,32 @@ async function retainRouteSocket(route, options) {
   };
 }
 async function fetchCliJsonConfig(route, options) {
-  const sections = ["auxiliary", "delegation", "moa", "model", "fallback_providers", "providers"];
+  const sections = ["delegation", "auxiliary", "moa", "model", "fallback_providers", "providers"];
   const combined = {};
   let foundAny = false;
   const routeArg = resolveRouteArg(route);
-  await Promise.all(
-    sections.map(async (section) => {
+  let cursor = 0;
+  const workers = Array.from({ length: 2 }, async () => {
+    while (cursor < sections.length) {
+      const section = sections[cursor];
+      cursor += 1;
       try {
         const res = await host.requestProfile(
           routeArg,
           "cli.exec",
           { argv: ["-p", route.targetProfile, "config", "get", section, "--json"] },
-          15e3,
+          25e3,
           options
         );
         const text = typeof res?.output === "string" ? res.output : typeof res?.stdout === "string" ? res.stdout : "";
-        if (res?.blocked || res?.code !== 0 || !text) return;
+        if (res?.blocked || res?.code !== 0 || !text) continue;
         const raw = text.trim();
         const objStart = raw.indexOf("{");
         const arrStart = raw.indexOf("[");
         let start = -1;
         if (objStart >= 0 && arrStart >= 0) start = Math.min(objStart, arrStart);
         else start = Math.max(objStart, arrStart);
-        if (start < 0) return;
+        if (start < 0) continue;
         const parsed = JSON.parse(raw.slice(start));
         if (parsed !== null && parsed !== void 0) {
           combined[section] = parsed;
@@ -1669,8 +1672,9 @@ async function fetchCliJsonConfig(route, options) {
         }
       } catch {
       }
-    })
-  );
+    }
+  });
+  await Promise.all(workers);
   return foundAny ? combined : null;
 }
 function findPreferredTarget(targets, activeConnId, activeProfile) {
@@ -1681,7 +1685,7 @@ function findPreferredTarget(targets, activeConnId, activeProfile) {
   const pool = reachable.length > 0 ? reachable : targets;
   return pool.find((t) => t.connectionId === conn && t.targetProfile === prof) ?? pool.find((t) => t.connectionId === "local" && t.targetProfile === prof) ?? pool.find((t) => t.connectionId === "local" && t.targetProfile === "default") ?? pool.find((t) => t.connectionId === "local") ?? pool[0] ?? null;
 }
-async function inspectFleetTargetsBatched(targets, activeConnId, activeProfile, maxConcurrency = 4) {
+async function inspectFleetTargetsBatched(targets, activeConnId, activeProfile, maxConcurrency = 2) {
   if (targets.length === 0) return [];
   const preferred = findPreferredTarget(targets, activeConnId, activeProfile);
   const preferredKey = preferred?.key ?? "";
@@ -1812,9 +1816,24 @@ async function inspectTarget(target, opts) {
   const routeArg = resolveRouteArg(target.route);
   const fullTimeout = opts?.foreground ? 25e3 : 15e3;
   const optsTimeout = opts?.foreground ? 15e3 : 8e3;
+  const quick = Boolean(opts?.quick);
   const release = await retainRouteSocket(target.route, reqOpts);
   try {
-    const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = await Promise.all([
+    const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = quick ? await Promise.all([
+      host.requestProfile(
+        routeArg,
+        "config.get",
+        { key: "full" },
+        fullTimeout,
+        reqOpts
+      ).catch(() => null),
+      host.requestProfile(routeArg, "config.get", { key: "mtime" }, 1e4, reqOpts).catch(() => null),
+      Promise.resolve(null),
+      Promise.resolve(null),
+      Promise.resolve(
+        null
+      )
+    ]) : await Promise.all([
       host.requestProfile(
         routeArg,
         "config.get",
@@ -1874,9 +1893,33 @@ async function inspectTarget(target, opts) {
       }
       safeConfig = { ...safeConfig, ...stripSecrets(tierASections) };
     } else if (!("auxiliary" in safeConfig) && !("delegation" in safeConfig) && !("moa" in safeConfig)) {
-      const cliCfg = await fetchCliJsonConfig(target.route, reqOpts);
-      if (cliCfg) {
-        safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) };
+      if (quick) {
+        const candidate = await host.requestProfile(
+          routeArg,
+          "plugin.fleet-model-matrix.inspect_profile",
+          { profile: target.targetProfile },
+          8e3,
+          reqOpts
+        ).catch(() => null);
+        if (candidate?.ok && candidate.profile === target.targetProfile) {
+          tierAState = candidate;
+          if (typeof tierAState.mtime === "number") mtime = tierAState.mtime;
+          const tierASections = {};
+          for (const sec of ["auxiliary", "delegation", "moa", "model", "fallback_providers", "providers"]) {
+            if (tierAState[sec] !== void 0) {
+              tierASections[sec] = tierAState[sec];
+            }
+          }
+          safeConfig = { ...safeConfig, ...stripSecrets(tierASections) };
+        }
+      }
+      if (!tierAState && !("auxiliary" in safeConfig) && !("delegation" in safeConfig) && !("moa" in safeConfig)) {
+        const cliCfg = await fetchCliJsonConfig(target.route, reqOpts);
+        if (cliCfg) {
+          safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) };
+        } else if (fullRes === null) {
+          throw new Error(`Could not read config from ${target.handle} (gateway timed out and CLI fallback unavailable).`);
+        }
       }
     }
     const catalogProviders = (modelOptsRes?.providers ?? []).map((p) => ({
@@ -4934,6 +4977,7 @@ import {
   DialogHeader as DialogHeader4,
   DialogTitle as DialogTitle4,
   Input as Input5,
+  Loader,
   randomUuid as randomUuid2,
   ScrollArea,
   Select as Select5,
@@ -4961,6 +5005,7 @@ function PushDrawer({
   onOpenChange,
   pack,
   inspections,
+  loadingFleet = false,
   sourceAgentKey,
   sourceMainModel,
   sourceFallbacks,
@@ -5234,6 +5279,7 @@ function PushDrawer({
             /* @__PURE__ */ jsx6("span", { children: "Refresh Agents" })
           ] })
         ] }),
+        loadingFleet && inspections.length === 0 ? /* @__PURE__ */ jsx6("div", { className: "py-6", children: /* @__PURE__ */ jsx6(Loader, { label: "Scanning destination agents\u2026" }) }) : null,
         groupedByMachine.map((machine) => {
           const selectableInMachine = machine.items.filter((i) => i.ok);
           const selectedInMachine = selectableInMachine.filter((i) => decisions[i.target.key]?.selected);
@@ -5435,6 +5481,9 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const [sourcePlugins, setSourcePlugins] = useState7([]);
   const [liveSourceInspection, setLiveSourceInspection] = useState7(null);
   const initialHydratedRef = useRef2(false);
+  const loadSeqRef = useRef2(0);
+  const dirtyRef = useRef2(false);
+  dirtyRef.current = dirty;
   const [saveOpen, setSaveOpen] = useState7(false);
   const [saveTitle, setSaveTitle] = useState7("");
   const [saveDesc, setSaveDesc] = useState7("");
@@ -5466,7 +5515,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         unreachableSources: targetsQuery.data?.unreachableSources ?? []
       };
     },
-    enabled: targets.length > 0,
+    enabled: pushOpen && targets.length > 0,
     staleTime: 2e4
   });
   const inspections = fleetQuery.data?.inspections ?? [];
@@ -5477,7 +5526,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const snapshotsQuery = useQuery({
     queryKey: ["fmm-snapshots", targetKeysSig],
     queryFn: () => listAllSnapshots(ctx, targets),
-    enabled: railMode === "history" || targets.length > 0
+    enabled: uiMode === "advanced" && railMode === "history" && targets.length > 0
   });
   const upsertInspections = useCallback2(
     (freshList) => {
@@ -5495,14 +5544,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   );
   const loadAgentIntoDisplay = useCallback2(
     async (target, notify = false) => {
+      const seq = ++loadSeqRef.current;
       setSelectedAgentKey(target.key);
       setLoadingAgent(true);
       try {
-        const [insp, plugins] = await Promise.all([
-          inspectTarget(target, { foreground: true }),
-          fetchAgentPluginInventory(target.route)
-        ]);
-        setSourcePlugins(plugins);
+        const insp = await inspectTarget(target, { foreground: true, quick: true });
+        if (seq !== loadSeqRef.current) return;
         if (!insp.ok) {
           host2.notifyError(insp.error || `Could not read settings from ${target.handle}`, "Load Failed");
           return;
@@ -5516,8 +5563,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           source_hint: target.handle,
           merge_mode: EXACT_SYNC_MERGE
         });
-        const cleaned = pruneDisabledPluginAuxSlots(captured, plugins);
-        setPack(cleaned);
+        setPack(captured);
         setDirty(false);
         if (notify) {
           host2.notify({
@@ -5526,10 +5572,22 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             message: `Loaded live model routing from ${title} (${target.handle})`
           });
         }
+        void fetchAgentPluginInventory(target.route).then((plugins) => {
+          if (seq !== loadSeqRef.current) return;
+          setSourcePlugins(plugins);
+          if (!dirtyRef.current && plugins.length > 0) {
+            setPack((prev) => pruneDisabledPluginAuxSlots(prev, plugins));
+          }
+        }).catch(() => {
+        });
       } catch (err) {
-        host2.notifyError(err, "Could not load agent settings");
+        if (seq === loadSeqRef.current) {
+          host2.notifyError(err, "Could not load agent settings");
+        }
       } finally {
-        setLoadingAgent(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingAgent(false);
+        }
       }
     },
     [upsertInspections]
@@ -6151,6 +6209,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         ctx,
         dirty,
         inspections,
+        loadingFleet: fleetQuery.isFetching,
         onInspectionsUpdated: upsertInspections,
         onOpenChange: (open) => pushDrawerAtom.set(open),
         onPushCompleted: () => {

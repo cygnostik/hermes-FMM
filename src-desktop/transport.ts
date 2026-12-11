@@ -99,13 +99,17 @@ async function fetchCliJsonConfig(
   route: PluginProfileRoute,
   options?: { spawnPriority?: 'background' | 'foreground' }
 ): Promise<Record<string, unknown> | null> {
-  const sections = ['auxiliary', 'delegation', 'moa', 'model', 'fallback_providers', 'providers'] as const
+  const sections = ['delegation', 'auxiliary', 'moa', 'model', 'fallback_providers', 'providers'] as const
   const combined: Record<string, unknown> = {}
   let foundAny = false
   const routeArg = resolveRouteArg(route)
 
-  await Promise.all(
-    sections.map(async section => {
+  // Throttle CLI spawns to max 2 concurrent so we never saturate the gateway RPC worker pool
+  let cursor = 0
+  const workers = Array.from({ length: 2 }, async () => {
+    while (cursor < sections.length) {
+      const section = sections[cursor]
+      cursor += 1
       try {
         const res = await host.requestProfile<{
           code?: number
@@ -116,18 +120,18 @@ async function fetchCliJsonConfig(
           routeArg,
           'cli.exec',
           { argv: ['-p', route.targetProfile, 'config', 'get', section, '--json'] },
-          15_000,
+          25_000,
           options
         )
         const text = typeof res?.output === 'string' ? res.output : typeof res?.stdout === 'string' ? res.stdout : ''
-        if (res?.blocked || res?.code !== 0 || !text) return
+        if (res?.blocked || res?.code !== 0 || !text) continue
         const raw = text.trim()
         const objStart = raw.indexOf('{')
         const arrStart = raw.indexOf('[')
         let start = -1
         if (objStart >= 0 && arrStart >= 0) start = Math.min(objStart, arrStart)
         else start = Math.max(objStart, arrStart)
-        if (start < 0) return
+        if (start < 0) continue
         const parsed = JSON.parse(raw.slice(start))
         if (parsed !== null && parsed !== undefined) {
           combined[section] = parsed
@@ -136,8 +140,9 @@ async function fetchCliJsonConfig(
       } catch {
         // Section may be unset or CLI unavailable
       }
-    })
-  )
+    }
+  })
+  await Promise.all(workers)
 
   return foundAny ? combined : null
 }
@@ -167,7 +172,7 @@ export async function inspectFleetTargetsBatched(
   targets: FleetTarget[],
   activeConnId?: string | null,
   activeProfile?: string | null,
-  maxConcurrency = 4
+  maxConcurrency = 2
 ): Promise<TargetInspection[]> {
   if (targets.length === 0) return []
   const preferred = findPreferredTarget(targets, activeConnId, activeProfile)
@@ -304,7 +309,7 @@ export async function discoverFleetTargets(): Promise<{
 
 export async function inspectTarget(
   target: FleetTarget,
-  opts?: { foreground?: boolean }
+  opts?: { foreground?: boolean; quick?: boolean }
 ): Promise<TargetInspection> {
   if (!target.reachable) {
     return {
@@ -337,53 +342,79 @@ export async function inspectTarget(
   const routeArg = resolveRouteArg(target.route)
   const fullTimeout = opts?.foreground ? 25_000 : 15_000
   const optsTimeout = opts?.foreground ? 15_000 : 8_000
+  const quick = Boolean(opts?.quick)
 
   const release = await retainRouteSocket(target.route, reqOpts)
   try {
-    const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = await Promise.all([
-      host.requestProfile<{ config?: Record<string, unknown> }>(
-        routeArg,
-        'config.get',
-        { key: 'full' },
-        fullTimeout,
-        reqOpts
-      ),
-      host
-        .requestProfile<{ mtime?: number }>(routeArg, 'config.get', { key: 'mtime' }, 10_000, reqOpts)
-        .catch(() => null),
-      host
-        .requestProfile<ModelOptionsResult>(
-          routeArg,
-          'model.options',
-          { explicit_only: true },
-          optsTimeout,
-          reqOpts
-        )
-        .catch(() => null),
-      host
-        .requestProfile<{ capabilities?: string[]; plugins?: unknown }>(
-          routeArg,
-          'runtime.describe',
-          {},
-          5_000,
-          reqOpts
-        )
-        .catch(() => null),
-      host
-        .requestProfile<{
-          ok?: boolean
-          profile?: string
-          advanced_delegation_active?: boolean
-          supports_file_tooling?: boolean
-        }>(
-          routeArg,
-          'plugin.fleet-model-matrix.ping',
-          { profile: target.targetProfile },
-          5_000,
-          reqOpts
-        )
-        .catch(() => null)
-    ])
+    const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = quick
+      ? await Promise.all([
+          host
+            .requestProfile<{ config?: Record<string, unknown> }>(
+              routeArg,
+              'config.get',
+              { key: 'full' },
+              fullTimeout,
+              reqOpts
+            )
+            .catch(() => null),
+          host
+            .requestProfile<{ mtime?: number }>(routeArg, 'config.get', { key: 'mtime' }, 10_000, reqOpts)
+            .catch(() => null),
+          Promise.resolve(null as ModelOptionsResult | null),
+          Promise.resolve(null as { capabilities?: string[]; plugins?: unknown } | null),
+          Promise.resolve(
+            null as {
+              ok?: boolean
+              profile?: string
+              advanced_delegation_active?: boolean
+              supports_file_tooling?: boolean
+            } | null
+          )
+        ])
+      : await Promise.all([
+          host.requestProfile<{ config?: Record<string, unknown> }>(
+            routeArg,
+            'config.get',
+            { key: 'full' },
+            fullTimeout,
+            reqOpts
+          ),
+          host
+            .requestProfile<{ mtime?: number }>(routeArg, 'config.get', { key: 'mtime' }, 10_000, reqOpts)
+            .catch(() => null),
+          host
+            .requestProfile<ModelOptionsResult>(
+              routeArg,
+              'model.options',
+              { explicit_only: true },
+              optsTimeout,
+              reqOpts
+            )
+            .catch(() => null),
+          host
+            .requestProfile<{ capabilities?: string[]; plugins?: unknown }>(
+              routeArg,
+              'runtime.describe',
+              {},
+              5_000,
+              reqOpts
+            )
+            .catch(() => null),
+          host
+            .requestProfile<{
+              ok?: boolean
+              profile?: string
+              advanced_delegation_active?: boolean
+              supports_file_tooling?: boolean
+            }>(
+              routeArg,
+              'plugin.fleet-model-matrix.ping',
+              { profile: target.targetProfile },
+              5_000,
+              reqOpts
+            )
+            .catch(() => null)
+        ])
 
     const rawConfig = isPlainObject(fullRes?.config) ? fullRes.config : {}
     let mtime = typeof mtimeRes?.mtime === 'number' ? mtimeRes.mtime : 0
@@ -433,10 +464,36 @@ export async function inspectTarget(
       }
       safeConfig = { ...safeConfig, ...stripSecrets(tierASections) }
     } else if (!('auxiliary' in safeConfig) && !('delegation' in safeConfig) && !('moa' in safeConfig)) {
-      // Tier-B fallback: gateway config.get(full) omits auxiliary/delegation/moa; read masked cli config get <section> --json
-      const cliCfg = await fetchCliJsonConfig(target.route, reqOpts)
-      if (cliCfg) {
-        safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
+      // Fallback: if config.get(full) failed or omitted routing sections, try Tier-A inspect_profile (in quick mode) then CLI
+      if (quick) {
+        const candidate = await host
+          .requestProfile<TierAInspectResult>(
+            routeArg,
+            'plugin.fleet-model-matrix.inspect_profile',
+            { profile: target.targetProfile },
+            8_000,
+            reqOpts
+          )
+          .catch(() => null)
+        if (candidate?.ok && candidate.profile === target.targetProfile) {
+          tierAState = candidate
+          if (typeof tierAState.mtime === 'number') mtime = tierAState.mtime
+          const tierASections: Record<string, unknown> = {}
+          for (const sec of ['auxiliary', 'delegation', 'moa', 'model', 'fallback_providers', 'providers'] as const) {
+            if (tierAState[sec] !== undefined) {
+              tierASections[sec] = tierAState[sec]
+            }
+          }
+          safeConfig = { ...safeConfig, ...stripSecrets(tierASections) }
+        }
+      }
+      if (!tierAState && !('auxiliary' in safeConfig) && !('delegation' in safeConfig) && !('moa' in safeConfig)) {
+        const cliCfg = await fetchCliJsonConfig(target.route, reqOpts)
+        if (cliCfg) {
+          safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
+        } else if (fullRes === null) {
+          throw new Error(`Could not read config from ${target.handle} (gateway timed out and CLI fallback unavailable).`)
+        }
       }
     }
 

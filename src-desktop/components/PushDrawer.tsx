@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  Loader,
   type PluginContext,
   randomUuid,
   ScrollArea,
@@ -51,6 +52,7 @@ interface PushDrawerProps {
   onOpenChange: (open: boolean) => void
   pack: ModelMatrixPack
   inspections: TargetInspection[]
+  loadingFleet?: boolean
   sourceAgentKey?: string
   sourceMainModel?: Record<string, unknown>
   sourceFallbacks?: FallbackProviderEntry[]
@@ -77,6 +79,7 @@ export function PushDrawer({
   onOpenChange,
   pack,
   inspections,
+  loadingFleet = false,
   sourceAgentKey,
   sourceMainModel,
   sourceFallbacks,
@@ -432,6 +435,12 @@ export function PushDrawer({
                 <span>Refresh Agents</span>
               </Button>
             </div>
+
+            {loadingFleet && inspections.length === 0 ? (
+              <div className="py-6">
+                <Loader label="Scanning destination agents…" />
+              </div>
+            ) : null}
 
             {groupedByMachine.map(machine => {
               const selectableInMachine = machine.items.filter(i => i.ok)
