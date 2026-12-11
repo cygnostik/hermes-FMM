@@ -1,9 +1,9 @@
 // src-desktop/index.tsx
 import {
   atom,
-  Button as Button9,
-  Codicon as Codicon9,
-  host as host4,
+  Button as Button7,
+  Codicon as Codicon7,
+  host as host3,
   ListRow as ListRow5,
   PALETTE_AREA,
   queryClient,
@@ -13,19 +13,18 @@ import {
 
 // src-desktop/components/MatrixWorkspace.tsx
 import {
-  Badge as Badge8,
-  Button as Button8,
-  Codicon as Codicon8,
-  ConfirmDialog as ConfirmDialog2,
-  CopyButton as CopyButton2,
+  Badge as Badge6,
+  Button as Button6,
+  Codicon as Codicon6,
+  ConfirmDialog,
+  CopyButton,
   Dialog as Dialog5,
   DialogContent as DialogContent5,
   DialogDescription as DialogDescription5,
   DialogFooter as DialogFooter5,
   DialogHeader as DialogHeader5,
   DialogTitle as DialogTitle5,
-  ErrorState,
-  host as host3,
+  host as host2,
   Input as Input5,
   ListRow as ListRow4,
   PanelBody,
@@ -36,7 +35,7 @@ import {
   PanelListRow,
   PanelPill,
   PanelSectionLabel,
-  SegmentedControl as SegmentedControl3,
+  SegmentedControl as SegmentedControl4,
   Select as Select5,
   SelectContent as SelectContent5,
   SelectItem as SelectItem5,
@@ -47,13 +46,12 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
-  ToggleRow as ToggleRow4,
   usePluginI18n as usePluginI18n2,
   useQuery,
   useQueryClient,
   useValue
 } from "@hermes/plugin-sdk";
-import { useEffect as useEffect2, useMemo as useMemo3, useRef as useRef2, useState as useState8 } from "react";
+import { useCallback as useCallback2, useEffect as useEffect2, useMemo as useMemo4, useRef as useRef2, useState as useState6 } from "react";
 
 // src-desktop/pack-utils.ts
 var AUX_CATEGORIES = [
@@ -332,42 +330,62 @@ function resetAuxSlotToAuto(slotKey, current) {
   }
   return next;
 }
-function normalizeAuxiliary(raw) {
+function normalizeSingleAuxSlot(slotKey, rawSlot, includeDefaults) {
+  const base = includeDefaults ? defaultAuxSlot(slotKey) : {};
+  const merged = { ...base, ...stripSecrets(rawSlot) };
+  const prov = typeof merged.provider === "string" ? merged.provider.trim() : "";
+  merged.provider = !prov || prov.toLowerCase() === "auto" ? "auto" : prov;
+  if (merged.provider === "auto") {
+    merged.model = "";
+  } else if (typeof merged.model === "string") {
+    merged.model = merged.model.trim();
+  }
+  if (merged.reasoning_effort === false) {
+    merged.reasoning_effort = "none";
+  }
+  if (slotKey === "moa_reference" || slotKey === "moa_aggregator") {
+    delete merged.reasoning_effort;
+  }
+  return merged;
+}
+function normalizeAuxiliary(raw, opts) {
+  const includeDefaults = Boolean(opts?.includeBuiltinDefaults);
   const src = isPlainObject(raw) ? stripSecrets(raw) : {};
-  const retriesRaw = src.transient_retries;
-  const retries = typeof retriesRaw === "number" && Number.isFinite(retriesRaw) ? Math.max(0, Math.min(6, Math.trunc(retriesRaw))) : 2;
-  const out = {
-    transient_retries: retries,
-    free_only: Boolean(src.free_only ?? false),
-    openrouter_model: typeof src.openrouter_model === "string" ? src.openrouter_model : "",
-    stream_only_base_urls: Array.isArray(src.stream_only_base_urls) ? src.stream_only_base_urls.filter((x) => typeof x === "string") : []
-  };
-  for (const slot of BUILTIN_AUX_SLOTS) {
-    const rawSlot = isPlainObject(src[slot]) ? src[slot] : {};
-    const merged = { ...defaultAuxSlot(slot), ...rawSlot };
-    if (!merged.provider || String(merged.provider).trim() === "") {
-      merged.provider = "auto";
+  const out = {};
+  if (includeDefaults || "transient_retries" in src) {
+    const retriesRaw = src.transient_retries;
+    const retries = typeof retriesRaw === "number" && Number.isFinite(retriesRaw) ? Math.max(0, Math.min(6, Math.trunc(retriesRaw))) : 2;
+    if (includeDefaults || retries !== 2 || "transient_retries" in src) {
+      out.transient_retries = retries;
     }
-    if (merged.provider === "auto") {
-      merged.model = "";
+  }
+  if (includeDefaults || "free_only" in src && Boolean(src.free_only)) {
+    out.free_only = Boolean(src.free_only ?? false);
+  }
+  if (includeDefaults || typeof src.openrouter_model === "string" && src.openrouter_model.trim() !== "") {
+    out.openrouter_model = typeof src.openrouter_model === "string" ? src.openrouter_model.trim() : "";
+  }
+  if (includeDefaults || Array.isArray(src.stream_only_base_urls) && src.stream_only_base_urls.length > 0) {
+    out.stream_only_base_urls = Array.isArray(src.stream_only_base_urls) ? src.stream_only_base_urls.filter((x) => typeof x === "string") : [];
+  }
+  if (includeDefaults) {
+    for (const slot of BUILTIN_AUX_SLOTS) {
+      const rawSlot = isPlainObject(src[slot]) ? src[slot] : {};
+      out[slot] = normalizeSingleAuxSlot(slot, rawSlot, true);
     }
-    if (merged.reasoning_effort === false) {
-      merged.reasoning_effort = "none";
+  } else {
+    for (const slot of BUILTIN_AUX_SLOTS) {
+      if (isPlainObject(src[slot])) {
+        out[slot] = normalizeSingleAuxSlot(slot, src[slot], false);
+      }
     }
-    if (slot === "moa_reference" || slot === "moa_aggregator") {
-      delete merged.reasoning_effort;
-    }
-    out[slot] = merged;
   }
   for (const [key, val] of Object.entries(src)) {
     if (AUX_GLOBAL_KEYS.has(key) || RETIRED_AUX_SLOTS.has(key) || BUILTIN_AUX_SLOTS.includes(key)) {
       continue;
     }
     if (SLOT_KEY_RE.test(key) && isPlainObject(val)) {
-      const merged = { ...defaultAuxSlot(key), ...val };
-      if (!merged.provider) merged.provider = "auto";
-      if (merged.reasoning_effort === false) merged.reasoning_effort = "none";
-      out[key] = merged;
+      out[key] = normalizeSingleAuxSlot(key, val, false);
     }
   }
   return out;
@@ -522,7 +540,14 @@ function normalizeMoa(raw) {
         enabled: r.enabled !== false
       })) : [];
       const rawAgg = isPlainObject(v.aggregator) ? v.aggregator : {};
+      const extraPresetKeys = {};
+      for (const [ek, ev] of Object.entries(v)) {
+        if (ek !== "enabled" && ek !== "reference_models" && ek !== "aggregator" && ek !== "reference_temperature" && ek !== "aggregator_temperature" && ek !== "reference_timeout" && ek !== "degraded_reference_policy" && ek !== "fanout") {
+          extraPresetKeys[ek] = stripSecrets(ev);
+        }
+      }
       presets[k] = {
+        ...extraPresetKeys,
         enabled: v.enabled !== false,
         reference_models: refs,
         aggregator: {
@@ -653,7 +678,17 @@ function createBlankPack(name = "fleet-pack", title = "New Model Matrix Pack") {
   });
 }
 function capturePackFromConfig(config, opts) {
-  const scope = { ...defaultScope(), ...opts.scope };
+  const rawMoa = isPlainObject(config.moa) ? config.moa : {};
+  const hasMoaPresets = isPlainObject(rawMoa.presets) && Object.keys(rawMoa.presets).length > 0 || Array.isArray(rawMoa.reference_models) && rawMoa.reference_models.length > 0;
+  const scope = {
+    ...defaultScope(),
+    moa: hasMoaPresets,
+    ...opts.scope
+  };
+  const merge_mode = {
+    ...defaultMergeMode(),
+    ...opts.merge_mode
+  };
   return normalizePack({
     version: 1,
     name: opts.name,
@@ -661,7 +696,7 @@ function capturePackFromConfig(config, opts) {
     description: opts.description || `Captured from ${opts.source_hint || "live agent"}`,
     source_hint: opts.source_hint || "",
     scope,
-    merge_mode: defaultMergeMode(),
+    merge_mode,
     auxiliary: config.auxiliary,
     delegation: config.delegation,
     moa: config.moa,
@@ -700,7 +735,7 @@ function validatePack(pack) {
     });
   }
   if (pack.scope.auxiliary) {
-    if (typeof pack.auxiliary.transient_retries !== "number" || pack.auxiliary.transient_retries < 0 || pack.auxiliary.transient_retries > 6) {
+    if (pack.auxiliary.transient_retries !== void 0 && (typeof pack.auxiliary.transient_retries !== "number" || pack.auxiliary.transient_retries < 0 || pack.auxiliary.transient_retries > 6)) {
       issues.push({
         severity: "error",
         path: "auxiliary.transient_retries",
@@ -930,17 +965,154 @@ function computeTargetPackView(pack, opts) {
   }
   return { pack: cloned, effectiveScope };
 }
+function canonicalAuxSlotForDiff(slotKey, raw) {
+  if (!isPlainObject(raw)) return void 0;
+  const s = stripSecrets(raw);
+  const provRaw = typeof s.provider === "string" ? s.provider.trim() : "";
+  const prov = !provRaw || provRaw.toLowerCase() === "auto" ? "auto" : provRaw;
+  const out = { provider: prov };
+  const model = prov === "auto" ? "" : typeof s.model === "string" ? s.model.trim() : "";
+  if (model) out.model = model;
+  const baseUrl = prov === "auto" ? "" : typeof s.base_url === "string" ? s.base_url.trim() : "";
+  if (baseUrl) out.base_url = baseUrl;
+  if (typeof s.api_key === "string" && ENV_VAR_TEMPLATE_RE.test(s.api_key.trim())) {
+    out.api_key = s.api_key.trim();
+  }
+  if (slotKey !== "moa_reference" && slotKey !== "moa_aggregator") {
+    if (s.reasoning_effort === false) out.reasoning_effort = "none";
+    else if (typeof s.reasoning_effort === "string" && s.reasoning_effort.trim()) {
+      out.reasoning_effort = s.reasoning_effort.trim().toLowerCase();
+    }
+  }
+  if (slotKey !== "review") {
+    const defT = slotKey === "title_generation" ? 30 : 120;
+    if (typeof s.timeout === "number" && Number.isFinite(s.timeout) && s.timeout !== defT) {
+      out.timeout = s.timeout;
+    }
+  }
+  if (slotKey === "vision" && typeof s.download_timeout === "number" && s.download_timeout !== 30) {
+    out.download_timeout = s.download_timeout;
+  }
+  if (slotKey === "compression" && typeof s.no_progress_timeout === "number") {
+    out.no_progress_timeout = s.no_progress_timeout;
+  }
+  if (s.enabled === false) out.enabled = false;
+  if (slotKey === "title_generation") {
+    if (s.model_upgrade_enabled === false) out.model_upgrade_enabled = false;
+    if (s.prefer_fast_model === true) out.prefer_fast_model = true;
+    if (typeof s.language === "string" && s.language.trim()) out.language = s.language.trim();
+  }
+  if (slotKey === "review" && typeof s.api_mode === "string" && s.api_mode.trim()) {
+    out.api_mode = s.api_mode.trim();
+  }
+  if (typeof s.max_input_tokens === "number" && s.max_input_tokens > 0) {
+    out.max_input_tokens = s.max_input_tokens;
+  }
+  if (isPlainObject(s.extra_body) && Object.keys(s.extra_body).length > 0) {
+    out.extra_body = s.extra_body;
+  }
+  if (Array.isArray(s.fallback_chain) && s.fallback_chain.length > 0) {
+    out.fallback_chain = s.fallback_chain;
+  }
+  if (Object.keys(out).length === 1 && out.provider === "auto") {
+    return void 0;
+  }
+  return out;
+}
+function canonicalDelegationOptionForDiff(raw) {
+  if (!isPlainObject(raw)) return void 0;
+  const s = stripSecrets(raw);
+  const out = {};
+  const daybreak = Boolean(s.daybreak);
+  for (const [k, v] of Object.entries(s)) {
+    if (k === "api_key") {
+      if (typeof v === "string" && ENV_VAR_TEMPLATE_RE.test(v.trim())) out[k] = v.trim();
+      continue;
+    }
+    if (k === "daybreak") {
+      if (daybreak) out.daybreak = true;
+      continue;
+    }
+    if (k === "provider") {
+      let p = typeof v === "string" ? v.trim() : "";
+      if (daybreak) p = "openai-codex";
+      else if (p.toLowerCase() === "auto") p = "";
+      if (p) out.provider = p;
+      continue;
+    }
+    if (k === "base_url" || k === "api_mode" || k === "reasoning_effort" || k === "service_tier") {
+      if (k === "reasoning_effort" && v === false) out[k] = "none";
+      else if (typeof v === "string" && v.trim()) {
+        out[k] = k === "reasoning_effort" || k === "service_tier" ? v.trim().toLowerCase() : v.trim();
+      }
+      continue;
+    }
+    if (k === "fallback_providers") {
+      if (Array.isArray(v) && v.length > 0) out[k] = v;
+      continue;
+    }
+    if (v !== void 0 && v !== null) {
+      out[k] = typeof v === "string" && (k === "name" || k === "description" || k === "model") ? v.trim() : v;
+    }
+  }
+  return out;
+}
+function canonicalMoaSlotForDiff(raw, includeEnabled) {
+  const s = isPlainObject(raw) ? stripSecrets(raw) : {};
+  const out = {
+    provider: typeof s.provider === "string" ? s.provider.trim() : "",
+    model: typeof s.model === "string" ? s.model.trim() : ""
+  };
+  if (s.reasoning_effort === false) out.reasoning_effort = "none";
+  else if (typeof s.reasoning_effort === "string" && s.reasoning_effort.trim()) {
+    out.reasoning_effort = s.reasoning_effort.trim().toLowerCase();
+  }
+  if (includeEnabled) out.enabled = s.enabled !== false;
+  for (const [k, v] of Object.entries(s)) {
+    if (k === "provider" || k === "model" || k === "reasoning_effort" || k === "enabled" || k === "api_key") {
+      continue;
+    }
+    if (v !== void 0 && v !== null) out[k] = v;
+  }
+  return out;
+}
+function canonicalMoaPresetForDiff(raw) {
+  if (!isPlainObject(raw)) return void 0;
+  const s = stripSecrets(raw);
+  const refs = Array.isArray(s.reference_models) ? s.reference_models.filter(isPlainObject).map((r) => canonicalMoaSlotForDiff(r, true)) : [];
+  const agg = canonicalMoaSlotForDiff(s.aggregator, false);
+  const out = {
+    enabled: s.enabled !== false,
+    reference_models: refs,
+    aggregator: agg,
+    degraded_reference_policy: s.degraded_reference_policy === "silent" ? "silent" : "loud",
+    fanout: normalizeMoaFanout(s.fanout)
+  };
+  for (const k of ["reference_temperature", "aggregator_temperature", "reference_timeout"]) {
+    if (typeof s[k] === "number" && Number.isFinite(s[k])) {
+      out[k] = s[k];
+    }
+  }
+  for (const [k, v] of Object.entries(s)) {
+    if (!(k in out) && k !== "reference_temperature" && k !== "aggregator_temperature" && k !== "reference_timeout" && v !== void 0 && v !== null) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
   const added = [];
   const changed = [];
   const removed = [];
   let unchanged = 0;
   const compareSlot = (plane, path, before, after) => {
-    const bClean = redactDisplayValue(before);
-    const aClean = redactDisplayValue(after);
-    if (before === void 0 && after !== void 0) {
+    const bClean = before === void 0 ? void 0 : redactDisplayValue(before);
+    const aClean = after === void 0 ? void 0 : redactDisplayValue(after);
+    if (bClean === void 0 && aClean === void 0) {
+      unchanged += 1;
+    } else if (bClean === void 0 && aClean !== void 0) {
       added.push({ plane, path, kind: "added", before: void 0, after: aClean });
-    } else if (before !== void 0 && after === void 0) {
+    } else if (bClean !== void 0 && aClean === void 0) {
       removed.push({ plane, path, kind: "removed", before: bClean, after: void 0 });
     } else if (!stableEquals(bClean, aClean)) {
       changed.push({ plane, path, kind: "changed", before: bClean, after: aClean });
@@ -949,27 +1121,55 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
     }
   };
   if (effectiveScope.auxiliary) {
-    const curAux = normalizeAuxiliary(currentConfig.auxiliary);
-    for (const k of AUX_GLOBAL_KEYS) {
-      compareSlot("auxiliary", `auxiliary.${k}`, curAux[k], pack.auxiliary[k]);
+    const curAuxRaw = isPlainObject(currentConfig.auxiliary) ? currentConfig.auxiliary : {};
+    const packAuxRaw = isPlainObject(pack.auxiliary) ? pack.auxiliary : {};
+    const curRetries = typeof curAuxRaw.transient_retries === "number" ? curAuxRaw.transient_retries : 2;
+    const packRetries = typeof packAuxRaw.transient_retries === "number" ? packAuxRaw.transient_retries : 2;
+    if (pack.merge_mode.auxiliary === "replace" || "transient_retries" in packAuxRaw) {
+      compareSlot("auxiliary", "auxiliary.transient_retries", curRetries, packRetries);
+    }
+    const curFree = Boolean(curAuxRaw.free_only);
+    const packFree = Boolean(packAuxRaw.free_only);
+    if (pack.merge_mode.auxiliary === "replace" || "free_only" in packAuxRaw) {
+      compareSlot("auxiliary", "auxiliary.free_only", curFree, packFree);
+    }
+    const curOr = typeof curAuxRaw.openrouter_model === "string" ? curAuxRaw.openrouter_model.trim() : "";
+    const packOr = typeof packAuxRaw.openrouter_model === "string" ? packAuxRaw.openrouter_model.trim() : "";
+    if (pack.merge_mode.auxiliary === "replace" || "openrouter_model" in packAuxRaw) {
+      compareSlot("auxiliary", "auxiliary.openrouter_model", curOr, packOr);
+    }
+    const curUrls = Array.isArray(curAuxRaw.stream_only_base_urls) ? curAuxRaw.stream_only_base_urls : [];
+    const packUrls = Array.isArray(packAuxRaw.stream_only_base_urls) ? packAuxRaw.stream_only_base_urls : [];
+    if (pack.merge_mode.auxiliary === "replace" || "stream_only_base_urls" in packAuxRaw) {
+      compareSlot("auxiliary", "auxiliary.stream_only_base_urls", curUrls, packUrls);
     }
     const allSlots = /* @__PURE__ */ new Set([
-      ...Object.keys(curAux).filter((k) => !AUX_GLOBAL_KEYS.has(k) && isPlainObject(curAux[k])),
-      ...Object.keys(pack.auxiliary).filter((k) => !AUX_GLOBAL_KEYS.has(k) && isPlainObject(pack.auxiliary[k]))
+      ...Object.keys(curAuxRaw).filter(
+        (k) => !AUX_GLOBAL_KEYS.has(k) && !RETIRED_AUX_SLOTS.has(k) && isPlainObject(curAuxRaw[k])
+      ),
+      ...Object.keys(packAuxRaw).filter(
+        (k) => !AUX_GLOBAL_KEYS.has(k) && !RETIRED_AUX_SLOTS.has(k) && isPlainObject(packAuxRaw[k])
+      )
     ]);
     for (const slot of allSlots) {
-      const bSlot = isPlainObject(curAux[slot]) ? stripSecrets(curAux[slot]) : void 0;
-      const aSlot = isPlainObject(pack.auxiliary[slot]) ? stripSecrets(pack.auxiliary[slot]) : void 0;
-      if (pack.merge_mode.auxiliary === "patch" && aSlot === void 0) {
+      const bCanon = canonicalAuxSlotForDiff(slot, curAuxRaw[slot]);
+      const aCanon = canonicalAuxSlotForDiff(slot, packAuxRaw[slot]);
+      if (pack.merge_mode.auxiliary === "patch" && !(slot in packAuxRaw)) {
         unchanged += 1;
         continue;
       }
-      const bSummary = bSlot ? { provider: bSlot.provider, model: bSlot.model, reasoning_effort: bSlot.reasoning_effort ?? "" } : void 0;
-      const aSummary = aSlot ? { provider: aSlot.provider, model: aSlot.model, reasoning_effort: aSlot.reasoning_effort ?? "" } : void 0;
-      if (!stableEquals(bSummary, aSummary) || !stableEquals(bSlot, aSlot)) {
-        compareSlot("auxiliary", `auxiliary.${slot}`, bSlot, aSlot);
-      } else {
+      if (bCanon === void 0 && aCanon === void 0) {
         unchanged += 1;
+      } else if (bCanon !== void 0 && aCanon === void 0) {
+        changed.push({
+          plane: "auxiliary",
+          path: `auxiliary.${slot}`,
+          kind: "changed",
+          before: bCanon,
+          after: { provider: "auto" }
+        });
+      } else {
+        compareSlot("auxiliary", `auxiliary.${slot}`, bCanon, aCanon);
       }
     }
   }
@@ -977,16 +1177,44 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
     const curDel = normalizeDelegation(currentConfig.delegation);
     compareSlot("delegation", "delegation.backend", curDel.backend, pack.delegation.backend);
     if (pack.delegation.backend === "default" || curDel.backend === "default") {
-      compareSlot("delegation", "delegation.provider", curDel.provider ?? "", pack.delegation.provider ?? "");
-      compareSlot("delegation", "delegation.model", curDel.model ?? "", pack.delegation.model ?? "");
+      compareSlot("delegation", "delegation.provider", curDel.provider || void 0, pack.delegation.provider || void 0);
+      compareSlot("delegation", "delegation.model", curDel.model || void 0, pack.delegation.model || void 0);
+    }
+    for (const boundKey of [
+      "max_concurrent_children",
+      "max_iterations",
+      "max_spawn_depth",
+      "child_timeout_seconds",
+      "max_summary_chars",
+      "inherit_mcp_toolsets"
+    ]) {
+      const bVal = curDel[boundKey];
+      const aVal = pack.delegation[boundKey];
+      if (aVal !== void 0 || pack.merge_mode.delegation === "replace" && bVal !== void 0) {
+        compareSlot("delegation", `delegation.${boundKey}`, bVal, aVal);
+      }
     }
     const curMM = curDel.backends?.model_map;
     const packMM = pack.delegation.backends?.model_map;
     if (packMM) {
-      compareSlot("delegation", "delegation.backends.model_map.default", curMM?.default ?? "", packMM.default);
-      compareSlot("delegation", "delegation.backends.model_map.active_preset", curMM?.active_preset ?? "", packMM.active_preset);
-      const curByName = new Map((curMM?.options ?? []).map((o) => [o.name, o]));
-      const packByName = new Map(packMM.options.map((o) => [o.name, o]));
+      compareSlot(
+        "delegation",
+        "delegation.backends.model_map.default",
+        curMM?.default || void 0,
+        packMM.default || void 0
+      );
+      compareSlot(
+        "delegation",
+        "delegation.backends.model_map.active_preset",
+        curMM?.active_preset || void 0,
+        packMM.active_preset || void 0
+      );
+      const curByName = new Map(
+        (curMM?.options ?? []).map((o) => [o.name, canonicalDelegationOptionForDiff(o)])
+      );
+      const packByName = new Map(
+        packMM.options.map((o) => [o.name, canonicalDelegationOptionForDiff(o)])
+      );
       for (const [name, opt] of packByName) {
         const prev = curByName.get(name);
         compareSlot("delegation", `delegation.model_map.options.${name}`, prev, opt);
@@ -998,36 +1226,64 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
           }
         }
       }
-      if (!stableEquals(curMM?.presets ?? [], packMM.presets)) {
-        compareSlot("delegation", "delegation.model_map.presets", curMM?.presets ?? [], packMM.presets);
+      const curPresets = (curMM?.presets ?? []).map((p) => ({
+        name: p.name,
+        default: p.default,
+        options: p.options.map((o) => canonicalDelegationOptionForDiff(o))
+      }));
+      const packPresets = packMM.presets.map((p) => ({
+        name: p.name,
+        default: p.default,
+        options: p.options.map((o) => canonicalDelegationOptionForDiff(o))
+      }));
+      if (!stableEquals(curPresets, packPresets)) {
+        compareSlot("delegation", "delegation.model_map.presets", curPresets, packPresets);
       }
     }
     const curPR = curDel.backends?.profile_routes;
     const packPR = pack.delegation.backends?.profile_routes;
-    if (packPR && !stableEquals(curPR, packPR)) {
-      compareSlot("delegation", "delegation.profile_routes", curPR, packPR);
+    const curHasPR = Boolean(curPR && (curPR.default || curPR.profiles.length > 0));
+    const packHasPR = Boolean(packPR && (packPR.default || packPR.profiles.length > 0));
+    if ((curHasPR || packHasPR) && !stableEquals(curPR, packPR)) {
+      compareSlot("delegation", "delegation.profile_routes", curHasPR ? curPR : void 0, packHasPR ? packPR : void 0);
     }
   }
   if (effectiveScope.moa) {
     const rawCurMoa = isPlainObject(currentConfig.moa) ? currentConfig.moa : {};
-    const curMoa = normalizeMoa(rawCurMoa);
-    compareSlot("moa", "moa.default_preset", curMoa.default_preset, pack.moa.default_preset);
-    compareSlot("moa", "moa.active_preset", curMoa.active_preset, pack.moa.active_preset);
-    compareSlot("moa", "moa.privacy_filter", curMoa.privacy_filter, pack.moa.privacy_filter);
-    const rawPresets = isPlainObject(rawCurMoa.presets) ? rawCurMoa.presets : curMoa.presets;
+    const curHasPresets = isPlainObject(rawCurMoa.presets) && Object.keys(rawCurMoa.presets).length > 0;
+    const curMoa = curHasPresets ? normalizeMoa(rawCurMoa) : null;
+    compareSlot("moa", "moa.default_preset", curMoa?.default_preset || void 0, pack.moa.default_preset || void 0);
+    compareSlot("moa", "moa.active_preset", curMoa?.active_preset || void 0, pack.moa.active_preset || void 0);
+    compareSlot("moa", "moa.privacy_filter", curMoa?.privacy_filter || void 0, pack.moa.privacy_filter || void 0);
+    const curPresetsMap = curMoa ? curMoa.presets : {};
     for (const [name, preset] of Object.entries(pack.moa.presets)) {
-      compareSlot("moa", `moa.presets.${name}`, rawPresets[name], preset);
+      compareSlot(
+        "moa",
+        `moa.presets.${name}`,
+        canonicalMoaPresetForDiff(curPresetsMap[name]),
+        canonicalMoaPresetForDiff(preset)
+      );
     }
     if (pack.merge_mode.moa === "replace") {
-      for (const name of Object.keys(rawPresets)) {
+      for (const name of Object.keys(curPresetsMap)) {
         if (!(name in pack.moa.presets)) {
-          compareSlot("moa", `moa.presets.${name}`, rawPresets[name], void 0);
+          compareSlot("moa", `moa.presets.${name}`, canonicalMoaPresetForDiff(curPresetsMap[name]), void 0);
         }
       }
     }
   }
   if (effectiveScope.model && pack.model) {
-    compareSlot("model", "model", stripSecrets(currentConfig.model), stripSecrets(pack.model));
+    const cleanModel = (raw) => {
+      if (!isPlainObject(raw)) return void 0;
+      const s = stripSecrets(raw);
+      const out = {};
+      for (const [k, v] of Object.entries(s)) {
+        if (k === "api_key" && !(typeof v === "string" && ENV_VAR_TEMPLATE_RE.test(v.trim()))) continue;
+        if (v !== void 0 && v !== null && v !== "") out[k] = v;
+      }
+      return Object.keys(out).length > 0 ? out : void 0;
+    };
+    compareSlot("model", "model", cleanModel(currentConfig.model), cleanModel(pack.model));
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
     compareSlot("fallback_providers", "fallback_providers", stripSecrets(currentConfig.fallback_providers), stripSecrets(pack.fallback_providers));
@@ -1553,7 +1809,7 @@ async function inspectTarget(target, opts) {
     let safeConfig = stripSecrets(rawConfig);
     let tierAState = null;
     const hasPluginRpc = Boolean(
-      pingRes?.ok && (!pingRes.profile || pingRes.profile === target.targetProfile)
+      pingRes?.ok && pingRes.profile === target.targetProfile
     );
     if (hasPluginRpc) {
       const candidate = await host.requestProfile(
@@ -1563,7 +1819,7 @@ async function inspectTarget(target, opts) {
         1e4,
         reqOpts
       ).catch(() => null);
-      if (candidate?.ok && (!candidate.profile || candidate.profile === target.targetProfile)) {
+      if (candidate?.ok && candidate.profile === target.targetProfile) {
         tierAState = candidate;
       }
     }
@@ -1618,7 +1874,7 @@ async function inspectTarget(target, opts) {
       catalogProviders,
       advancedDelegationActive,
       availableProfilesOnMachine: [],
-      managedError: tierAState?.managed ?? null,
+      managedError: typeof tierAState?.managed === "string" && tierAState.managed ? tierAState.managed : tierAState?.managed === true ? "Configuration is managed by system policy." : null,
       lockedSections: Array.isArray(tierAState?.locked_sections) ? tierAState.locked_sections : [],
       preflightIssues: []
     };
@@ -1651,12 +1907,197 @@ async function inspectTarget(target, opts) {
     release();
   }
 }
-function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision) {
+async function fetchAgentPluginInventory(route) {
+  const routeArg = resolveRouteArg(route);
+  try {
+    const res = await host.requestProfile(
+      routeArg,
+      "plugins.manage",
+      { action: "list" },
+      12e3
+    );
+    if (Array.isArray(res?.plugins)) {
+      return res.plugins;
+    }
+  } catch {
+  }
+  try {
+    const res = await host.requestProfile(
+      routeArg,
+      "cli.exec",
+      { argv: ["-p", route.targetProfile, "plugins", "list", "--json"] },
+      15e3
+    );
+    const text = typeof res?.output === "string" ? res.output : typeof res?.stdout === "string" ? res.stdout : "";
+    if (res?.blocked || res?.code !== 0 || !text) return [];
+    const raw = text.trim();
+    const arrStart = raw.indexOf("[");
+    const objStart = raw.indexOf("{");
+    const start = arrStart >= 0 && objStart >= 0 ? Math.min(arrStart, objStart) : Math.max(arrStart, objStart);
+    if (start < 0) return [];
+    const parsed = JSON.parse(raw.slice(start));
+    if (Array.isArray(parsed)) return parsed;
+    if (isPlainObject(parsed) && Array.isArray(parsed.plugins)) return parsed.plugins;
+  } catch {
+  }
+  return [];
+}
+function inferPluginNameFromAuxSlot(slotKey) {
+  const lower = slotKey.toLowerCase();
+  if (lower.startsWith("hermes_switchyard_")) return "hermes-switchyard";
+  if (lower.startsWith("alchemy_task_")) return "alchemy-task";
+  if (lower.startsWith("hermes_mini_")) return "hermes-mini";
+  const parts = lower.split("_").filter(Boolean);
+  if (parts.length >= 3 && (parts[0] === "hermes" || parts[1] === "task")) {
+    return `${parts[0]}-${parts[1]}`;
+  }
+  return null;
+}
+function detectRequiredPluginsForPack(pack, effectiveScope, sourcePlugins = []) {
+  const found = /* @__PURE__ */ new Map();
+  const byName = /* @__PURE__ */ new Map();
+  for (const row of sourcePlugins) {
+    if (row.name) byName.set(row.name, row);
+    if (row.key) byName.set(row.key, row);
+  }
+  const addSpec = (name, reason, row) => {
+    if (!name || found.has(name)) return;
+    found.set(name, {
+      name,
+      key: row?.key,
+      catalogName: row?.catalog_name || name,
+      repo: row?.repo,
+      sha: row?.installed_sha || row?.pinned_sha,
+      reason
+    });
+  };
+  if (effectiveScope.delegation && (pack.delegation.backend === "model_map" || pack.delegation.backend === "profile_routes")) {
+    const advRow = byName.get("advanced-delegation");
+    addSpec("advanced-delegation", `Delegation (${pack.delegation.backend})`, advRow);
+  }
+  if (effectiveScope.auxiliary) {
+    const sortedPlugins = [...sourcePlugins].filter((p) => typeof p.name === "string" && p.name.length > 0).sort((a, b) => b.name.length - a.name.length);
+    for (const slotKey of getAuxPluginSlots(pack.auxiliary)) {
+      const slot = pack.auxiliary[slotKey];
+      if (!isPlainObject(slot)) continue;
+      const prov = typeof slot.provider === "string" ? slot.provider.trim().toLowerCase() : "";
+      if (!prov || prov === "auto") continue;
+      const lowerKey = slotKey.toLowerCase();
+      const matched = sortedPlugins.find((p) => {
+        const norm = p.name.toLowerCase().replace(/-/g, "_");
+        return lowerKey === norm || lowerKey.startsWith(`${norm}_`);
+      });
+      if (matched) {
+        if (matched.status === "disabled") continue;
+        addSpec(matched.name, `Auxiliary (${slotKey})`, matched);
+      } else {
+        const inferred = inferPluginNameFromAuxSlot(slotKey);
+        if (inferred) {
+          const inferredRow = byName.get(inferred);
+          if (inferredRow?.status === "disabled") continue;
+          addSpec(inferred, `Auxiliary (${slotKey})`, inferredRow);
+        }
+      }
+    }
+  }
+  const usedProviders = collectPackProviders(pack, effectiveScope);
+  for (const prov of usedProviders) {
+    const row = byName.get(prov);
+    if (row && row.status !== "disabled") {
+      addSpec(row.name, `Provider (${prov})`, row);
+    }
+  }
+  return [...found.values()];
+}
+async function ensureRequiredPluginsOnTarget(route, required) {
+  if (required.length === 0) return [];
+  const routeArg = resolveRouteArg(route);
+  const destPlugins = await fetchAgentPluginInventory(route);
+  const activated = [];
+  for (const req of required) {
+    const existing = destPlugins.find(
+      (p) => p.name === req.name || req.key && p.key === req.key || p.catalog_name === req.name
+    );
+    if (existing && (existing.status === "enabled" || existing.status === "active")) {
+      continue;
+    }
+    if (existing) {
+      let enabledOk = false;
+      try {
+        const res = await host.requestProfile(
+          routeArg,
+          "plugins.manage",
+          { action: "toggle", key: existing.key || existing.name, enable: true },
+          2e4,
+          { spawnPriority: "foreground" }
+        );
+        enabledOk = res?.ok !== false;
+      } catch {
+        enabledOk = false;
+      }
+      if (!enabledOk) {
+        const cliRes = await host.requestProfile(
+          routeArg,
+          "cli.exec",
+          { argv: ["-p", route.targetProfile, "plugins", "enable", "--no-allow-tool-override", req.name] },
+          2e4,
+          { spawnPriority: "foreground" }
+        );
+        if (cliRes?.blocked || cliRes?.code !== 0) {
+          throw new Error(`Could not enable plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`);
+        }
+      }
+      activated.push(req.name);
+    } else {
+      let installedOk = false;
+      try {
+        const installParams = {
+          action: "install",
+          enable: true,
+          ...req.catalogName ? { catalog_name: req.catalogName } : { identifier: req.repo || req.name }
+        };
+        if (req.sha && !req.catalogName) {
+          installParams.ref = req.sha;
+        }
+        const res = await host.requestProfile(
+          routeArg,
+          "plugins.manage",
+          installParams,
+          6e4,
+          { spawnPriority: "foreground" }
+        );
+        installedOk = res?.ok !== false;
+      } catch {
+        installedOk = false;
+      }
+      if (!installedOk) {
+        const ident = req.catalogName || req.repo || req.name;
+        const cliRes = await host.requestProfile(
+          routeArg,
+          "cli.exec",
+          { argv: ["-p", route.targetProfile, "plugins", "install", "--yes-deps", "--enable", ident] },
+          6e4,
+          { spawnPriority: "foreground" }
+        );
+        if (cliRes?.blocked || cliRes?.code !== 0) {
+          throw new Error(`Could not install plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`);
+        }
+      }
+      activated.push(req.name);
+    }
+  }
+  return activated;
+}
+function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision, opts) {
   if (!inspection.ok) {
     return inspection.preflightIssues;
   }
   const issues = [];
   const { pack: effectivePack, effectiveScope } = computeTargetPackView(pack, decision);
+  const autoEnable = opts?.autoEnablePlugins !== false;
+  const autoPluginNames = new Set(
+    autoEnable ? detectRequiredPluginsForPack(effectivePack, effectiveScope, opts?.sourcePlugins ?? []).map((p) => p.name) : []
+  );
   if (inspection.managedError) {
     issues.push({
       severity: "error",
@@ -1678,6 +2119,7 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
   const usedProviders = collectPackProviders(effectivePack, effectiveScope);
   if (inspection.catalogProviders.length > 0) {
     for (const providerId of usedProviders) {
+      if (autoPluginNames.has(providerId)) continue;
       const match = inspection.catalogProviders.find((cp) => catalogProviderMatches(cp, providerId));
       if (!match || match.configured === false) {
         issues.push({
@@ -1689,7 +2131,7 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
       }
     }
   }
-  if (effectiveScope.delegation && (effectivePack.delegation.backend === "model_map" || effectivePack.delegation.backend === "profile_routes") && !inspection.advancedDelegationActive) {
+  if (!autoEnable && effectiveScope.delegation && (effectivePack.delegation.backend === "model_map" || effectivePack.delegation.backend === "profile_routes") && !inspection.advancedDelegationActive) {
     issues.push({
       severity: "warning",
       code: "missing_advanced_delegation",
@@ -1927,144 +2369,156 @@ function loadTargetGroups(ctx) {
 function saveTargetGroups(ctx, groups) {
   ctx.storage.set(TARGET_GROUPS_STORAGE_KEY, groups);
 }
-function getStoredActivePackName(ctx) {
-  return ctx.storage.get(ACTIVE_PACK_STORAGE_KEY, "");
-}
 function setStoredActivePackName(ctx, name) {
   ctx.storage.set(ACTIVE_PACK_STORAGE_KEY, name);
 }
-function buildTierBCommands(targetProfile, pack, effectiveScope, rawBefore) {
-  const commands = [];
-  const pushCmd = (key, value, force = false) => {
-    commands.push({ key, value, force });
-  };
-  if (effectiveScope.auxiliary) {
-    for (const gk of AUX_GLOBAL_KEYS) {
-      pushCmd(`auxiliary.${gk}`, pack.auxiliary[gk]);
+function preserveApiKey(incoming, existing) {
+  if (!isPlainObject(existing)) return;
+  const existingKey = existing.api_key;
+  if (typeof existingKey !== "string" || !existingKey) return;
+  const incKey = incoming.api_key;
+  if (incKey === void 0 || incKey === null || incKey === "") {
+    incoming.api_key = existingKey;
+  }
+}
+function preserveFallbackChainKeys(incoming, existing) {
+  if (!Array.isArray(existing)) return;
+  const keyByPair = /* @__PURE__ */ new Map();
+  for (const item of existing) {
+    if (isPlainObject(item) && typeof item.api_key === "string" && item.api_key) {
+      const pair = `${String(item.provider ?? "").trim()}::${String(item.model ?? "").trim()}`;
+      if (!keyByPair.has(pair)) keyByPair.set(pair, item.api_key);
     }
-    for (const [slotKey, slotVal] of Object.entries(pack.auxiliary)) {
-      if (AUX_GLOBAL_KEYS.has(slotKey) || !isPlainObject(slotVal)) continue;
-      const slot = slotVal;
-      const leafOrder = [
-        "provider",
-        "model",
-        "base_url",
-        "timeout",
-        "reasoning_effort",
-        "extra_body",
-        "fallback_chain",
-        "enabled",
-        "download_timeout",
-        "no_progress_timeout",
-        "prefer_fast_model",
-        "model_upgrade_enabled",
-        "language",
-        "api_mode",
-        "max_input_tokens"
-      ];
-      for (const leaf of leafOrder) {
-        if (leaf in slot && slot[leaf] !== void 0) {
-          pushCmd(`auxiliary.${slotKey}.${leaf}`, slot[leaf]);
-        }
+  }
+  for (const item of incoming) {
+    if (!isPlainObject(item)) continue;
+    const pair = `${String(item.provider ?? "").trim()}::${String(item.model ?? "").trim()}`;
+    const existingKey = keyByPair.get(pair);
+    if (existingKey && (!item.api_key || item.api_key === "")) {
+      item.api_key = existingKey;
+    } else if (!existingKey && item.api_key === "") {
+      delete item.api_key;
+    }
+  }
+}
+function buildTierBSectionCommands(pack, effectiveScope, rawBefore) {
+  const commands = [];
+  if (effectiveScope.auxiliary) {
+    const curAux = isPlainObject(rawBefore.auxiliary) ? deepClone(rawBefore.auxiliary) : {};
+    for (const retired of RETIRED_AUX_SLOTS) delete curAux[retired];
+    const packAux = deepClone(pack.auxiliary);
+    for (const retired of RETIRED_AUX_SLOTS) delete packAux[retired];
+    const nextAux = pack.merge_mode.auxiliary === "replace" ? {} : curAux;
+    for (const gk of AUX_GLOBAL_KEYS) {
+      if (gk in packAux && packAux[gk] !== void 0) {
+        nextAux[gk] = packAux[gk];
+      } else if (pack.merge_mode.auxiliary === "replace" && gk in curAux) {
+        nextAux[gk] = curAux[gk];
       }
     }
+    for (const [slotKey, slotVal] of Object.entries(packAux)) {
+      if (AUX_GLOBAL_KEYS.has(slotKey) || !isPlainObject(slotVal)) continue;
+      const existingSlot = isPlainObject(curAux[slotKey]) ? curAux[slotKey] : void 0;
+      const mergedSlot = pack.merge_mode.auxiliary === "patch" && existingSlot ? { ...deepClone(existingSlot) } : {};
+      for (const [k, v] of Object.entries(slotVal)) {
+        if (k === "api_key" && (v === "" || v === null || v === void 0)) continue;
+        if (v !== void 0) mergedSlot[k] = deepClone(v);
+      }
+      preserveApiKey(mergedSlot, existingSlot);
+      if (Array.isArray(mergedSlot.fallback_chain) && existingSlot) {
+        preserveFallbackChainKeys(mergedSlot.fallback_chain, existingSlot.fallback_chain);
+      }
+      if (mergedSlot.api_key === "") delete mergedSlot.api_key;
+      nextAux[slotKey] = mergedSlot;
+    }
+    commands.push({ key: "auxiliary", value: nextAux, force: true });
   }
   if (effectiveScope.delegation) {
-    const d = pack.delegation;
-    pushCmd("delegation.backend", d.backend);
-    if (d.model !== void 0) pushCmd("delegation.model", d.model);
-    if (d.provider !== void 0 && d.provider !== "auto") pushCmd("delegation.provider", d.provider);
-    if (d.base_url !== void 0) pushCmd("delegation.base_url", d.base_url);
-    if (d.api_mode !== void 0) pushCmd("delegation.api_mode", d.api_mode);
-    if (d.reasoning_effort !== void 0) pushCmd("delegation.reasoning_effort", d.reasoning_effort);
-    if (d.max_concurrent_children !== void 0) pushCmd("delegation.max_concurrent_children", d.max_concurrent_children);
-    if (d.max_iterations !== void 0) pushCmd("delegation.max_iterations", d.max_iterations);
-    if (d.max_spawn_depth !== void 0) pushCmd("delegation.max_spawn_depth", d.max_spawn_depth);
-    if (d.child_timeout_seconds !== void 0) pushCmd("delegation.child_timeout_seconds", d.child_timeout_seconds);
-    if (d.max_summary_chars !== void 0) pushCmd("delegation.max_summary_chars", d.max_summary_chars);
-    if (d.inherit_mcp_toolsets !== void 0) pushCmd("delegation.inherit_mcp_toolsets", d.inherit_mcp_toolsets);
-    if (d.fallback_providers !== void 0 && d.fallback_providers !== null) {
-      const beforeDel = isPlainObject(rawBefore.delegation) ? rawBefore.delegation : {};
-      const beforeFallbacks = Array.isArray(beforeDel.fallback_providers) ? beforeDel.fallback_providers : [];
-      const keyByRoute = /* @__PURE__ */ new Map();
-      for (const bf of beforeFallbacks) {
-        if (isPlainObject(bf) && typeof bf.api_key === "string" && bf.api_key) {
-          keyByRoute.set(`${String(bf.provider ?? "")}::${String(bf.model ?? "")}`, bf.api_key);
-        }
+    const curDel = isPlainObject(rawBefore.delegation) ? deepClone(rawBefore.delegation) : {};
+    const d = deepClone(pack.delegation);
+    const nextDel = { ...curDel };
+    for (const [k, v] of Object.entries(d)) {
+      if (k === "backends") continue;
+      if (k === "api_key" && (v === "" || v === null || v === void 0)) continue;
+      if (k === "provider" && v === "auto") {
+        nextDel.provider = "";
+        continue;
       }
-      const nextFallbacks = deepClone(stripSecrets(d.fallback_providers));
-      for (const fb of nextFallbacks) {
-        const existingKey = keyByRoute.get(`${String(fb.provider ?? "")}::${String(fb.model ?? "")}`);
-        if (existingKey && !fb.api_key) {
-          fb.api_key = existingKey;
-        } else if (!existingKey && !fb.api_key) {
-          delete fb.api_key;
-        }
-      }
-      pushCmd("delegation.fallback_providers", nextFallbacks);
+      if (v !== void 0) nextDel[k] = deepClone(v);
     }
-    if (d.backends?.model_map) {
-      const beforeMM = isPlainObject(rawBefore.delegation) && isPlainObject(rawBefore.delegation.backends) && isPlainObject(rawBefore.delegation.backends.model_map) ? rawBefore.delegation.backends.model_map : {};
-      const beforeOpts = Array.isArray(beforeMM.options) ? beforeMM.options : [];
-      const secretKeyByRoute = /* @__PURE__ */ new Map();
-      for (const bo of beforeOpts) {
-        if (isPlainObject(bo) && typeof bo.name === "string" && typeof bo.api_key === "string" && bo.api_key) {
-          secretKeyByRoute.set(bo.name, bo.api_key);
+    preserveApiKey(nextDel, curDel);
+    if (Array.isArray(nextDel.fallback_providers)) {
+      preserveFallbackChainKeys(nextDel.fallback_providers, curDel.fallback_providers);
+    }
+    const curBackends = isPlainObject(curDel.backends) ? deepClone(curDel.backends) : {};
+    const incBackends = isPlainObject(d.backends) ? d.backends : {};
+    if (isPlainObject(incBackends.model_map)) {
+      const curMM = isPlainObject(curBackends.model_map) ? curBackends.model_map : {};
+      const incMM = deepClone(incBackends.model_map);
+      const curOpts = Array.isArray(curMM.options) ? curMM.options : [];
+      const secretByRoute = /* @__PURE__ */ new Map();
+      for (const bo of curOpts) {
+        if (isPlainObject(bo) && typeof bo.name === "string") secretByRoute.set(bo.name, bo);
+      }
+      const incOpts = Array.isArray(incMM.options) ? incMM.options : [];
+      for (const opt of incOpts) {
+        if (!isPlainObject(opt)) continue;
+        const ex = typeof opt.name === "string" ? secretByRoute.get(opt.name) : void 0;
+        preserveApiKey(opt, ex);
+        if (opt.api_key === "") delete opt.api_key;
+        if (Array.isArray(opt.fallback_providers) && ex) {
+          preserveFallbackChainKeys(opt.fallback_providers, ex.fallback_providers);
         }
       }
-      const nextMM = deepClone(d.backends.model_map);
-      for (const opt of nextMM.options) {
-        if (PRESERVED_SECRET_FIELDS.has("api_key")) {
-          const existingKey = secretKeyByRoute.get(opt.name);
-          if (existingKey && !opt.api_key) {
-            opt.api_key = existingKey;
-          } else if (!existingKey) {
-            delete opt.api_key;
-          }
-        }
+      if (pack.merge_mode.delegation === "patch") {
+        const incNames = new Set(incOpts.filter(isPlainObject).map((o) => String(o.name ?? "")));
+        const kept = curOpts.filter((o) => isPlainObject(o) && !incNames.has(String(o.name ?? "")));
+        incMM.options = [...kept, ...incOpts];
       }
-      pushCmd("delegation.backends.model_map", nextMM);
+      curBackends.model_map = incMM;
     }
-    if (d.backends?.profile_routes) {
-      pushCmd("delegation.backends.profile_routes", d.backends.profile_routes);
+    if (isPlainObject(incBackends.profile_routes)) {
+      curBackends.profile_routes = deepClone(incBackends.profile_routes);
     }
+    nextDel.backends = curBackends;
+    commands.push({ key: "delegation", value: nextDel, force: true });
   }
   if (effectiveScope.moa) {
-    if (pack.merge_mode.moa === "patch") {
-      for (const [presetName, presetObj] of Object.entries(pack.moa.presets)) {
-        pushCmd(`moa.presets.${presetName}`, presetObj);
-      }
-    } else {
-      pushCmd("moa.presets", pack.moa.presets, true);
-    }
-    pushCmd("moa.default_preset", pack.moa.default_preset);
-    pushCmd("moa.active_preset", pack.moa.active_preset);
-    pushCmd("moa.privacy_filter", pack.moa.privacy_filter);
-    const flattened = buildFlattenedMoaFields(pack.moa);
-    for (const [k, v] of Object.entries(flattened)) {
-      pushCmd(`moa.${k}`, v);
-    }
+    const curMoa = isPlainObject(rawBefore.moa) ? deepClone(rawBefore.moa) : {};
+    const nextMoa = { ...curMoa };
+    const nextPresets = pack.merge_mode.moa === "patch" && isPlainObject(curMoa.presets) ? { ...deepClone(curMoa.presets), ...deepClone(pack.moa.presets) } : deepClone(pack.moa.presets);
+    nextMoa.default_preset = pack.moa.default_preset;
+    nextMoa.active_preset = pack.moa.active_preset;
+    nextMoa.privacy_filter = pack.moa.privacy_filter;
+    nextMoa.presets = nextPresets;
+    Object.assign(nextMoa, buildFlattenedMoaFields({ ...pack.moa, presets: nextPresets }));
+    commands.push({ key: "moa", value: nextMoa, force: true });
   }
   if (effectiveScope.model && pack.model) {
-    if (pack.model.default !== void 0) pushCmd("model.default", pack.model.default);
-    if (pack.model.provider !== void 0) pushCmd("model.provider", pack.model.provider);
-    if (pack.model.base_url !== void 0) pushCmd("model.base_url", pack.model.base_url);
-    if (pack.model.reasoning_effort !== void 0) pushCmd("model.reasoning_effort", pack.model.reasoning_effort);
+    const curM = isPlainObject(rawBefore.model) ? deepClone(rawBefore.model) : {};
+    const nextM = pack.merge_mode.model === "replace" ? deepClone(pack.model) : { ...curM, ...deepClone(pack.model) };
+    preserveApiKey(nextM, curM);
+    if (nextM.api_key === "") delete nextM.api_key;
+    commands.push({ key: "model", value: nextM, force: true });
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
-    pushCmd("fallback_providers", stripSecrets(pack.fallback_providers), true);
+    const nextFb = deepClone(stripSecrets(pack.fallback_providers));
+    preserveFallbackChainKeys(nextFb, rawBefore.fallback_providers);
+    commands.push({ key: "fallback_providers", value: nextFb, force: true });
   }
   if (effectiveScope.providers && pack.providers) {
+    const curP = isPlainObject(rawBefore.providers) ? deepClone(rawBefore.providers) : {};
     const cleanStubs = sanitizeProviderStubs(pack.providers) ?? {};
+    const nextP = pack.merge_mode.providers === "replace" ? {} : curP;
     for (const [slug, stub] of Object.entries(cleanStubs)) {
-      for (const [leaf, val] of Object.entries(stub)) {
-        if (!PRESERVED_SECRET_FIELDS.has(leaf.toLowerCase()) && val !== void 0) {
-          pushCmd(`providers.${slug}.${leaf}`, val);
-        }
-      }
+      const ex = isPlainObject(curP[slug]) ? curP[slug] : void 0;
+      const merged = pack.merge_mode.providers === "patch" && ex ? { ...deepClone(ex), ...deepClone(stub) } : deepClone(stub);
+      preserveApiKey(merged, ex);
+      if (merged.api_key === "") delete merged.api_key;
+      nextP[slug] = merged;
     }
+    commands.push({ key: "providers", value: nextP, force: true });
   }
-  void targetProfile;
   return commands;
 }
 async function execCliSet(route, cmd) {
@@ -2078,7 +2532,7 @@ async function execCliSet(route, cmd) {
     throw new Error(`cli.exec config set ${cmd.key} aborted: ${detail}`);
   }
 }
-async function pushPackToTarget(ctx, inspection, pack, decision) {
+async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
   const target = inspection.target;
   if (!decision.selected) {
     return { targetKey: target.key, handle: target.handle, status: "skipped", message: "Not selected" };
@@ -2094,6 +2548,40 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
   const routeArg = resolveRouteArg(target.route);
   const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
   try {
+    let enabledPlugins = [];
+    if (opts?.autoEnablePlugins !== false) {
+      const requiredPlugins = detectRequiredPluginsForPack(
+        targetPack,
+        effectiveScope,
+        opts?.sourcePlugins ?? []
+      );
+      if (requiredPlugins.length > 0) {
+        enabledPlugins = await ensureRequiredPluginsOnTarget(target.route, requiredPlugins);
+      }
+    }
+    let expectedMtime = inspection.mtime;
+    if (enabledPlugins.length > 0) {
+      if (inspection.tier === "A") {
+        const refreshed = await host.requestProfile(
+          routeArg,
+          "plugin.fleet-model-matrix.inspect_profile",
+          { profile: target.targetProfile },
+          1e4,
+          { spawnPriority: "foreground" }
+        ).catch(() => null);
+        if (typeof refreshed?.mtime === "number") expectedMtime = refreshed.mtime;
+      } else {
+        const refreshed = await host.requestProfile(
+          routeArg,
+          "config.get",
+          { key: "mtime" },
+          1e4,
+          { spawnPriority: "foreground" }
+        ).catch(() => null);
+        if (typeof refreshed?.mtime === "number") expectedMtime = refreshed.mtime;
+      }
+    }
+    const syncedMsg = enabledPlugins.length > 0 ? `Synced (enabled ${enabledPlugins.join(", ")})` : "Synced";
     if (inspection.tier === "A") {
       try {
         const res = await host.requestProfile(
@@ -2102,7 +2590,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
           {
             profile: target.targetProfile,
             pack: targetPack,
-            expected_mtime: inspection.mtime,
+            expected_mtime: expectedMtime,
             merge_mode: targetPack.merge_mode,
             scope: effectiveScope,
             dry_run: false,
@@ -2121,7 +2609,8 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
             snapshotId: res.snapshot_id,
             newMtime: res.new_mtime,
             verifiedChanges: res.verified_diff?.total_changes ?? 0,
-            message: "Atomic RPC applied & verified"
+            enabledPlugins,
+            message: syncedMsg
           };
         }
         if (res?.code === "revision_conflict") {
@@ -2152,22 +2641,53 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
         }
       }
     }
-    const mtimeCheck = await host.requestProfile(
-      routeArg,
-      "config.get",
-      { key: "mtime" },
-      15e3,
-      { spawnPriority: "foreground" }
-    );
-    const liveMtime = typeof mtimeCheck?.mtime === "number" ? mtimeCheck.mtime : 0;
-    if (Math.abs(liveMtime - inspection.mtime) > 1e-6) {
-      return {
-        targetKey: target.key,
-        handle: target.handle,
-        status: "conflict",
-        tier: "B",
-        message: "Target config.yaml changed since preview; re-run diff."
-      };
+    let liveRawForKeyPreservation = inspection.rawConfig;
+    let liveMtime = expectedMtime;
+    if (target.connectionId !== "local" || target.targetProfile === "default") {
+      const mtimeCheck = await host.requestProfile(
+        routeArg,
+        "config.get",
+        { key: "mtime" },
+        15e3,
+        { spawnPriority: "foreground" }
+      ).catch(() => null);
+      liveMtime = typeof mtimeCheck?.mtime === "number" ? mtimeCheck.mtime : expectedMtime;
+      if (expectedMtime > 0 && Math.abs(liveMtime - expectedMtime) > 1e-6) {
+        return {
+          targetKey: target.key,
+          handle: target.handle,
+          status: "conflict",
+          tier: "B",
+          message: "Target config.yaml changed since preview; please retry."
+        };
+      }
+    }
+    try {
+      const liveFull = await host.requestProfile(
+        routeArg,
+        "config.get",
+        { key: "full" },
+        15e3,
+        { spawnPriority: "foreground" }
+      );
+      if (isPlainObject(liveFull?.config)) {
+        liveRawForKeyPreservation = liveFull.config;
+        if (target.connectionId === "local" && target.targetProfile !== "default") {
+          const drifted = enabledPlanes.some(
+            (plane) => JSON.stringify(stripSecrets(liveFull.config?.[plane] ?? null)) !== JSON.stringify(stripSecrets(inspection.rawConfig?.[plane] ?? null))
+          );
+          if (drifted) {
+            return {
+              targetKey: target.key,
+              handle: target.handle,
+              status: "conflict",
+              tier: "B",
+              message: "Target config.yaml changed since preview; please retry."
+            };
+          }
+        }
+      }
+    } catch {
     }
     const snapshotId = `snap_${(/* @__PURE__ */ new Date()).toISOString().replace(/[-:.]/g, "").slice(0, 15)}_${randomUuid().slice(0, 6)}`;
     const sectionsBefore = {};
@@ -2193,21 +2713,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
       had_keys: hadKeys
     };
     await saveClientSnapshot(ctx, snap);
-    let liveRawForKeyPreservation = inspection.rawConfig;
-    try {
-      const liveFull = await host.requestProfile(
-        routeArg,
-        "config.get",
-        { key: "full" },
-        15e3,
-        { spawnPriority: "foreground" }
-      );
-      if (isPlainObject(liveFull?.config)) {
-        liveRawForKeyPreservation = liveFull.config;
-      }
-    } catch {
-    }
-    const commands = buildTierBCommands(target.targetProfile, targetPack, effectiveScope, liveRawForKeyPreservation);
+    const commands = buildTierBSectionCommands(targetPack, effectiveScope, liveRawForKeyPreservation);
     for (const cmd of commands) {
       await execCliSet(target.route, cmd);
     }
@@ -2258,7 +2764,8 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
       snapshotId,
       newMtime,
       verifiedChanges: 0,
-      message: "Tier-B RPC applied & readback verified"
+      enabledPlugins,
+      message: syncedMsg
     };
   } catch (err) {
     return {
@@ -2272,7 +2779,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision) {
     release();
   }
 }
-async function pushPackToFleet(ctx, inspections, pack, decisions, onProgress) {
+async function pushPackToFleet(ctx, inspections, pack, decisions, onProgress, opts) {
   const byConn = /* @__PURE__ */ new Map();
   for (const insp of inspections) {
     const dec = decisions[insp.target.key];
@@ -2294,7 +2801,7 @@ async function pushPackToFleet(ctx, inspections, pack, decisions, onProgress) {
           cursor += 1;
           const insp = connTargets[idx];
           onProgress({ targetKey: insp.target.key, handle: insp.target.handle, status: "running", tier: insp.tier });
-          const outcome = await pushPackToTarget(ctx, insp, pack, decisions[insp.target.key]);
+          const outcome = await pushPackToTarget(ctx, insp, pack, decisions[insp.target.key], opts);
           results.push(outcome);
           onProgress(outcome);
         }
@@ -2374,6 +2881,7 @@ import {
   DisclosureCaret,
   Input,
   ListRow,
+  SegmentedControl,
   Select,
   SelectContent,
   SelectItem,
@@ -2381,7 +2889,7 @@ import {
   SelectValue,
   ToggleRow
 } from "@hermes/plugin-sdk";
-import { useState as useState2 } from "react";
+import { useMemo as useMemo2, useState as useState2 } from "react";
 
 // src-desktop/components/ModelSlotPicker.tsx
 import {
@@ -2558,7 +3066,26 @@ function AuxiliaryEditor({
   });
   const [newPluginSlot, setNewPluginSlot] = useState2("");
   const [showAddPluginSlot, setShowAddPluginSlot] = useState2(false);
+  const [slotFilter, setSlotFilter] = useState2("configured");
+  const [showGlobalOpts, setShowGlobalOpts] = useState2(
+    () => Boolean(
+      auxiliary.transient_retries !== void 0 && auxiliary.transient_retries !== 2 || auxiliary.free_only || auxiliary.openrouter_model && auxiliary.openrouter_model.trim() !== ""
+    )
+  );
   const pluginSlots = getAuxPluginSlots(auxiliary);
+  const isSlotConfigured = (slotKey) => {
+    const raw = auxiliary[slotKey];
+    if (!isPlainObject(raw)) return false;
+    const prov = typeof raw.provider === "string" ? raw.provider.trim().toLowerCase() : "";
+    return Boolean(prov && prov !== "auto");
+  };
+  const configuredBuiltinCount = useMemo2(
+    () => BUILTIN_AUX_SLOTS.filter((s) => isSlotConfigured(s)).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [auxiliary]
+  );
+  const configuredTotal = configuredBuiltinCount + pluginSlots.filter((s) => isSlotConfigured(s)).length;
+  const effectiveFilter = configuredTotal === 0 ? "all" : slotFilter;
   const updateSlot = (slotKey, nextSlot) => {
     onChange({ ...auxiliary, [slotKey]: nextSlot });
   };
@@ -2822,7 +3349,18 @@ function AuxiliaryEditor({
   return /* @__PURE__ */ jsxs2("div", { children: [
     /* @__PURE__ */ jsxs2("div", { className: "fmm-toolbar-strip", children: [
       /* @__PURE__ */ jsxs2("div", { className: "flex flex-wrap items-center gap-2", children: [
-        /* @__PURE__ */ jsx2("span", { className: "fmm-signal", children: "Bulk Actions" }),
+        /* @__PURE__ */ jsx2(
+          SegmentedControl,
+          {
+            onChange: (v) => setSlotFilter(v),
+            options: [
+              { id: "configured", label: `Configured (${configuredTotal})` },
+              { id: "all", label: `All Slots (${BUILTIN_AUX_SLOTS.length + pluginSlots.length})` }
+            ],
+            sizing: "content",
+            value: effectiveFilter
+          }
+        ),
         /* @__PURE__ */ jsxs2(
           Button2,
           {
@@ -2836,7 +3374,7 @@ function AuxiliaryEditor({
             variant: "outline",
             children: [
               /* @__PURE__ */ jsx2(Codicon2, { name: "layers", size: "0.8rem" }),
-              /* @__PURE__ */ jsx2("span", { children: "Set all unpinned slots\u2026" })
+              /* @__PURE__ */ jsx2("span", { children: "Set all unpinned\u2026" })
             ]
           }
         ),
@@ -2853,7 +3391,7 @@ function AuxiliaryEditor({
             variant: "outline",
             children: [
               /* @__PURE__ */ jsx2(Codicon2, { name: "zap", size: "0.8rem" }),
-              /* @__PURE__ */ jsx2("span", { children: "Bulk-assign side-jobs\u2026" })
+              /* @__PURE__ */ jsx2("span", { children: "Assign side-jobs\u2026" })
             ]
           }
         )
@@ -2863,9 +3401,78 @@ function AuxiliaryEditor({
         /* @__PURE__ */ jsx2("span", { children: "Reset all to Auto" })
       ] })
     ] }),
+    AUX_CATEGORIES.map((cat) => {
+      const visibleSlots = effectiveFilter === "configured" ? cat.slots.filter((s) => isSlotConfigured(s)) : cat.slots;
+      if (visibleSlots.length === 0) return null;
+      return /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
+        /* @__PURE__ */ jsxs2("div", { className: "fmm-section-head", children: [
+          /* @__PURE__ */ jsx2("h3", { className: "fmm-section-title", children: cat.label }),
+          /* @__PURE__ */ jsxs2("span", { className: "fmm-signal", children: [
+            visibleSlots.length,
+            " ",
+            visibleSlots.length === 1 ? "slot" : "slots"
+          ] })
+        ] }),
+        /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: visibleSlots.map((slot) => renderSlotRow(slot, false)) })
+      ] }, cat.id);
+    }),
+    effectiveFilter === "configured" && configuredBuiltinCount < BUILTIN_AUX_SLOTS.length ? /* @__PURE__ */ jsx2("div", { className: "mb-4", children: /* @__PURE__ */ jsxs2(Button2, { onClick: () => setSlotFilter("all"), size: "xs", type: "button", variant: "ghost", children: [
+      /* @__PURE__ */ jsx2(Codicon2, { name: "add", size: "0.8rem" }),
+      /* @__PURE__ */ jsxs2("span", { children: [
+        "Show ",
+        BUILTIN_AUX_SLOTS.length - configuredBuiltinCount,
+        " more built-in Auto slot(s)"
+      ] })
+    ] }) }) : null,
+    pluginSlots.length > 0 || effectiveFilter === "all" || showAddPluginSlot ? /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
+      /* @__PURE__ */ jsxs2("div", { className: "fmm-section-head", children: [
+        /* @__PURE__ */ jsx2("h3", { className: "fmm-section-title", children: "Plugin Auxiliary Tasks" }),
+        /* @__PURE__ */ jsxs2(
+          Button2,
+          {
+            disabled,
+            onClick: () => setShowAddPluginSlot((v) => !v),
+            size: "xs",
+            type: "button",
+            variant: "outline",
+            children: [
+              /* @__PURE__ */ jsx2(Codicon2, { name: "add", size: "0.8rem" }),
+              /* @__PURE__ */ jsx2("span", { children: "Add Plugin Slot" })
+            ]
+          }
+        )
+      ] }),
+      showAddPluginSlot ? /* @__PURE__ */ jsxs2("div", { className: "fmm-toolbar-strip", children: [
+        /* @__PURE__ */ jsx2(
+          Input,
+          {
+            onChange: (e) => setNewPluginSlot(e.target.value),
+            placeholder: "Slot key (e.g. custom_summarizer)",
+            value: newPluginSlot
+          }
+        ),
+        /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx2(Button2, { onClick: addPluginSlot, size: "xs", type: "button", children: "Add" }),
+          /* @__PURE__ */ jsx2(Button2, { onClick: () => setShowAddPluginSlot(false), size: "xs", type: "button", variant: "ghost", children: "Cancel" })
+        ] })
+      ] }) : null,
+      pluginSlots.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: pluginSlots.map((slot) => renderSlotRow(slot, true)) }) : /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx2("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx2("span", { className: "text-xs text-muted-foreground", children: "No custom plugin auxiliary slots configured." }) }) })
+    ] }) : null,
     /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
-      /* @__PURE__ */ jsx2("div", { className: "fmm-section-head", children: /* @__PURE__ */ jsx2("h3", { className: "fmm-section-title", children: "Global Auxiliary Settings" }) }),
-      /* @__PURE__ */ jsxs2("div", { className: "fmm-flat-group", children: [
+      /* @__PURE__ */ jsx2("div", { className: "fmm-section-head", children: /* @__PURE__ */ jsxs2(
+        Button2,
+        {
+          onClick: () => setShowGlobalOpts((v) => !v),
+          size: "xs",
+          type: "button",
+          variant: "ghost",
+          children: [
+            /* @__PURE__ */ jsx2(DisclosureCaret, { open: showGlobalOpts }),
+            /* @__PURE__ */ jsx2("span", { children: "Global Retry & Fallback Options" })
+          ]
+        }
+      ) }),
+      showGlobalOpts ? /* @__PURE__ */ jsxs2("div", { className: "fmm-flat-group", children: [
         /* @__PURE__ */ jsx2("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx2("div", { className: "w-full", children: /* @__PURE__ */ jsx2(
           ListRow,
           {
@@ -2918,51 +3525,7 @@ function AuxiliaryEditor({
             title: "OpenRouter Fallback Model"
           }
         ) }) })
-      ] })
-    ] }),
-    AUX_CATEGORIES.map((cat) => /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
-      /* @__PURE__ */ jsxs2("div", { className: "fmm-section-head", children: [
-        /* @__PURE__ */ jsx2("h3", { className: "fmm-section-title", children: cat.label }),
-        /* @__PURE__ */ jsxs2("span", { className: "fmm-signal", children: [
-          cat.slots.length,
-          " slots"
-        ] })
-      ] }),
-      /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: cat.slots.map((slot) => renderSlotRow(slot, false)) })
-    ] }, cat.id)),
-    /* @__PURE__ */ jsxs2("div", { className: "fmm-section", children: [
-      /* @__PURE__ */ jsxs2("div", { className: "fmm-section-head", children: [
-        /* @__PURE__ */ jsx2("h3", { className: "fmm-section-title", children: "Plugin-Registered Auxiliary Tasks" }),
-        /* @__PURE__ */ jsxs2(
-          Button2,
-          {
-            disabled,
-            onClick: () => setShowAddPluginSlot((v) => !v),
-            size: "xs",
-            type: "button",
-            variant: "outline",
-            children: [
-              /* @__PURE__ */ jsx2(Codicon2, { name: "add", size: "0.8rem" }),
-              /* @__PURE__ */ jsx2("span", { children: "Add Plugin Slot" })
-            ]
-          }
-        )
-      ] }),
-      showAddPluginSlot ? /* @__PURE__ */ jsxs2("div", { className: "fmm-toolbar-strip", children: [
-        /* @__PURE__ */ jsx2(
-          Input,
-          {
-            onChange: (e) => setNewPluginSlot(e.target.value),
-            placeholder: "Slot key (e.g. custom_summarizer)",
-            value: newPluginSlot
-          }
-        ),
-        /* @__PURE__ */ jsxs2("div", { className: "flex items-center gap-2", children: [
-          /* @__PURE__ */ jsx2(Button2, { onClick: addPluginSlot, size: "xs", type: "button", children: "Add" }),
-          /* @__PURE__ */ jsx2(Button2, { onClick: () => setShowAddPluginSlot(false), size: "xs", type: "button", variant: "ghost", children: "Cancel" })
-        ] })
-      ] }) : null,
-      pluginSlots.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: pluginSlots.map((slot) => renderSlotRow(slot, true)) }) : /* @__PURE__ */ jsx2("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx2("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx2("span", { className: "text-xs text-muted-foreground", children: "No custom plugin auxiliary slots in this pack. Slots discovered from live agents appear here automatically." }) }) })
+      ] }) : null
     ] }),
     /* @__PURE__ */ jsx2(Dialog, { onOpenChange: (open) => !open && setBulkMode(null), open: bulkMode !== null, children: /* @__PURE__ */ jsxs2(DialogContent, { children: [
       /* @__PURE__ */ jsxs2(DialogHeader, { children: [
@@ -3009,7 +3572,7 @@ import {
   DialogTitle as DialogTitle2,
   Input as Input2,
   ListRow as ListRow2,
-  SegmentedControl,
+  SegmentedControl as SegmentedControl2,
   Select as Select2,
   SelectContent as SelectContent2,
   SelectItem as SelectItem2,
@@ -3029,7 +3592,6 @@ function DelegationEditor({
 }) {
   const [newPresetName, setNewPresetName] = useState3("");
   const [showPresetModal, setShowPresetModal] = useState3(false);
-  const [diffPreset, setDiffPreset] = useState3(null);
   const mode = delegation.backend === "model_map" || delegation.backend === "profile_routes" ? delegation.backend : "default";
   const modelMap = delegation.backends?.model_map ?? {
     default: "",
@@ -3148,7 +3710,7 @@ function DelegationEditor({
       /* @__PURE__ */ jsxs3("div", { className: "flex flex-wrap items-center gap-3", children: [
         /* @__PURE__ */ jsx3("span", { className: "fmm-signal", children: "Delegation Backend" }),
         /* @__PURE__ */ jsx3(
-          SegmentedControl,
+          SegmentedControl2,
           {
             disabled,
             onChange: (nextMode) => onChange({ ...delegation, backend: nextMode }),
@@ -3219,7 +3781,6 @@ function DelegationEditor({
               ] }) : null
             ] }) }),
             /* @__PURE__ */ jsxs3("div", { className: "flex items-center gap-1.5", children: [
-              /* @__PURE__ */ jsx3(Button3, { onClick: () => setDiffPreset(preset), size: "xs", type: "button", variant: "ghost", children: "Quick Diff" }),
               /* @__PURE__ */ jsx3(
                 Button3,
                 {
@@ -3545,228 +4106,15 @@ function DelegationEditor({
         /* @__PURE__ */ jsx3(Button3, { onClick: () => setShowPresetModal(false), type: "button", variant: "outline", children: "Cancel" }),
         /* @__PURE__ */ jsx3(Button3, { disabled: !newPresetName.trim(), onClick: saveCurrentAsPreset, type: "button", children: "Save Preset" })
       ] })
-    ] }) }),
-    /* @__PURE__ */ jsx3(Dialog2, { onOpenChange: (open) => !open && setDiffPreset(null), open: diffPreset !== null, children: /* @__PURE__ */ jsxs3(DialogContent2, { className: "max-w-2xl", children: [
-      /* @__PURE__ */ jsxs3(DialogHeader2, { children: [
-        /* @__PURE__ */ jsxs3(DialogTitle2, { children: [
-          "Preset Comparison \xB7 ",
-          diffPreset?.name
-        ] }),
-        /* @__PURE__ */ jsx3(DialogDescription2, { children: "Comparing saved preset routes against current live model_map routes." })
-      ] }),
-      diffPreset ? /* @__PURE__ */ jsxs3("div", { className: "max-h-80 overflow-y-auto py-2", children: [
-        diffPreset.options.map((po) => {
-          const live = modelMap.options.find((o) => o.name === po.name);
-          const changed = !live || live.provider !== po.provider || live.model !== po.model || (live.reasoning_effort ?? "") !== (po.reasoning_effort ?? "");
-          return /* @__PURE__ */ jsxs3("div", { className: "fmm-diff-line", children: [
-            /* @__PURE__ */ jsx3("span", { className: changed ? "fmm-diff-changed" : "text-muted-foreground", children: !live ? "ADDED" : changed ? "CHANGED" : "SAME" }),
-            /* @__PURE__ */ jsx3("span", { children: po.name }),
-            /* @__PURE__ */ jsx3("span", { className: "truncate text-muted-foreground", children: live ? `${live.provider} \xB7 ${live.model}` : "\u2014" }),
-            /* @__PURE__ */ jsxs3("span", { className: "truncate", children: [
-              po.provider,
-              " \xB7 ",
-              po.model
-            ] })
-          ] }, po.name);
-        }),
-        modelMap.options.filter((o) => !diffPreset.options.some((po) => po.name === o.name)).map((o) => /* @__PURE__ */ jsxs3("div", { className: "fmm-diff-line", children: [
-          /* @__PURE__ */ jsx3("span", { className: "fmm-diff-removed", children: "REMOVED" }),
-          /* @__PURE__ */ jsx3("span", { children: o.name }),
-          /* @__PURE__ */ jsxs3("span", { className: "truncate", children: [
-            o.provider,
-            " \xB7 ",
-            o.model
-          ] }),
-          /* @__PURE__ */ jsx3("span", { className: "text-muted-foreground", children: "\u2014" })
-        ] }, `rem-${o.name}`))
-      ] }) : null,
-      /* @__PURE__ */ jsx3(DialogFooter2, { children: /* @__PURE__ */ jsx3(Button3, { onClick: () => setDiffPreset(null), type: "button", variant: "outline", children: "Close" }) })
-    ] }) })
-  ] });
-}
-
-// src-desktop/components/DriftMatrix.tsx
-import {
-  AgentMark,
-  Badge as Badge4,
-  Button as Button4,
-  Codicon as Codicon4,
-  ConnectionGlyph,
-  EmptyState,
-  Loader,
-  profileColor,
-  StatusDot
-} from "@hermes/plugin-sdk";
-import { Fragment as Fragment3, useState as useState4 } from "react";
-import { jsx as jsx4, jsxs as jsxs4 } from "react/jsx-runtime";
-function DriftMatrix({
-  pack,
-  inspections,
-  loading,
-  onRefresh,
-  onPullTargetIntoPack,
-  onOpenPushForTarget
-}) {
-  const [expandedKey, setExpandedKey] = useState4(null);
-  if (loading && inspections.length === 0) {
-    return /* @__PURE__ */ jsx4(Loader, { label: "Scanning connected fleet targets\u2026" });
-  }
-  if (inspections.length === 0) {
-    return /* @__PURE__ */ jsx4(
-      EmptyState,
-      {
-        action: /* @__PURE__ */ jsx4(Button4, { onClick: onRefresh, size: "sm", type: "button", variant: "outline", children: "Scan Fleet" }),
-        description: "No reachable machines or profiles discovered yet.",
-        title: "No Fleet Targets Found"
-      }
-    );
-  }
-  return /* @__PURE__ */ jsxs4("div", { children: [
-    /* @__PURE__ */ jsxs4("div", { className: "fmm-toolbar-strip", children: [
-      /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-2", children: [
-        /* @__PURE__ */ jsx4("span", { className: "fmm-signal", children: "Live Fleet Comparison" }),
-        /* @__PURE__ */ jsxs4(Badge4, { variant: "muted", children: [
-          inspections.length,
-          " targets"
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxs4(Button4, { disabled: loading, onClick: onRefresh, size: "xs", type: "button", variant: "outline", children: [
-        /* @__PURE__ */ jsx4(Codicon4, { name: "refresh", size: "0.8rem", spinning: loading }),
-        /* @__PURE__ */ jsx4("span", { children: "Refresh Fleet State" })
-      ] })
-    ] }),
-    /* @__PURE__ */ jsx4("div", { className: "fmm-table-wrap", children: /* @__PURE__ */ jsxs4("table", { className: "fmm-table", children: [
-      /* @__PURE__ */ jsx4("thead", { children: /* @__PURE__ */ jsxs4("tr", { children: [
-        /* @__PURE__ */ jsx4("th", { children: "Target" }),
-        /* @__PURE__ */ jsx4("th", { children: "Machine" }),
-        /* @__PURE__ */ jsx4("th", { children: "Status" }),
-        /* @__PURE__ */ jsx4("th", { children: "Delegation / MoA" }),
-        /* @__PURE__ */ jsx4("th", { children: "Actions" })
-      ] }) }),
-      /* @__PURE__ */ jsx4("tbody", { children: inspections.map((insp) => {
-        const t = insp.target;
-        const diff = insp.ok ? buildStructuralDiff(insp.rawConfig, pack, pack.scope) : null;
-        const inSync = Boolean(diff && diff.total_changes === 0);
-        const isOpen = expandedKey === t.key;
-        const fallbackSwatch = profileColor(t.targetProfile);
-        return /* @__PURE__ */ jsxs4(Fragment3, { children: [
-          /* @__PURE__ */ jsxs4("tr", { children: [
-            /* @__PURE__ */ jsx4("td", { children: /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-2.5", children: [
-              /* @__PURE__ */ jsx4(
-                AgentMark,
-                {
-                  connectionId: t.connectionId,
-                  fallback: /* @__PURE__ */ jsx4(
-                    "span",
-                    {
-                      className: "inline-block size-5 rounded-full",
-                      style: { background: fallbackSwatch || "var(--portal-surface-brand)" }
-                    }
-                  ),
-                  profile: t.targetProfile,
-                  size: 22
-                }
-              ),
-              /* @__PURE__ */ jsxs4("div", { className: "min-w-0", children: [
-                /* @__PURE__ */ jsx4("div", { className: "fmm-mono truncate text-xs font-medium", children: t.handle }),
-                /* @__PURE__ */ jsxs4("div", { className: "fmm-meta-caption truncate", children: [
-                  t.displayName,
-                  t.primaryModel ? ` \xB7 ${t.primaryModel}` : ""
-                ] })
-              ] })
-            ] }) }),
-            /* @__PURE__ */ jsx4("td", { children: /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-1.5 text-xs text-muted-foreground", children: [
-              /* @__PURE__ */ jsx4(ConnectionGlyph, { connection: { kind: t.connectionKind } }),
-              /* @__PURE__ */ jsx4("span", { children: t.connectionLabel })
-            ] }) }),
-            /* @__PURE__ */ jsx4("td", { children: !insp.ok ? /* @__PURE__ */ jsxs4("span", { className: "inline-flex items-center gap-1.5 text-xs", children: [
-              /* @__PURE__ */ jsx4(StatusDot, { tone: "bad" }),
-              /* @__PURE__ */ jsx4("span", { children: "Offline" })
-            ] }) : inSync ? /* @__PURE__ */ jsxs4("span", { className: "inline-flex items-center gap-1.5 text-xs", children: [
-              /* @__PURE__ */ jsx4(StatusDot, { tone: "good" }),
-              /* @__PURE__ */ jsx4("span", { children: "In Sync" })
-            ] }) : /* @__PURE__ */ jsxs4(
-              "button",
-              {
-                className: "inline-flex cursor-pointer items-center gap-1.5 text-xs underline-offset-4 hover:underline",
-                onClick: () => setExpandedKey(isOpen ? null : t.key),
-                type: "button",
-                children: [
-                  /* @__PURE__ */ jsx4(StatusDot, { tone: "warn" }),
-                  /* @__PURE__ */ jsxs4("span", { children: [
-                    diff?.total_changes ?? 0,
-                    " diffs"
-                  ] })
-                ]
-              }
-            ) }),
-            /* @__PURE__ */ jsx4("td", { children: insp.ok ? /* @__PURE__ */ jsxs4("div", { className: "flex flex-wrap items-center gap-1", children: [
-              /* @__PURE__ */ jsx4(Badge4, { size: "xs", variant: "outline", children: insp.normalizedDelegation.backend }),
-              /* @__PURE__ */ jsxs4(Badge4, { size: "xs", variant: "muted", children: [
-                "MoA: ",
-                insp.normalizedMoa.default_preset
-              ] }),
-              /* @__PURE__ */ jsxs4(Badge4, { size: "xs", variant: "muted", children: [
-                "Tier ",
-                insp.tier
-              ] })
-            ] }) : /* @__PURE__ */ jsx4("span", { className: "text-xs text-muted-foreground", children: insp.error }) }),
-            /* @__PURE__ */ jsx4("td", { children: /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-1.5", children: [
-              insp.ok && !inSync ? /* @__PURE__ */ jsx4(
-                Button4,
-                {
-                  onClick: () => setExpandedKey(isOpen ? null : t.key),
-                  size: "xs",
-                  type: "button",
-                  variant: "ghost",
-                  children: isOpen ? "Hide Diff" : "Inspect Diff"
-                }
-              ) : null,
-              insp.ok ? /* @__PURE__ */ jsx4(
-                Button4,
-                {
-                  onClick: () => onPullTargetIntoPack(insp),
-                  size: "xs",
-                  type: "button",
-                  variant: "outline",
-                  children: "Pull into Pack"
-                }
-              ) : null,
-              insp.ok && !inSync ? /* @__PURE__ */ jsx4(
-                Button4,
-                {
-                  onClick: () => onOpenPushForTarget(t.key),
-                  size: "xs",
-                  type: "button",
-                  variant: "default",
-                  children: "Sync"
-                }
-              ) : null
-            ] }) })
-          ] }),
-          isOpen && diff ? /* @__PURE__ */ jsx4("tr", { children: /* @__PURE__ */ jsx4("td", { colSpan: 5, children: /* @__PURE__ */ jsx4("div", { className: "py-1", children: [...diff.added, ...diff.changed, ...diff.removed].slice(0, 40).map((d, idx) => /* @__PURE__ */ jsxs4("div", { className: "fmm-diff-line", children: [
-            /* @__PURE__ */ jsx4(
-              "span",
-              {
-                className: d.kind === "added" ? "fmm-diff-added" : d.kind === "removed" ? "fmm-diff-removed" : "fmm-diff-changed",
-                children: d.kind.toUpperCase()
-              }
-            ),
-            /* @__PURE__ */ jsx4("span", { className: "truncate", children: d.path }),
-            /* @__PURE__ */ jsx4("span", { className: "truncate text-muted-foreground", children: d.before === void 0 ? "\u2014" : JSON.stringify(d.before) }),
-            /* @__PURE__ */ jsx4("span", { className: "truncate", children: d.after === void 0 ? "\u2014" : JSON.stringify(d.after) })
-          ] }, `${d.path}-${idx}`)) }) }) }, `${t.key}-diff`) : null
-        ] }, t.key);
-      }) })
     ] }) })
   ] });
 }
 
 // src-desktop/components/MoaEditor.tsx
 import {
-  Badge as Badge5,
-  Button as Button5,
-  Codicon as Codicon5,
+  Badge as Badge4,
+  Button as Button4,
+  Codicon as Codicon4,
   Dialog as Dialog3,
   DialogContent as DialogContent3,
   DialogDescription as DialogDescription3,
@@ -3775,7 +4123,7 @@ import {
   DialogTitle as DialogTitle3,
   Input as Input3,
   ListRow as ListRow3,
-  SegmentedControl as SegmentedControl2,
+  SegmentedControl as SegmentedControl3,
   Select as Select3,
   SelectContent as SelectContent3,
   SelectItem as SelectItem3,
@@ -3784,8 +4132,8 @@ import {
   Switch,
   ToggleRow as ToggleRow3
 } from "@hermes/plugin-sdk";
-import { useState as useState5 } from "react";
-import { jsx as jsx5, jsxs as jsxs5 } from "react/jsx-runtime";
+import { useState as useState4 } from "react";
+import { jsx as jsx4, jsxs as jsxs4 } from "react/jsx-runtime";
 function MoaEditor({
   moa,
   disabled = false,
@@ -3794,9 +4142,9 @@ function MoaEditor({
   onChange
 }) {
   const presetNames = Object.keys(moa.presets);
-  const [selectedName, setSelectedName] = useState5(moa.default_preset || presetNames[0] || "default");
-  const [newPresetOpen, setNewPresetOpen] = useState5(false);
-  const [newPresetName, setNewPresetName] = useState5("");
+  const [selectedName, setSelectedName] = useState4(moa.default_preset || presetNames[0] || "default");
+  const [newPresetOpen, setNewPresetOpen] = useState4(false);
+  const [newPresetName, setNewPresetName] = useState4("");
   const activeName = presetNames.includes(selectedName) ? selectedName : moa.default_preset && presetNames.includes(moa.default_preset) ? moa.default_preset : presetNames[0];
   const currentPreset = moa.presets[activeName] ?? defaultMoaPreset();
   const updatePreset = (patch) => {
@@ -3848,14 +4196,14 @@ function MoaEditor({
   const fanoutRaw = currentPreset.fanout || "user_turn";
   const fanoutMode = fanoutRaw.startsWith("every_n:") ? "every_n" : fanoutRaw;
   const fanoutN = fanoutRaw.startsWith("every_n:") ? Math.max(2, Number(fanoutRaw.slice(8)) || 2) : 2;
-  return /* @__PURE__ */ jsxs5("div", { children: [
-    /* @__PURE__ */ jsxs5("div", { className: "fmm-toolbar-strip", children: [
-      /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-1.5", children: [
-        /* @__PURE__ */ jsx5("span", { className: "fmm-signal mr-1", children: "MoA Presets" }),
+  return /* @__PURE__ */ jsxs4("div", { children: [
+    /* @__PURE__ */ jsxs4("div", { className: "fmm-toolbar-strip", children: [
+      /* @__PURE__ */ jsxs4("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+        /* @__PURE__ */ jsx4("span", { className: "fmm-signal mr-1", children: "MoA Presets" }),
         presetNames.map((name) => {
           const isSel = name === activeName;
           const isDef = moa.default_preset === name;
-          return /* @__PURE__ */ jsxs5(
+          return /* @__PURE__ */ jsxs4(
             "button",
             {
               className: "fmm-scope-chip",
@@ -3863,41 +4211,41 @@ function MoaEditor({
               onClick: () => setSelectedName(name),
               type: "button",
               children: [
-                /* @__PURE__ */ jsx5("span", { className: "fmm-mono", children: name }),
-                isDef ? /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: "default", children: "Default" }) : null,
-                !moa.presets[name]?.enabled ? /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: "muted", children: "Off" }) : null
+                /* @__PURE__ */ jsx4("span", { className: "fmm-mono", children: name }),
+                isDef ? /* @__PURE__ */ jsx4(Badge4, { size: "xs", variant: "default", children: "Default" }) : null,
+                !moa.presets[name]?.enabled ? /* @__PURE__ */ jsx4(Badge4, { size: "xs", variant: "muted", children: "Off" }) : null
               ]
             },
             name
           );
         })
       ] }),
-      /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-1.5", children: [
-        /* @__PURE__ */ jsxs5(Button5, { disabled, onClick: () => setNewPresetOpen(true), size: "xs", type: "button", variant: "outline", children: [
-          /* @__PURE__ */ jsx5(Codicon5, { name: "add", size: "0.8rem" }),
-          /* @__PURE__ */ jsx5("span", { children: "New Preset" })
+      /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-1.5", children: [
+        /* @__PURE__ */ jsxs4(Button4, { disabled, onClick: () => setNewPresetOpen(true), size: "xs", type: "button", variant: "outline", children: [
+          /* @__PURE__ */ jsx4(Codicon4, { name: "add", size: "0.8rem" }),
+          /* @__PURE__ */ jsx4("span", { children: "New Preset" })
         ] }),
-        presetNames.length > 1 ? /* @__PURE__ */ jsx5(
-          Button5,
+        presetNames.length > 1 ? /* @__PURE__ */ jsx4(
+          Button4,
           {
             disabled,
             onClick: () => deletePreset(activeName),
             size: "xs",
             type: "button",
             variant: "ghost",
-            children: /* @__PURE__ */ jsx5(Codicon5, { name: "trash", size: "0.8rem" })
+            children: /* @__PURE__ */ jsx4(Codicon4, { name: "trash", size: "0.8rem" })
           }
         ) : null
       ] })
     ] }),
-    /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
-      /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
-        /* @__PURE__ */ jsxs5("h3", { className: "fmm-section-title", children: [
+    /* @__PURE__ */ jsxs4("div", { className: "fmm-section", children: [
+      /* @__PURE__ */ jsxs4("div", { className: "fmm-section-head", children: [
+        /* @__PURE__ */ jsxs4("h3", { className: "fmm-section-title", children: [
           "Preset \xB7 ",
           activeName
         ] }),
-        /* @__PURE__ */ jsx5("div", { className: "flex items-center gap-2", children: /* @__PURE__ */ jsx5(
-          Button5,
+        /* @__PURE__ */ jsx4("div", { className: "flex items-center gap-2", children: /* @__PURE__ */ jsx4(
+          Button4,
           {
             disabled: disabled || moa.default_preset === activeName,
             onClick: () => onChange({ ...moa, default_preset: activeName }),
@@ -3908,8 +4256,8 @@ function MoaEditor({
           }
         ) })
       ] }),
-      /* @__PURE__ */ jsxs5("div", { className: "fmm-flat-group", children: [
-        /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+      /* @__PURE__ */ jsxs4("div", { className: "fmm-flat-group", children: [
+        /* @__PURE__ */ jsx4("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx4("div", { className: "w-full", children: /* @__PURE__ */ jsx4(
           ToggleRow3,
           {
             checked: currentPreset.enabled !== false,
@@ -3920,12 +4268,12 @@ function MoaEditor({
             onChange: (checked) => updatePreset({ enabled: checked })
           }
         ) }) }),
-        /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+        /* @__PURE__ */ jsx4("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx4("div", { className: "w-full", children: /* @__PURE__ */ jsx4(
           ListRow3,
           {
-            action: /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
-              /* @__PURE__ */ jsx5(
-                SegmentedControl2,
+            action: /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-2", children: [
+              /* @__PURE__ */ jsx4(
+                SegmentedControl3,
                 {
                   disabled,
                   onChange: (mode) => updatePreset({
@@ -3940,7 +4288,7 @@ function MoaEditor({
                   value: fanoutMode
                 }
               ),
-              fanoutMode === "every_n" ? /* @__PURE__ */ jsx5(
+              fanoutMode === "every_n" ? /* @__PURE__ */ jsx4(
                 Input3,
                 {
                   className: "w-16",
@@ -3959,11 +4307,11 @@ function MoaEditor({
             title: "Fan-Out Cadence"
           }
         ) }) }),
-        /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+        /* @__PURE__ */ jsx4("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx4("div", { className: "w-full", children: /* @__PURE__ */ jsx4(
           ListRow3,
           {
-            action: /* @__PURE__ */ jsx5(
-              SegmentedControl2,
+            action: /* @__PURE__ */ jsx4(
+              SegmentedControl3,
               {
                 disabled,
                 onChange: (val) => onChange({ ...moa, privacy_filter: val === "off" ? "" : val }),
@@ -3981,26 +4329,26 @@ function MoaEditor({
             title: "Privacy Filter (Global)"
           }
         ) }) }),
-        /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+        /* @__PURE__ */ jsx4("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx4("div", { className: "w-full", children: /* @__PURE__ */ jsx4(
           ListRow3,
           {
-            action: /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-2", children: [
-              /* @__PURE__ */ jsxs5(
+            action: /* @__PURE__ */ jsxs4("div", { className: "flex flex-wrap items-center gap-2", children: [
+              /* @__PURE__ */ jsxs4(
                 Select3,
                 {
                   disabled,
                   onValueChange: (val) => updatePreset({ degraded_reference_policy: val }),
                   value: currentPreset.degraded_reference_policy ?? "loud",
                   children: [
-                    /* @__PURE__ */ jsx5(SelectTrigger3, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue3, {}) }),
-                    /* @__PURE__ */ jsxs5(SelectContent3, { children: [
-                      /* @__PURE__ */ jsx5(SelectItem3, { value: "loud", children: "Loud (warn)" }),
-                      /* @__PURE__ */ jsx5(SelectItem3, { value: "silent", children: "Silent (skip)" })
+                    /* @__PURE__ */ jsx4(SelectTrigger3, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx4(SelectValue3, {}) }),
+                    /* @__PURE__ */ jsxs4(SelectContent3, { children: [
+                      /* @__PURE__ */ jsx4(SelectItem3, { value: "loud", children: "Loud (warn)" }),
+                      /* @__PURE__ */ jsx4(SelectItem3, { value: "silent", children: "Silent (skip)" })
                     ] })
                   ]
                 }
               ),
-              /* @__PURE__ */ jsx5(
+              /* @__PURE__ */ jsx4(
                 Input3,
                 {
                   className: "w-28",
@@ -4022,23 +4370,23 @@ function MoaEditor({
         ) }) })
       ] })
     ] }),
-    /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
-      /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
-        /* @__PURE__ */ jsxs5("h3", { className: "fmm-section-title", children: [
+    /* @__PURE__ */ jsxs4("div", { className: "fmm-section", children: [
+      /* @__PURE__ */ jsxs4("div", { className: "fmm-section-head", children: [
+        /* @__PURE__ */ jsxs4("h3", { className: "fmm-section-title", children: [
           "1 \xB7 Reference Advisors (",
           currentPreset.reference_models.length,
           ")"
         ] }),
-        /* @__PURE__ */ jsxs5(Button5, { disabled, onClick: addAdvisor, size: "xs", type: "button", variant: "outline", children: [
-          /* @__PURE__ */ jsx5(Codicon5, { name: "add", size: "0.8rem" }),
-          /* @__PURE__ */ jsx5("span", { children: "Add Advisor" })
+        /* @__PURE__ */ jsxs4(Button4, { disabled, onClick: addAdvisor, size: "xs", type: "button", variant: "outline", children: [
+          /* @__PURE__ */ jsx4(Codicon4, { name: "add", size: "0.8rem" }),
+          /* @__PURE__ */ jsx4("span", { children: "Add Advisor" })
         ] })
       ] }),
-      /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group", children: currentPreset.reference_models.map((ref, idx) => {
+      /* @__PURE__ */ jsx4("div", { className: "fmm-flat-group", children: currentPreset.reference_models.map((ref, idx) => {
         const recursiveErr = ref.provider.trim().toLowerCase() === "moa";
-        return /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "flex flex-1 flex-wrap items-center justify-between gap-3", children: [
-          /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-3", children: [
-            /* @__PURE__ */ jsx5(
+        return /* @__PURE__ */ jsx4("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs4("div", { className: "flex flex-1 flex-wrap items-center justify-between gap-3", children: [
+          /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-3", children: [
+            /* @__PURE__ */ jsx4(
               Switch,
               {
                 "aria-label": `Enable advisor ${idx + 1}`,
@@ -4047,20 +4395,20 @@ function MoaEditor({
                 onCheckedChange: (checked) => updateAdvisor(idx, { enabled: checked })
               }
             ),
-            /* @__PURE__ */ jsxs5("div", { children: [
-              /* @__PURE__ */ jsxs5("div", { className: "text-sm font-medium", children: [
+            /* @__PURE__ */ jsxs4("div", { children: [
+              /* @__PURE__ */ jsxs4("div", { className: "text-sm font-medium", children: [
                 "Advisor #",
                 idx + 1
               ] }),
-              recursiveErr ? /* @__PURE__ */ jsx5("div", { className: "text-xs text-destructive", children: 'Recursive MoA forbidden: provider cannot be "moa".' }) : /* @__PURE__ */ jsxs5("div", { className: "fmm-mono text-xs text-muted-foreground", children: [
+              recursiveErr ? /* @__PURE__ */ jsx4("div", { className: "text-xs text-destructive", children: 'Recursive MoA forbidden: provider cannot be "moa".' }) : /* @__PURE__ */ jsxs4("div", { className: "fmm-mono text-xs text-muted-foreground", children: [
                 ref.provider || "unset",
                 " \xB7 ",
                 ref.model || "unset"
               ] })
             ] })
           ] }),
-          /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
-            /* @__PURE__ */ jsx5(
+          /* @__PURE__ */ jsxs4("div", { className: "flex items-center gap-2", children: [
+            /* @__PURE__ */ jsx4(
               ModelSlotPicker,
               {
                 allowAuto: false,
@@ -4077,30 +4425,30 @@ function MoaEditor({
                 reasoningEffort: ref.reasoning_effort
               }
             ),
-            currentPreset.reference_models.length > 1 ? /* @__PURE__ */ jsx5(
-              Button5,
+            currentPreset.reference_models.length > 1 ? /* @__PURE__ */ jsx4(
+              Button4,
               {
                 disabled,
                 onClick: () => removeAdvisor(idx),
                 size: "icon-xs",
                 type: "button",
                 variant: "ghost",
-                children: /* @__PURE__ */ jsx5(Codicon5, { name: "trash", size: "0.8rem" })
+                children: /* @__PURE__ */ jsx4(Codicon4, { name: "trash", size: "0.8rem" })
               }
             ) : null
           ] })
         ] }) }, idx);
       }) }),
-      /* @__PURE__ */ jsxs5("div", { className: "fmm-flow-connector", children: [
-        /* @__PURE__ */ jsx5("span", { className: "fmm-flow-line" }),
-        /* @__PURE__ */ jsx5(Codicon5, { name: "arrow-down", size: "0.85rem" }),
-        /* @__PURE__ */ jsx5("span", { children: "Synthesized by Aggregator" })
+      /* @__PURE__ */ jsxs4("div", { className: "fmm-flow-connector", children: [
+        /* @__PURE__ */ jsx4("span", { className: "fmm-flow-line" }),
+        /* @__PURE__ */ jsx4(Codicon4, { name: "arrow-down", size: "0.85rem" }),
+        /* @__PURE__ */ jsx4("span", { children: "Synthesized by Aggregator" })
       ] }),
-      /* @__PURE__ */ jsx5("div", { className: "fmm-section-head", children: /* @__PURE__ */ jsx5("h3", { className: "fmm-section-title", children: "2 \xB7 Aggregator Model" }) }),
-      /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+      /* @__PURE__ */ jsx4("div", { className: "fmm-section-head", children: /* @__PURE__ */ jsx4("h3", { className: "fmm-section-title", children: "2 \xB7 Aggregator Model" }) }),
+      /* @__PURE__ */ jsx4("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx4("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx4("div", { className: "w-full", children: /* @__PURE__ */ jsx4(
         ListRow3,
         {
-          action: /* @__PURE__ */ jsx5(
+          action: /* @__PURE__ */ jsx4(
             ModelSlotPicker,
             {
               allowAuto: false,
@@ -4125,12 +4473,12 @@ function MoaEditor({
         }
       ) }) }) })
     ] }),
-    /* @__PURE__ */ jsx5(Dialog3, { onOpenChange: setNewPresetOpen, open: newPresetOpen, children: /* @__PURE__ */ jsxs5(DialogContent3, { children: [
-      /* @__PURE__ */ jsxs5(DialogHeader3, { children: [
-        /* @__PURE__ */ jsx5(DialogTitle3, { children: "New MoA Preset" }),
-        /* @__PURE__ */ jsx5(DialogDescription3, { children: "Clones the current advisor and aggregator layout into a new key under moa.presets." })
+    /* @__PURE__ */ jsx4(Dialog3, { onOpenChange: setNewPresetOpen, open: newPresetOpen, children: /* @__PURE__ */ jsxs4(DialogContent3, { children: [
+      /* @__PURE__ */ jsxs4(DialogHeader3, { children: [
+        /* @__PURE__ */ jsx4(DialogTitle3, { children: "New MoA Preset" }),
+        /* @__PURE__ */ jsx4(DialogDescription3, { children: "Clones the current advisor and aggregator layout into a new key under moa.presets." })
       ] }),
-      /* @__PURE__ */ jsx5("div", { className: "py-2", children: /* @__PURE__ */ jsx5(
+      /* @__PURE__ */ jsx4("div", { className: "py-2", children: /* @__PURE__ */ jsx4(
         Input3,
         {
           onChange: (e) => setNewPresetName(e.target.value),
@@ -4138,10 +4486,10 @@ function MoaEditor({
           value: newPresetName
         }
       ) }),
-      /* @__PURE__ */ jsxs5(DialogFooter3, { children: [
-        /* @__PURE__ */ jsx5(Button5, { onClick: () => setNewPresetOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx5(
-          Button5,
+      /* @__PURE__ */ jsxs4(DialogFooter3, { children: [
+        /* @__PURE__ */ jsx4(Button4, { onClick: () => setNewPresetOpen(false), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx4(
+          Button4,
           {
             disabled: !newPresetName.trim() || newPresetName.trim() in moa.presets,
             onClick: createPreset,
@@ -4157,19 +4505,17 @@ function MoaEditor({
 // src-desktop/components/PushDrawer.tsx
 import {
   AgentOrb,
-  Badge as Badge6,
-  Button as Button6,
+  Badge as Badge5,
+  Button as Button5,
   Checkbox,
-  Codicon as Codicon6,
-  ConnectionGlyph as ConnectionGlyph2,
-  CopyButton,
+  Codicon as Codicon5,
+  ConnectionGlyph,
   Dialog as Dialog4,
   DialogContent as DialogContent4,
   DialogDescription as DialogDescription4,
   DialogFooter as DialogFooter4,
   DialogHeader as DialogHeader4,
   DialogTitle as DialogTitle4,
-  DisclosureCaret as DisclosureCaret2,
   Input as Input4,
   randomUuid as randomUuid2,
   ScrollArea,
@@ -4178,11 +4524,12 @@ import {
   SelectItem as SelectItem4,
   SelectTrigger as SelectTrigger4,
   SelectValue as SelectValue4,
-  StatusDot as StatusDot2,
+  StatusDot,
+  ToggleRow as ToggleRow4,
   usePluginI18n
 } from "@hermes/plugin-sdk";
-import { useEffect, useMemo as useMemo2, useState as useState6 } from "react";
-import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
+import { useEffect, useMemo as useMemo3, useState as useState5 } from "react";
+import { jsx as jsx5, jsxs as jsxs5 } from "react/jsx-runtime";
 function defaultDecision(selected) {
   return {
     selected,
@@ -4197,28 +4544,36 @@ function PushDrawer({
   onOpenChange,
   pack,
   inspections,
-  initialSelectedKeys,
+  sourceAgentKey,
+  sourcePlugins,
+  dirty,
   onRefreshFleet,
+  onInspectionsUpdated,
   onPushCompleted
 }) {
   const t = usePluginI18n("fleet-model-matrix");
-  const [decisions, setDecisions] = useState6({});
-  const [expandedDiffs, setExpandedDiffs] = useState6({});
-  const [groups, setGroups] = useState6(() => loadTargetGroups(ctx));
-  const [newGroupName, setNewGroupName] = useState6("");
-  const [running, setRunning] = useState6(false);
-  const [outcomes, setOutcomes] = useState6({});
+  const [decisions, setDecisions] = useState5({});
+  const [autoEnablePlugins, setAutoEnablePlugins] = useState5(true);
+  const [groups, setGroups] = useState5(() => loadTargetGroups(ctx));
+  const [newGroupName, setNewGroupName] = useState5("");
+  const [running, setRunning] = useState5(false);
+  const [outcomes, setOutcomes] = useState5({});
+  const requiredPlugins = useMemo3(
+    () => detectRequiredPluginsForPack(pack, pack.scope, sourcePlugins),
+    [pack, sourcePlugins]
+  );
   useEffect(() => {
     if (!open) return;
+    const okCount = inspections.filter((i) => i.ok).length;
     const next = {};
     for (const insp of inspections) {
-      const preselected = initialSelectedKeys ? initialSelectedKeys.includes(insp.target.key) : insp.ok;
-      next[insp.target.key] = defaultDecision(preselected && insp.ok);
+      const preselected = insp.ok && (dirty || !sourceAgentKey || okCount <= 1 || insp.target.key !== sourceAgentKey);
+      next[insp.target.key] = defaultDecision(preselected);
     }
     setDecisions(next);
     setOutcomes({});
-  }, [open, inspections, initialSelectedKeys]);
-  const groupedByMachine = useMemo2(() => {
+  }, [open, inspections, sourceAgentKey, dirty]);
+  const groupedByMachine = useMemo3(() => {
     const map = /* @__PURE__ */ new Map();
     for (const insp of inspections) {
       const tInfo = insp.target;
@@ -4233,7 +4588,7 @@ function PushDrawer({
     }
     return [...map.values()];
   }, [inspections]);
-  const profilesByMachine = useMemo2(() => {
+  const profilesByMachine = useMemo3(() => {
     const map = /* @__PURE__ */ new Map();
     for (const grp of groupedByMachine) {
       map.set(
@@ -4243,15 +4598,21 @@ function PushDrawer({
     }
     return map;
   }, [groupedByMachine]);
-  const preflightMap = useMemo2(() => {
+  const preflightMap = useMemo3(() => {
     const map = /* @__PURE__ */ new Map();
     for (const insp of inspections) {
       const dec = decisions[insp.target.key] ?? defaultDecision(false);
       const machineProfiles = profilesByMachine.get(insp.target.connectionId) ?? [];
-      map.set(insp.target.key, evaluateTargetPreflight(insp, pack, machineProfiles, dec));
+      map.set(
+        insp.target.key,
+        evaluateTargetPreflight(insp, pack, machineProfiles, dec, {
+          autoEnablePlugins,
+          sourcePlugins
+        })
+      );
     }
     return map;
-  }, [decisions, inspections, pack, profilesByMachine]);
+  }, [decisions, inspections, pack, profilesByMachine, autoEnablePlugins, sourcePlugins]);
   const selectedCount = Object.values(decisions).filter((d) => d.selected).length;
   const toggleTarget = (key, checked) => {
     setDecisions((prev) => ({
@@ -4267,6 +4628,16 @@ function PushDrawer({
       for (const item of grp.items) {
         if (!item.ok && checked) continue;
         next[item.target.key] = { ...next[item.target.key] ?? defaultDecision(false), selected: checked };
+      }
+      return next;
+    });
+  };
+  const selectPreset = (mode) => {
+    setDecisions((prev) => {
+      const next = { ...prev };
+      for (const insp of inspections) {
+        const selected = mode === "none" ? false : mode === "all" ? insp.ok : insp.ok && insp.target.key !== sourceAgentKey;
+        next[insp.target.key] = { ...next[insp.target.key] ?? defaultDecision(false), selected };
       }
       return next;
     });
@@ -4300,62 +4671,91 @@ function PushDrawer({
     setRunning(true);
     setOutcomes({});
     try {
-      await pushPackToFleet(ctx, inspections, pack, decisions, (outcome) => {
-        setOutcomes((prev) => ({ ...prev, [outcome.targetKey]: outcome }));
-      });
+      const results = await pushPackToFleet(
+        ctx,
+        inspections,
+        pack,
+        decisions,
+        (outcome) => {
+          setOutcomes((prev) => ({ ...prev, [outcome.targetKey]: outcome }));
+        },
+        { autoEnablePlugins, sourcePlugins }
+      );
+      const pushedKeys = new Set(
+        results.filter((r) => r.status === "verified").map((r) => r.targetKey)
+      );
+      if (pushedKeys.size > 0 && onInspectionsUpdated) {
+        const pushedTargets = inspections.filter((i) => pushedKeys.has(i.target.key)).map((i) => i.target);
+        const fresh = await Promise.all(
+          pushedTargets.map((tgt) => inspectTarget(tgt, { foreground: true }))
+        );
+        onInspectionsUpdated(fresh);
+      }
       onPushCompleted();
     } finally {
       setRunning(false);
     }
   };
   const outcomeList = Object.values(outcomes);
-  return /* @__PURE__ */ jsx6(Dialog4, { onOpenChange, open, children: /* @__PURE__ */ jsxs6(DialogContent4, { className: "fmm-dialog-wide", children: [
-    /* @__PURE__ */ jsxs6(DialogHeader4, { children: [
-      /* @__PURE__ */ jsx6(DialogTitle4, { children: t("push.title") }),
-      /* @__PURE__ */ jsxs6(DialogDescription4, { children: [
+  return /* @__PURE__ */ jsx5(Dialog4, { onOpenChange, open, children: /* @__PURE__ */ jsxs5(DialogContent4, { className: "fmm-dialog-wide", children: [
+    /* @__PURE__ */ jsxs5(DialogHeader4, { children: [
+      /* @__PURE__ */ jsx5(DialogTitle4, { children: t("push.title") }),
+      /* @__PURE__ */ jsxs5(DialogDescription4, { children: [
         pack.title,
         " \xB7 ",
         t("push.subtitle")
       ] })
     ] }),
-    /* @__PURE__ */ jsxs6(ScrollArea, { className: "fmm-push-scroll", children: [
-      /* @__PURE__ */ jsxs6("div", { className: "fmm-toolbar-strip", children: [
-        /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-2", children: [
-          /* @__PURE__ */ jsx6("span", { className: "fmm-signal", children: t("push.groupsLabel") }),
-          groups.length > 0 ? /* @__PURE__ */ jsxs6(Select4, { onValueChange: applyGroup, children: [
-            /* @__PURE__ */ jsx6(SelectTrigger4, { className: "w-48", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue4, { placeholder: "Load saved target group\u2026" }) }),
-            /* @__PURE__ */ jsx6(SelectContent4, { children: groups.map((g) => /* @__PURE__ */ jsxs6(SelectItem4, { value: g.id, children: [
+    /* @__PURE__ */ jsxs5(ScrollArea, { className: "fmm-push-scroll", children: [
+      requiredPlugins.length > 0 ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "w-full", children: /* @__PURE__ */ jsx5(
+        ToggleRow4,
+        {
+          checked: autoEnablePlugins,
+          description: `Ensures ${requiredPlugins.map((p) => p.name).join(", ")} are installed and enabled on selected agents before applying settings.`,
+          disabled: running,
+          label: "Auto-install & enable required plugins on destination agents",
+          onChange: setAutoEnablePlugins
+        }
+      ) }) }) }) : null,
+      /* @__PURE__ */ jsxs5("div", { className: "fmm-toolbar-strip", children: [
+        /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+          sourceAgentKey ? /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => selectPreset("others"), size: "xs", type: "button", variant: "outline", children: "All Other Agents" }) : null,
+          /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => selectPreset("all"), size: "xs", type: "button", variant: "outline", children: "All Agents" }),
+          /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => selectPreset("none"), size: "xs", type: "button", variant: "ghost", children: "Clear" }),
+          groups.length > 0 ? /* @__PURE__ */ jsxs5(Select4, { onValueChange: applyGroup, children: [
+            /* @__PURE__ */ jsx5(SelectTrigger4, { className: "w-44", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue4, { placeholder: "Saved group\u2026" }) }),
+            /* @__PURE__ */ jsx5(SelectContent4, { children: groups.map((g) => /* @__PURE__ */ jsxs5(SelectItem4, { value: g.id, children: [
               g.name,
               " (",
               g.targetKeys.length,
               ")"
             ] }, g.id)) })
-          ] }) : /* @__PURE__ */ jsx6("span", { className: "text-xs text-muted-foreground", children: "No saved target groups yet" })
+          ] }) : null
         ] }),
-        /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-1.5", children: [
-          /* @__PURE__ */ jsx6(
+        /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-1.5", children: [
+          /* @__PURE__ */ jsx5(
             Input4,
             {
-              className: "h-7 w-40 text-xs",
+              className: "h-7 w-36 text-xs",
               onChange: (e) => setNewGroupName(e.target.value),
-              placeholder: "Group name\u2026",
+              placeholder: "Save selection\u2026",
               value: newGroupName
             }
           ),
-          /* @__PURE__ */ jsx6(Button6, { disabled: !newGroupName.trim() || selectedCount === 0, onClick: saveGroup, size: "xs", type: "button", variant: "outline", children: t("push.saveGroupBtn") })
+          /* @__PURE__ */ jsx5(Button5, { disabled: !newGroupName.trim() || selectedCount === 0, onClick: saveGroup, size: "xs", type: "button", variant: "outline", children: t("push.saveGroupBtn") })
         ] })
       ] }),
-      /* @__PURE__ */ jsxs6("div", { className: "fmm-section", children: [
-        /* @__PURE__ */ jsxs6("div", { className: "fmm-section-head", children: [
-          /* @__PURE__ */ jsxs6("h3", { className: "fmm-section-title", children: [
+      /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
+        /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
+          /* @__PURE__ */ jsxs5("h3", { className: "fmm-section-title", children: [
             t("push.targetsHeading"),
             " (",
             selectedCount,
             " selected)"
           ] }),
-          /* @__PURE__ */ jsxs6(Button6, { disabled: running, onClick: onRefreshFleet, size: "xs", type: "button", variant: "ghost", children: [
-            /* @__PURE__ */ jsx6(Codicon6, { name: "refresh", size: "0.8rem" }),
-            /* @__PURE__ */ jsx6("span", { children: "Re-run Preflight" })
+          /* @__PURE__ */ jsxs5(Button5, { disabled: running, onClick: onRefreshFleet, size: "xs", type: "button", variant: "ghost", children: [
+            /* @__PURE__ */ jsx5(Codicon5, { name: "refresh", size: "0.8rem" }),
+            /* @__PURE__ */ jsx5("span", { children: "Refresh Agents" })
           ] })
         ] }),
         groupedByMachine.map((machine) => {
@@ -4363,10 +4763,10 @@ function PushDrawer({
           const selectedInMachine = selectableInMachine.filter((i) => decisions[i.target.key]?.selected);
           const allChecked = selectableInMachine.length > 0 && selectedInMachine.length === selectableInMachine.length;
           const someChecked = selectedInMachine.length > 0 && selectedInMachine.length < selectableInMachine.length;
-          return /* @__PURE__ */ jsxs6("div", { className: "mb-4", children: [
-            /* @__PURE__ */ jsxs6("div", { className: "mb-1.5 flex items-center justify-between px-1", children: [
-              /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-2", children: [
-                /* @__PURE__ */ jsx6(
+          return /* @__PURE__ */ jsxs5("div", { className: "mb-4", children: [
+            /* @__PURE__ */ jsxs5("div", { className: "mb-1.5 flex items-center justify-between px-1", children: [
+              /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
+                /* @__PURE__ */ jsx5(
                   Checkbox,
                   {
                     "aria-label": `Select all on ${machine.label}`,
@@ -4375,32 +4775,27 @@ function PushDrawer({
                     onCheckedChange: (v) => toggleMachineAll(machine.connectionId, v === true)
                   }
                 ),
-                /* @__PURE__ */ jsx6(ConnectionGlyph2, { connection: { kind: machine.kind } }),
-                /* @__PURE__ */ jsx6("span", { className: "text-sm font-medium", children: machine.label }),
-                /* @__PURE__ */ jsxs6("span", { className: "fmm-mono text-xs text-muted-foreground", children: [
-                  "(",
-                  machine.kind,
-                  ")"
-                ] })
+                /* @__PURE__ */ jsx5(ConnectionGlyph, { connection: { kind: machine.kind } }),
+                /* @__PURE__ */ jsx5("span", { className: "text-sm font-medium", children: machine.label })
               ] }),
-              /* @__PURE__ */ jsxs6("span", { className: "fmm-signal", children: [
+              /* @__PURE__ */ jsxs5("span", { className: "fmm-signal", children: [
                 selectedInMachine.length,
                 "/",
                 machine.items.length
               ] })
             ] }),
-            /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group", children: machine.items.map((insp) => {
+            /* @__PURE__ */ jsx5("div", { className: "fmm-flat-group", children: machine.items.map((insp) => {
               const tInfo = insp.target;
               const dec = decisions[tInfo.key] ?? defaultDecision(false);
-              const issues = preflightMap.get(tInfo.key) ?? [];
-              const { pack: effPack, effectiveScope } = computeTargetPackView(pack, dec);
-              const diff = insp.ok ? buildStructuralDiff(insp.rawConfig, effPack, effectiveScope) : null;
-              const diffOpen = Boolean(expandedDiffs[tInfo.key]);
+              const issues = (preflightMap.get(tInfo.key) ?? []).filter(
+                (i) => i.severity === "error" || i.code === "missing_credentials" || i.code === "missing_advanced_delegation"
+              );
               const outcome = outcomes[tInfo.key];
-              return /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs6("div", { className: "w-full", children: [
-                /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center justify-between gap-3", children: [
-                  /* @__PURE__ */ jsxs6("div", { className: "flex min-w-0 items-center gap-2.5", children: [
-                    /* @__PURE__ */ jsx6(
+              const isSource = tInfo.key === sourceAgentKey;
+              return /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "w-full", children: [
+                /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center justify-between gap-3", children: [
+                  /* @__PURE__ */ jsxs5("div", { className: "flex min-w-0 items-center gap-2.5", children: [
+                    /* @__PURE__ */ jsx5(
                       Checkbox,
                       {
                         checked: dec.selected,
@@ -4408,79 +4803,41 @@ function PushDrawer({
                         onCheckedChange: (v) => toggleTarget(tInfo.key, v === true)
                       }
                     ),
-                    /* @__PURE__ */ jsx6(AgentOrb, { connectionId: tInfo.connectionId, profile: tInfo.targetProfile, size: 22 }),
-                    /* @__PURE__ */ jsxs6("div", { className: "min-w-0", children: [
-                      /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-2", children: [
-                        /* @__PURE__ */ jsx6("span", { className: "fmm-mono text-xs font-medium", children: tInfo.handle }),
-                        tInfo.primaryModel ? /* @__PURE__ */ jsx6("span", { className: "fmm-mono fmm-meta-caption", children: tInfo.primaryModel }) : null,
-                        /* @__PURE__ */ jsx6(Badge6, { size: "xs", variant: insp.tier === "A" ? "default" : "muted", children: insp.tier === "A" ? t("push.tierABadge") : t("push.tierBBadge") })
+                    /* @__PURE__ */ jsx5(AgentOrb, { connectionId: tInfo.connectionId, profile: tInfo.targetProfile, size: 22 }),
+                    /* @__PURE__ */ jsxs5("div", { className: "min-w-0", children: [
+                      /* @__PURE__ */ jsxs5("div", { className: "flex flex-wrap items-center gap-2", children: [
+                        /* @__PURE__ */ jsx5("span", { className: "text-sm font-medium", children: tInfo.displayName || tInfo.targetProfile }),
+                        /* @__PURE__ */ jsx5("span", { className: "fmm-mono text-xs text-muted-foreground", children: tInfo.handle }),
+                        isSource ? /* @__PURE__ */ jsx5(Badge5, { size: "xs", variant: "muted", children: "Loaded source" }) : null
                       ] }),
-                      insp.ok ? /* @__PURE__ */ jsxs6("div", { className: "fmm-mono fmm-meta-micro", children: [
-                        "mtime ",
-                        insp.mtime,
-                        " \xB7 ",
-                        diff?.total_changes ?? 0,
-                        " structural change(s)"
-                      ] }) : /* @__PURE__ */ jsx6("div", { className: "text-xs text-destructive", children: insp.error })
+                      insp.ok ? tInfo.primaryModel ? /* @__PURE__ */ jsx5("div", { className: "fmm-mono fmm-meta-micro", children: tInfo.primaryModel }) : null : /* @__PURE__ */ jsx5("div", { className: "text-xs text-destructive", children: insp.error })
                     ] })
                   ] }),
-                  /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-2", children: [
-                    outcome ? /* @__PURE__ */ jsxs6(
-                      Badge6,
-                      {
-                        variant: outcome.status === "verified" ? "success" : outcome.status === "conflict" ? "warn" : outcome.status === "error" ? "destructive" : "muted",
-                        children: [
-                          /* @__PURE__ */ jsx6(
-                            StatusDot2,
-                            {
-                              tone: outcome.status === "verified" ? "good" : outcome.status === "conflict" ? "warn" : outcome.status === "error" ? "bad" : "muted"
-                            }
-                          ),
-                          /* @__PURE__ */ jsx6("span", { children: outcome.status === "verified" ? `Verified (${outcome.tier})` : outcome.status })
-                        ]
-                      }
-                    ) : null,
-                    insp.ok && diff ? /* @__PURE__ */ jsxs6(
-                      Button6,
-                      {
-                        onClick: () => setExpandedDiffs((prev) => ({ ...prev, [tInfo.key]: !diffOpen })),
-                        size: "xs",
-                        type: "button",
-                        variant: "ghost",
-                        children: [
-                          /* @__PURE__ */ jsx6(DisclosureCaret2, { open: diffOpen }),
-                          /* @__PURE__ */ jsxs6("span", { children: [
-                            "Diff (",
-                            diff.total_changes,
-                            ")"
-                          ] })
-                        ]
-                      }
-                    ) : null
-                  ] })
+                  /* @__PURE__ */ jsx5("div", { className: "flex items-center gap-2", children: outcome ? /* @__PURE__ */ jsxs5(
+                    Badge5,
+                    {
+                      variant: outcome.status === "verified" ? "success" : outcome.status === "conflict" ? "warn" : outcome.status === "error" ? "destructive" : "muted",
+                      children: [
+                        /* @__PURE__ */ jsx5(
+                          StatusDot,
+                          {
+                            tone: outcome.status === "verified" ? "good" : outcome.status === "conflict" ? "warn" : outcome.status === "error" ? "bad" : "muted"
+                          }
+                        ),
+                        /* @__PURE__ */ jsx5("span", { children: outcome.status === "verified" ? "Synced" : outcome.status === "running" ? "Syncing\u2026" : outcome.status })
+                      ]
+                    }
+                  ) : null })
                 ] }),
-                dec.selected && issues.length > 0 ? /* @__PURE__ */ jsx6("div", { className: "mt-2 space-y-1.5 pl-7", children: issues.map((issue, idx) => /* @__PURE__ */ jsxs6(
+                dec.selected && issues.length > 0 ? /* @__PURE__ */ jsx5("div", { className: "mt-2 space-y-1.5 pl-7", children: issues.map((issue, idx) => /* @__PURE__ */ jsxs5(
                   "div",
                   {
                     className: issue.severity === "error" ? "fmm-banner-danger" : "fmm-banner-warn",
                     children: [
-                      /* @__PURE__ */ jsx6("span", { className: "min-w-0 flex-1", children: issue.message }),
-                      /* @__PURE__ */ jsxs6("div", { className: "flex shrink-0 items-center gap-1.5", children: [
-                        issue.canKeepDefaultDelegation ? /* @__PURE__ */ jsx6(
-                          Button6,
-                          {
-                            onClick: () => setDecisions((prev) => ({
-                              ...prev,
-                              [tInfo.key]: { ...dec, keepDefaultDelegation: true }
-                            })),
-                            size: "xs",
-                            type: "button",
-                            variant: "outline",
-                            children: "Keep backend: default"
-                          }
-                        ) : null,
-                        issue.canSkipPlane ? /* @__PURE__ */ jsxs6(
-                          Button6,
+                      /* @__PURE__ */ jsx5("span", { className: "min-w-0 flex-1", children: issue.message }),
+                      /* @__PURE__ */ jsxs5("div", { className: "flex shrink-0 items-center gap-1.5", children: [
+                        issue.canSkipPlane ? /* @__PURE__ */ jsxs5(
+                          Button5,
                           {
                             onClick: () => setDecisions((prev) => ({
                               ...prev,
@@ -4498,7 +4855,7 @@ function PushDrawer({
                             ]
                           }
                         ) : null,
-                        issue.code === "missing_credentials" && issue.provider ? /* @__PURE__ */ jsxs6(
+                        issue.code === "missing_credentials" && issue.provider ? /* @__PURE__ */ jsxs5(
                           Select4,
                           {
                             onValueChange: (newProv) => setDecisions((prev) => ({
@@ -4510,8 +4867,8 @@ function PushDrawer({
                             })),
                             value: dec.providerRemap[issue.provider] ?? "",
                             children: [
-                              /* @__PURE__ */ jsx6(SelectTrigger4, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue4, { placeholder: "Remap provider\u2026" }) }),
-                              /* @__PURE__ */ jsx6(SelectContent4, { children: insp.authenticatedProviders.map((ap) => /* @__PURE__ */ jsxs6(SelectItem4, { value: ap, children: [
+                              /* @__PURE__ */ jsx5(SelectTrigger4, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue4, { placeholder: "Remap provider\u2026" }) }),
+                              /* @__PURE__ */ jsx5(SelectContent4, { children: insp.authenticatedProviders.map((ap) => /* @__PURE__ */ jsxs5(SelectItem4, { value: ap, children: [
                                 "Use ",
                                 ap
                               ] }, ap)) })
@@ -4523,154 +4880,84 @@ function PushDrawer({
                   },
                   idx
                 )) }) : null,
-                outcome?.message ? /* @__PURE__ */ jsxs6("div", { className: "mt-2 flex items-center justify-between pl-7 text-xs text-muted-foreground", children: [
-                  /* @__PURE__ */ jsx6("span", { children: outcome.message }),
-                  outcome.snapshotId ? /* @__PURE__ */ jsx6(
-                    CopyButton,
-                    {
-                      appearance: "button",
-                      buttonSize: "xs",
-                      label: `Snap ${outcome.snapshotId}`,
-                      showLabel: true,
-                      text: outcome.snapshotId
-                    }
-                  ) : null
-                ] }) : null,
-                diffOpen && diff ? /* @__PURE__ */ jsx6("div", { className: "mt-2 pl-7", children: diff.total_changes === 0 ? /* @__PURE__ */ jsx6("div", { className: "py-1 text-xs text-muted-foreground", children: "Already in sync with pack." }) : [...diff.added, ...diff.changed, ...diff.removed].slice(0, 50).map((d, idx) => /* @__PURE__ */ jsxs6("div", { className: "fmm-diff-line", children: [
-                  /* @__PURE__ */ jsx6(
-                    "span",
-                    {
-                      className: d.kind === "added" ? "fmm-diff-added" : d.kind === "removed" ? "fmm-diff-removed" : "fmm-diff-changed",
-                      children: d.kind.toUpperCase()
-                    }
-                  ),
-                  /* @__PURE__ */ jsx6("span", { className: "truncate", children: d.path }),
-                  /* @__PURE__ */ jsx6("span", { className: "truncate text-muted-foreground", children: d.before === void 0 ? "\u2014" : JSON.stringify(d.before) }),
-                  /* @__PURE__ */ jsx6("span", { className: "truncate", children: d.after === void 0 ? "\u2014" : JSON.stringify(d.after) })
-                ] }, `${d.path}-${idx}`)) }) : null
+                outcome?.message && outcome.status !== "skipped" ? /* @__PURE__ */ jsx5("div", { className: "mt-1.5 pl-7 text-xs text-muted-foreground", children: outcome.message }) : null
               ] }) }, tInfo.key);
             }) })
           ] }, machine.connectionId);
         })
       ] }),
-      outcomeList.some((o) => o.status === "verified") ? /* @__PURE__ */ jsxs6("div", { className: "fmm-banner-info", children: [
-        /* @__PURE__ */ jsx6(Codicon6, { name: "info", size: "0.9rem" }),
-        /* @__PURE__ */ jsx6("span", { children: t("workspace.activeSessionNote") })
+      outcomeList.some((o) => o.status === "verified") ? /* @__PURE__ */ jsxs5("div", { className: "fmm-banner-info", children: [
+        /* @__PURE__ */ jsx5(Codicon5, { name: "info", size: "0.9rem" }),
+        /* @__PURE__ */ jsx5("span", { children: t("workspace.activeSessionNote") })
       ] }) : null
     ] }),
-    /* @__PURE__ */ jsxs6(DialogFooter4, { children: [
-      /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => onOpenChange(false), type: "button", variant: "outline", children: "Close" }),
-      /* @__PURE__ */ jsxs6(Button6, { disabled: running || selectedCount === 0, onClick: executePush, type: "button", children: [
-        /* @__PURE__ */ jsx6(Codicon6, { name: running ? "loading" : "cloud-upload", size: "0.85rem", spinning: running }),
-        /* @__PURE__ */ jsx6("span", { children: running ? t("push.pushing") : `${t("push.runPush")} (${selectedCount})` })
+    /* @__PURE__ */ jsxs5(DialogFooter4, { children: [
+      /* @__PURE__ */ jsx5(Button5, { disabled: running, onClick: () => onOpenChange(false), type: "button", variant: "outline", children: "Close" }),
+      /* @__PURE__ */ jsxs5(Button5, { disabled: running || selectedCount === 0, onClick: executePush, type: "button", children: [
+        /* @__PURE__ */ jsx5(Codicon5, { name: running ? "loading" : "cloud-upload", size: "0.85rem", spinning: running }),
+        /* @__PURE__ */ jsx5("span", { children: running ? t("push.pushing") : `${t("push.runPush")} (${selectedCount})` })
       ] })
     ] })
   ] }) });
 }
 
-// src-desktop/components/SnapshotHistory.tsx
-import {
-  Badge as Badge7,
-  Button as Button7,
-  Codicon as Codicon7,
-  ConfirmDialog,
-  EmptyState as EmptyState2,
-  host as host2
-} from "@hermes/plugin-sdk";
-import { useState as useState7 } from "react";
-import { jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
-function SnapshotHistory({ snapshots, targets, onRestored }) {
-  const [confirmSnap, setConfirmSnap] = useState7(null);
-  if (snapshots.length === 0) {
-    return /* @__PURE__ */ jsx7(
-      EmptyState2,
-      {
-        description: "Pre-change section-scoped 0600 snapshots appear here after each push.",
-        title: "No Rollback Snapshots"
-      }
-    );
-  }
-  return /* @__PURE__ */ jsxs7("div", { className: "fmm-flat-group", children: [
-    snapshots.map((snap) => /* @__PURE__ */ jsxs7("div", { className: "fmm-flat-row", children: [
-      /* @__PURE__ */ jsxs7("div", { className: "min-w-0 flex-1", children: [
-        /* @__PURE__ */ jsxs7("div", { className: "flex flex-wrap items-center gap-2", children: [
-          /* @__PURE__ */ jsx7("span", { className: "text-sm font-medium", children: snap.label || snap.pack_name }),
-          /* @__PURE__ */ jsxs7(Badge7, { size: "xs", variant: snap.tier === "A" ? "default" : "muted", children: [
-            "Tier ",
-            snap.tier
-          ] }),
-          /* @__PURE__ */ jsx7("span", { className: "fmm-mono text-xs text-muted-foreground", children: snap.handle || snap.profile })
-        ] }),
-        /* @__PURE__ */ jsxs7("div", { className: "mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground", children: [
-          /* @__PURE__ */ jsx7("span", { className: "fmm-mono", children: snap.snapshot_id }),
-          /* @__PURE__ */ jsxs7("span", { children: [
-            "\xB7 ",
-            new Date(snap.created_at).toLocaleString()
-          ] }),
-          /* @__PURE__ */ jsxs7("span", { children: [
-            "\xB7 sections: ",
-            snap.had_keys.join(", ") || "none"
-          ] })
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxs7(Button7, { onClick: () => setConfirmSnap(snap), size: "xs", type: "button", variant: "outline", children: [
-        /* @__PURE__ */ jsx7(Codicon7, { name: "history", size: "0.8rem" }),
-        /* @__PURE__ */ jsx7("span", { children: "Restore" })
-      ] })
-    ] }, snap.snapshot_id)),
-    /* @__PURE__ */ jsx7(
-      ConfirmDialog,
-      {
-        confirmLabel: "Restore Snapshot",
-        description: confirmSnap ? `Restores sections (${confirmSnap.had_keys.join(", ")}) on ${confirmSnap.handle || confirmSnap.profile} while preserving existing target API keys.` : void 0,
-        onClose: () => setConfirmSnap(null),
-        onConfirm: async () => {
-          if (!confirmSnap) return;
-          const res = await rollbackSnapshot(confirmSnap, targets);
-          if (!res.ok) {
-            throw new Error(res.message);
-          }
-          host2.notify({ kind: "success", title: "Rollback Verified", message: res.message });
-          onRestored();
-        },
-        open: confirmSnap !== null,
-        title: "Restore Pre-Push Snapshot?"
-      }
-    )
-  ] });
-}
-
 // src-desktop/components/MatrixWorkspace.tsx
-import { Fragment as Fragment4, jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
+import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
+var EXACT_SYNC_MERGE = {
+  auxiliary: "replace",
+  delegation: "replace",
+  moa: "replace",
+  model: "patch",
+  fallback_providers: "replace",
+  providers: "patch"
+};
+function slugifyProfileName(title) {
+  const clean = title.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  return clean && /^[a-z0-9]/.test(clean) ? clean : "routing-profile";
+}
+function pruneDisabledPluginAuxSlots(pack, plugins) {
+  const disabledPrefixes = plugins.filter((p) => p.status === "disabled" && typeof p.name === "string" && p.name.length > 0).map((p) => p.name.toLowerCase().replace(/-/g, "_"));
+  if (disabledPrefixes.length === 0) return pack;
+  const customSlots = getAuxPluginSlots(pack.auxiliary);
+  const toDrop = customSlots.filter((slotKey) => {
+    const lk = slotKey.toLowerCase();
+    return disabledPrefixes.some((pref) => lk === pref || lk.startsWith(`${pref}_`));
+  });
+  if (toDrop.length === 0) return pack;
+  const next = deepClone(pack);
+  for (const k of toDrop) {
+    delete next.auxiliary[k];
+  }
+  return next;
+}
 function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const t = usePluginI18n2("fleet-model-matrix");
   const qc = useQueryClient();
-  const activeProfile = useValue(host3.state.profile);
-  const activeConnId = useValue(host3.state.connectionId);
+  const activeProfile = useValue(host2.state.profile);
+  const activeConnId = useValue(host2.state.connectionId);
   const pushOpen = useValue(pushDrawerAtom);
-  const [railMode, setRailMode] = useState8("packs");
-  const [searchText, setSearchText] = useState8("");
-  const [activeTab, setActiveTab] = useState8("auxiliary");
-  const [pack, setPack] = useState8(() => createBlankPack("fleet-prod", "Fleet Production"));
-  const [dirty, setDirty] = useState8(false);
-  const [pushPreselectKeys, setPushPreselectKeys] = useState8(void 0);
-  const [captureOpen, setCaptureOpen] = useState8(false);
-  const [captureSourceKey, setCaptureSourceKey] = useState8("");
-  const [captureName, setCaptureName] = useState8("fleet-capture");
-  const [captureTitle, setCaptureTitle] = useState8("Captured Fleet Pack");
-  const [captureIncludeModel, setCaptureIncludeModel] = useState8(false);
-  const [captureIncludeFallbacks, setCaptureIncludeFallbacks] = useState8(false);
-  const [captureIncludeProviders, setCaptureIncludeProviders] = useState8(false);
-  const [capturePulling, setCapturePulling] = useState8(false);
-  const [pullingActive, setPullingActive] = useState8(false);
+  const [railMode, setRailMode] = useState6("packs");
+  const [searchText, setSearchText] = useState6("");
+  const [activeTab, setActiveTab] = useState6("auxiliary");
+  const [pack, setPack] = useState6(
+    () => createBlankPack("live-routing", "Loading Agent\u2026")
+  );
+  const [dirty, setDirty] = useState6(false);
+  const [selectedAgentKey, setSelectedAgentKey] = useState6("");
+  const [loadingAgent, setLoadingAgent] = useState6(false);
+  const [sourcePlugins, setSourcePlugins] = useState6([]);
+  const [liveSourceInspection, setLiveSourceInspection] = useState6(null);
   const initialHydratedRef = useRef2(false);
-  const [liveSourceInspection, setLiveSourceInspection] = useState8(null);
-  const [importOpen, setImportOpen] = useState8(false);
-  const [importText, setImportText] = useState8("");
-  const [importError, setImportError] = useState8(null);
-  const [exportPack, setExportPack] = useState8(null);
-  const [exportFormat, setExportFormat] = useState8("yaml");
-  const [deleteTargetName, setDeleteTargetName] = useState8(null);
+  const [saveOpen, setSaveOpen] = useState6(false);
+  const [saveTitle, setSaveTitle] = useState6("");
+  const [saveDesc, setSaveDesc] = useState6("");
+  const [importOpen, setImportOpen] = useState6(false);
+  const [importText, setImportText] = useState6("");
+  const [importError, setImportError] = useState6(null);
+  const [exportPack, setExportPack] = useState6(null);
+  const [exportFormat, setExportFormat] = useState6("yaml");
+  const [deleteTargetName, setDeleteTargetName] = useState6(null);
+  const [restoreTarget, setRestoreTarget] = useState6(null);
   const packsQuery = useQuery({
     queryKey: ["fmm-packs"],
     queryFn: () => listStoredPacks(ctx)
@@ -4686,13 +4973,17 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     queryKey: ["fmm-fleet-targets", targetKeysSig],
     queryFn: async () => {
       const inspections2 = await inspectFleetTargetsBatched(targets, activeConnId, activeProfile);
-      return { targets, inspections: inspections2, unreachableSources: targetsQuery.data?.unreachableSources ?? [] };
+      return {
+        targets,
+        inspections: inspections2,
+        unreachableSources: targetsQuery.data?.unreachableSources ?? []
+      };
     },
     enabled: targets.length > 0,
     staleTime: 2e4
   });
   const inspections = fleetQuery.data?.inspections ?? [];
-  const preferredTarget = useMemo3(
+  const preferredTarget = useMemo4(
     () => findPreferredTarget(targets, activeConnId, activeProfile),
     [targets, activeConnId, activeProfile]
   );
@@ -4701,52 +4992,72 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     queryFn: () => listAllSnapshots(ctx, targets),
     enabled: railMode === "history" || targets.length > 0
   });
-  useEffect2(() => {
-    if (initialHydratedRef.current || !packsQuery.isSuccess) return;
-    let cancelled = false;
-    const list = packsQuery.data ?? [];
-    const storedName = getStoredActivePackName(ctx);
-    const toLoad = storedName && list.some((p) => p.name === storedName) ? storedName : list[0]?.name;
-    if (toLoad) {
-      initialHydratedRef.current = true;
-      loadStoredPack(ctx, toLoad).then((loaded) => {
-        if (!cancelled && loaded) {
-          setPack(loaded);
-          setDirty(false);
-        }
+  const upsertInspections = useCallback2(
+    (freshList) => {
+      if (freshList.length === 0) return;
+      const byKey = new Map(freshList.map((i) => [i.target.key, i]));
+      const current = qc.getQueryData(["fmm-fleet-targets", targetKeysSig]);
+      if (!current) return;
+      const updated = current.inspections.map((existing) => byKey.get(existing.target.key) ?? existing);
+      qc.setQueryData(["fmm-fleet-targets", targetKeysSig], {
+        ...current,
+        inspections: updated
       });
-      return () => {
-        cancelled = true;
-      };
-    }
-    if (!preferredTarget) return;
-    initialHydratedRef.current = true;
-    setPullingActive(true);
-    inspectTarget(preferredTarget, { foreground: true }).then((insp) => {
-      if (cancelled) return;
-      if (insp.ok) {
+    },
+    [qc, targetKeysSig]
+  );
+  const loadAgentIntoDisplay = useCallback2(
+    async (target, notify = false) => {
+      setSelectedAgentKey(target.key);
+      setLoadingAgent(true);
+      try {
+        const [insp, plugins] = await Promise.all([
+          inspectTarget(target, { foreground: true }),
+          fetchAgentPluginInventory(target.route)
+        ]);
+        setSourcePlugins(plugins);
+        if (!insp.ok) {
+          host2.notifyError(insp.error || `Could not read settings from ${target.handle}`, "Load Failed");
+          return;
+        }
         setLiveSourceInspection(insp);
-        const slug = `${preferredTarget.targetProfile.replace(/[^a-zA-Z0-9._-]/g, "-") || "default"}-live`;
-        const hydrated = capturePackFromConfig(insp.rawConfig, {
-          name: slug,
-          title: `${preferredTarget.displayName || preferredTarget.targetProfile} (Live)`,
-          source_hint: insp.target.handle
+        upsertInspections([insp]);
+        const title = target.displayName || target.targetProfile;
+        const captured = capturePackFromConfig(insp.rawConfig, {
+          name: slugifyProfileName(title),
+          title,
+          source_hint: target.handle,
+          merge_mode: EXACT_SYNC_MERGE
         });
-        setPack(hydrated);
+        const cleaned = pruneDisabledPluginAuxSlots(captured, plugins);
+        setPack(cleaned);
         setDirty(false);
+        if (notify) {
+          host2.notify({
+            kind: "success",
+            title: "Agent Loaded",
+            message: `Loaded live model routing from ${title} (${target.handle})`
+          });
+        }
+      } catch (err) {
+        host2.notifyError(err, "Could not load agent settings");
+      } finally {
+        setLoadingAgent(false);
       }
-    }).finally(() => {
-      if (!cancelled) setPullingActive(false);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [ctx, packsQuery.isSuccess, packsQuery.data, preferredTarget]);
-  const selectPack = async (summary) => {
+    },
+    [upsertInspections]
+  );
+  useEffect2(() => {
+    if (initialHydratedRef.current || !preferredTarget) return;
+    initialHydratedRef.current = true;
+    void loadAgentIntoDisplay(preferredTarget, false);
+  }, [preferredTarget, loadAgentIntoDisplay]);
+  const selectSavedProfile = async (summary) => {
     const loaded = await loadStoredPack(ctx, summary.name);
     if (loaded) {
-      setPack(loaded);
+      setPack({ ...loaded, merge_mode: { ...EXACT_SYNC_MERGE, ...loaded.merge_mode } });
       setDirty(false);
+      setSelectedAgentKey("");
       setStoredActivePackName(ctx, loaded.name);
     }
   };
@@ -4754,100 +5065,30 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     setPack((prev) => updater(prev));
     setDirty(true);
   };
-  const handleSavePack = async () => {
+  const openSaveDialog = () => {
+    setSaveTitle(pack.title || "My Routing Profile");
+    setSaveDesc(pack.description || "");
+    setSaveOpen(true);
+  };
+  const handleConfirmSaveProfile = async () => {
+    const cleanTitle = saveTitle.trim() || "My Routing Profile";
+    const slug = slugifyProfileName(cleanTitle);
     try {
-      const saved = await saveStoredPack(ctx, pack);
+      const toSave = {
+        ...pack,
+        name: slug,
+        title: cleanTitle,
+        description: saveDesc.trim() || pack.description
+      };
+      const saved = await saveStoredPack(ctx, toSave);
       setPack(saved);
       setDirty(false);
       setStoredActivePackName(ctx, saved.name);
+      setSaveOpen(false);
       await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-      await qc.invalidateQueries({ queryKey: ["fmm-fleet-targets"] });
-      host3.notify({ kind: "success", title: "Pack Saved", message: `Saved pack "${saved.title}"` });
+      host2.notify({ kind: "success", title: "Profile Saved", message: `Saved "${saved.title}"` });
     } catch (err) {
-      host3.notifyError(err, "Could not save pack");
-    }
-  };
-  const handlePullActiveAgent = async () => {
-    const target = preferredTarget;
-    if (!target) {
-      host3.notifyError("No reachable local agent found to pull from.", "Pull Failed");
-      return;
-    }
-    setPullingActive(true);
-    try {
-      const insp = await inspectTarget(target, { foreground: true });
-      if (!insp.ok) {
-        host3.notifyError(insp.error || `Could not inspect ${target.handle}`, "Pull Failed");
-        return;
-      }
-      setLiveSourceInspection(insp);
-      const pulled = capturePackFromConfig(insp.rawConfig, {
-        name: pack.name,
-        title: pack.title,
-        source_hint: insp.target.handle,
-        scope: pack.scope
-      });
-      const summary = summarizePack(pulled);
-      setPack(pulled);
-      setDirty(true);
-      host3.notify({
-        kind: "success",
-        title: "Pulled Live Settings",
-        message: `Loaded ${summary.aux_configured_count} aux slot(s), ${summary.routes_count} route(s), and ${summary.moa_presets_count} MoA preset(s) from ${insp.target.handle}`
-      });
-    } catch (err) {
-      host3.notifyError(err, "Could not pull active agent");
-    } finally {
-      setPullingActive(false);
-    }
-  };
-  useEffect2(() => {
-    if (captureOpen && !captureSourceKey && preferredTarget) {
-      setCaptureSourceKey(preferredTarget.key);
-    }
-  }, [captureOpen, captureSourceKey, preferredTarget]);
-  const handleCapture = async () => {
-    const selectedTarget = targets.find((t2) => t2.key === captureSourceKey);
-    if (!selectedTarget) {
-      host3.notifyError("Select a reachable source agent first.", "Capture Failed");
-      return;
-    }
-    setCapturePulling(true);
-    try {
-      const liveInsp = await inspectTarget(selectedTarget, { foreground: true });
-      if (!liveInsp.ok) {
-        host3.notifyError(liveInsp.error || `Could not read settings from ${selectedTarget.handle}`, "Capture Failed");
-        return;
-      }
-      setLiveSourceInspection(liveInsp);
-      const cleanName = captureName.trim().replace(/[^a-zA-Z0-9._-]/g, "-") || "fleet-capture";
-      const captured = capturePackFromConfig(liveInsp.rawConfig, {
-        name: cleanName,
-        title: captureTitle.trim() || cleanName,
-        source_hint: liveInsp.target.handle,
-        scope: {
-          model: captureIncludeModel,
-          fallback_providers: captureIncludeFallbacks,
-          providers: captureIncludeProviders
-        }
-      });
-      const saved = await saveStoredPack(ctx, captured);
-      const summary = summarizePack(saved);
-      setPack(saved);
-      setDirty(false);
-      setStoredActivePackName(ctx, saved.name);
-      setCaptureOpen(false);
-      await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-      await qc.invalidateQueries({ queryKey: ["fmm-fleet-targets"] });
-      host3.notify({
-        kind: "success",
-        title: "Pack Captured",
-        message: `Captured ${summary.aux_configured_count} aux slot(s), ${summary.routes_count} route(s), and ${summary.moa_presets_count} MoA preset(s) from ${liveInsp.target.handle}`
-      });
-    } catch (err) {
-      host3.notifyError(err, "Could not capture pack");
-    } finally {
-      setCapturePulling(false);
+      host2.notifyError(err, "Could not save profile");
     }
   };
   const handleImport = async () => {
@@ -4857,19 +5098,19 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       const saved = await saveStoredPack(ctx, parsed);
       setPack(saved);
       setDirty(false);
+      setSelectedAgentKey("");
       setStoredActivePackName(ctx, saved.name);
       setImportOpen(false);
       setImportText("");
       await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-      await qc.invalidateQueries({ queryKey: ["fmm-fleet-targets"] });
-      host3.notify({ kind: "success", title: "Pack Imported", message: `Imported pack "${saved.title}"` });
+      host2.notify({ kind: "success", title: "Profile Imported", message: `Imported "${saved.title}"` });
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err));
     }
   };
-  const validationIssues = useMemo3(() => validatePack(pack), [pack]);
+  const validationIssues = useMemo4(() => validatePack(pack), [pack]);
   const errorIssues = validationIssues.filter((i) => i.severity === "error");
-  const filteredPacks = useMemo3(() => {
+  const filteredPacks = useMemo4(() => {
     const q = searchText.trim().toLowerCase();
     const list = packsQuery.data ?? [];
     if (!q) return list;
@@ -4877,7 +5118,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       (p) => p.name.toLowerCase().includes(q) || p.title.toLowerCase().includes(q) || p.description.toLowerCase().includes(q)
     );
   }, [packsQuery.data, searchText]);
-  const filteredSnapshots = useMemo3(() => {
+  const filteredSnapshots = useMemo4(() => {
     const q = searchText.trim().toLowerCase();
     const list = snapshotsQuery.data ?? [];
     if (!q) return list;
@@ -4886,7 +5127,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     );
   }, [snapshotsQuery.data, searchText]);
   const toggleScope = (plane) => {
-    const sourceInsp = (pack.source_hint ? inspections.find((i) => i.ok && i.target.handle === pack.source_hint) : void 0) ?? (preferredTarget ? inspections.find((i) => i.ok && i.target.key === preferredTarget.key) : void 0) ?? liveSourceInspection;
+    const sourceInsp = (selectedAgentKey ? inspections.find((i) => i.ok && i.target.key === selectedAgentKey) : void 0) ?? liveSourceInspection ?? (preferredTarget ? inspections.find((i) => i.ok && i.target.key === preferredTarget.key) : void 0);
     updatePack((prev) => {
       const enabling = !prev.scope[plane];
       const next = {
@@ -4908,62 +5149,90 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       return next;
     });
   };
-  const globalMergeMode = pack.merge_mode.moa === "patch" && pack.merge_mode.delegation === "patch" ? "patch" : "replace";
-  const setGlobalMergeMode = (mode) => {
-    updatePack((prev) => ({
-      ...prev,
-      merge_mode: {
-        ...prev.merge_mode,
-        auxiliary: mode === "replace" ? "replace" : "patch",
-        delegation: mode,
-        moa: mode
-      }
-    }));
-  };
-  const availableProfilesOnActive = useMemo3(
-    () => inspections.filter((i) => i.target.connectionId === (activeConnId || "local")).map((i) => i.target.targetProfile),
-    [activeConnId, inspections]
+  const availableProfilesOnActive = useMemo4(
+    () => targets.filter((tgt) => tgt.connectionId === (activeConnId || "local")).map((tgt) => tgt.targetProfile),
+    [activeConnId, targets]
   );
-  return /* @__PURE__ */ jsxs8("div", { className: "fmm-root", children: [
-    /* @__PURE__ */ jsx8(
+  const reachableTargets = useMemo4(() => targets.filter((tgt) => tgt.reachable), [targets]);
+  const selectedTargetObj = useMemo4(
+    () => targets.find((tgt) => tgt.key === selectedAgentKey) ?? null,
+    [targets, selectedAgentKey]
+  );
+  return /* @__PURE__ */ jsxs6("div", { className: "fmm-root", children: [
+    /* @__PURE__ */ jsx6(
       PanelHeader,
       {
-        actions: /* @__PURE__ */ jsxs8("div", { className: "fmm-header-controls", children: [
-          /* @__PURE__ */ jsxs8(Button8, { onClick: handleSavePack, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
-            /* @__PURE__ */ jsx8(Codicon8, { name: "save", size: "0.85rem" }),
-            /* @__PURE__ */ jsx8("span", { children: t("workspace.savePack") })
+        actions: /* @__PURE__ */ jsxs6("div", { className: "fmm-header-controls", children: [
+          /* @__PURE__ */ jsxs6(Button6, { onClick: openSaveDialog, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
+            /* @__PURE__ */ jsx6(Codicon6, { name: "save", size: "0.85rem" }),
+            /* @__PURE__ */ jsx6("span", { children: t("workspace.savePack") })
           ] }),
-          /* @__PURE__ */ jsxs8(
-            Button8,
+          /* @__PURE__ */ jsxs6(
+            Button6,
             {
-              disabled: errorIssues.length > 0,
-              onClick: () => {
-                setPushPreselectKeys(void 0);
-                pushDrawerAtom.set(true);
-              },
+              disabled: errorIssues.length > 0 || loadingAgent,
+              onClick: () => pushDrawerAtom.set(true),
               size: "sm",
               type: "button",
               variant: "default",
               children: [
-                /* @__PURE__ */ jsx8(Codicon8, { name: "cloud-upload", size: "0.85rem" }),
-                /* @__PURE__ */ jsx8("span", { children: t("workspace.pushCta") })
+                /* @__PURE__ */ jsx6(Codicon6, { name: "cloud-upload", size: "0.85rem" }),
+                /* @__PURE__ */ jsx6("span", { children: t("workspace.pushCta") })
               ]
             }
           )
         ] }),
-        meta: dirty ? /* @__PURE__ */ jsx8(Badge8, { size: "xs", variant: "warn", children: t("workspace.unsavedChanges") }) : /* @__PURE__ */ jsx8("span", { className: "fmm-mono text-xs text-muted-foreground", children: pack.name }),
-        subtitle: pack.source_hint ? `${t("plugin.subtitle")} \xB7 captured from ${pack.source_hint}` : t("plugin.subtitle"),
+        meta: dirty ? /* @__PURE__ */ jsx6(Badge6, { size: "xs", variant: "warn", children: t("workspace.unsavedChanges") }) : loadingAgent ? /* @__PURE__ */ jsx6(Badge6, { size: "xs", variant: "muted", children: "Loading\u2026" }) : null,
+        subtitle: pack.source_hint ? `Loaded from ${pack.source_hint}` : t("plugin.subtitle"),
         title: pack.title || t("plugin.title")
       }
     ),
-    /* @__PURE__ */ jsxs8("div", { className: "fmm-scope-bar", children: [
-      /* @__PURE__ */ jsxs8("div", { className: "fmm-scope-pills", children: [
-        /* @__PURE__ */ jsx8("span", { className: "fmm-signal mr-1", children: t("workspace.scopeLabel") }),
+    /* @__PURE__ */ jsxs6("div", { className: "fmm-scope-bar", children: [
+      /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-2", children: [
+        /* @__PURE__ */ jsx6("span", { className: "fmm-signal", children: "Agent" }),
+        /* @__PURE__ */ jsxs6(
+          Select5,
+          {
+            disabled: loadingAgent || reachableTargets.length === 0,
+            onValueChange: (key) => {
+              const tgt = targets.find((x) => x.key === key);
+              if (tgt) void loadAgentIntoDisplay(tgt, true);
+            },
+            value: selectedAgentKey,
+            children: [
+              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-60", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Choose an agent to load\u2026" }) }),
+              /* @__PURE__ */ jsx6(SelectContent5, { children: reachableTargets.map((tgt) => /* @__PURE__ */ jsxs6(SelectItem5, { value: tgt.key, children: [
+                tgt.displayName || tgt.targetProfile,
+                " (",
+                tgt.handle,
+                ")",
+                tgt.connectionKind !== "local" ? ` \xB7 ${tgt.connectionLabel}` : ""
+              ] }, tgt.key)) })
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsxs6(
+          Button6,
+          {
+            disabled: loadingAgent || !selectedTargetObj,
+            onClick: () => selectedTargetObj && void loadAgentIntoDisplay(selectedTargetObj, true),
+            size: "xs",
+            type: "button",
+            variant: "ghost",
+            children: [
+              /* @__PURE__ */ jsx6(Codicon6, { name: loadingAgent ? "loading" : "refresh", size: "0.8rem", spinning: loadingAgent }),
+              /* @__PURE__ */ jsx6("span", { children: "Reload" })
+            ]
+          }
+        )
+      ] }),
+      /* @__PURE__ */ jsxs6("div", { className: "fmm-scope-pills", children: [
+        /* @__PURE__ */ jsx6("span", { className: "fmm-signal mr-1", children: t("workspace.scopeLabel") }),
         [
           ["auxiliary", "Auxiliary"],
-          ["delegation", "Delegation Routes"],
-          ["moa", "MoA Presets"]
-        ].map(([key, label]) => /* @__PURE__ */ jsxs8(
+          ["delegation", "Delegation"],
+          ["moa", "MoA"]
+        ].map(([key, label]) => /* @__PURE__ */ jsxs6(
           "button",
           {
             className: "fmm-scope-chip",
@@ -4971,18 +5240,18 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             onClick: () => toggleScope(key),
             type: "button",
             children: [
-              /* @__PURE__ */ jsx8(Codicon8, { name: pack.scope[key] ? "check" : "circle-outline", size: "0.75rem" }),
-              /* @__PURE__ */ jsx8("span", { children: label })
+              /* @__PURE__ */ jsx6(Codicon6, { name: pack.scope[key] ? "check" : "circle-outline", size: "0.75rem" }),
+              /* @__PURE__ */ jsx6("span", { children: label })
             ]
           },
           key
         )),
-        /* @__PURE__ */ jsx8(Separator, { className: "mx-1 h-4", orientation: "vertical" }),
+        /* @__PURE__ */ jsx6(Separator, { className: "mx-1 h-4", orientation: "vertical" }),
         [
-          ["model", "Main Model (Opt-in)"],
-          ["fallback_providers", "Fallbacks (Opt-in)"],
-          ["providers", "Provider Stubs (Opt-in)"]
-        ].map(([key, label]) => /* @__PURE__ */ jsxs8(
+          ["model", "Main Model"],
+          ["fallback_providers", "Fallbacks"],
+          ["providers", "Providers"]
+        ].map(([key, label]) => /* @__PURE__ */ jsxs6(
           "button",
           {
             className: "fmm-scope-chip",
@@ -4991,91 +5260,28 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             onClick: () => toggleScope(key),
             type: "button",
             children: [
-              /* @__PURE__ */ jsx8(Codicon8, { name: pack.scope[key] ? "check" : "add", size: "0.75rem" }),
-              /* @__PURE__ */ jsx8("span", { children: label })
+              /* @__PURE__ */ jsx6(Codicon6, { name: pack.scope[key] ? "check" : "add", size: "0.75rem" }),
+              /* @__PURE__ */ jsx6("span", { children: label })
             ]
           },
           key
         ))
-      ] }),
-      /* @__PURE__ */ jsxs8("div", { className: "flex items-center gap-2", children: [
-        /* @__PURE__ */ jsx8("span", { className: "fmm-signal", children: t("workspace.mergeLabel") }),
-        /* @__PURE__ */ jsx8(
-          SegmentedControl3,
-          {
-            onChange: setGlobalMergeMode,
-            options: [
-              { id: "replace", label: t("workspace.mergeReplace") },
-              { id: "patch", label: t("workspace.mergePatch") }
-            ],
-            sizing: "content",
-            value: globalMergeMode
-          }
-        )
       ] })
     ] }),
-    errorIssues.length > 0 ? /* @__PURE__ */ jsx8("div", { className: "px-5 pt-3", children: /* @__PURE__ */ jsx8("div", { className: "fmm-banner-danger", children: /* @__PURE__ */ jsxs8("div", { children: [
-      /* @__PURE__ */ jsxs8("strong", { children: [
+    errorIssues.length > 0 ? /* @__PURE__ */ jsx6("div", { className: "px-5 pt-3", children: /* @__PURE__ */ jsx6("div", { className: "fmm-banner-danger", children: /* @__PURE__ */ jsxs6("div", { children: [
+      /* @__PURE__ */ jsxs6("strong", { children: [
         errorIssues.length,
-        " validation error(s) must be resolved before pushing:"
+        " error(s) to fix before pushing:"
       ] }),
       " ",
       errorIssues[0].message
     ] }) }) }) : null,
-    /* @__PURE__ */ jsxs8(PanelBody, { className: "fmm-panel-body", children: [
-      /* @__PURE__ */ jsxs8("div", { className: "fmm-rail-col", children: [
-        /* @__PURE__ */ jsxs8("div", { className: "fmm-rail-actions", children: [
-          /* @__PURE__ */ jsxs8(
-            Button8,
-            {
-              disabled: pullingActive || !preferredTarget,
-              onClick: handlePullActiveAgent,
-              size: "sm",
-              type: "button",
-              variant: "secondary",
-              children: [
-                /* @__PURE__ */ jsx8(Codicon8, { name: pullingActive ? "loading" : "sync", size: "0.85rem", spinning: pullingActive }),
-                /* @__PURE__ */ jsx8("span", { children: pullingActive ? "Pulling Active Agent\u2026" : "Pull Active Agent" })
-              ]
-            }
-          ),
-          /* @__PURE__ */ jsxs8(
-            Button8,
-            {
-              onClick: () => {
-                if (preferredTarget) setCaptureSourceKey(preferredTarget.key);
-                setCaptureOpen(true);
-              },
-              size: "sm",
-              type: "button",
-              variant: "outline",
-              children: [
-                /* @__PURE__ */ jsx8(Codicon8, { name: "device-camera", size: "0.85rem" }),
-                /* @__PURE__ */ jsx8("span", { children: t("library.captureBtn") })
-              ]
-            }
-          ),
-          /* @__PURE__ */ jsxs8("div", { className: "flex items-center gap-1.5", children: [
-            /* @__PURE__ */ jsxs8(
-              Button8,
-              {
-                className: "flex-1",
-                onClick: () => {
-                  const n = `pack-${(packsQuery.data?.length ?? 0) + 1}`;
-                  setPack(createBlankPack(n, `New Pack ${(packsQuery.data?.length ?? 0) + 1}`));
-                  setDirty(true);
-                },
-                size: "xs",
-                type: "button",
-                variant: "outline",
-                children: [
-                  /* @__PURE__ */ jsx8(Codicon8, { name: "add", size: "0.75rem" }),
-                  /* @__PURE__ */ jsx8("span", { children: "New" })
-                ]
-              }
-            ),
-            /* @__PURE__ */ jsxs8(
-              Button8,
+    /* @__PURE__ */ jsxs6(PanelBody, { className: "fmm-panel-body", children: [
+      /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-col", children: [
+        /* @__PURE__ */ jsxs6("div", { className: "fmm-rail-actions", children: [
+          /* @__PURE__ */ jsxs6("div", { className: "flex items-center gap-1.5", children: [
+            /* @__PURE__ */ jsxs6(
+              Button6,
               {
                 className: "flex-1",
                 onClick: () => {
@@ -5086,14 +5292,28 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                 type: "button",
                 variant: "outline",
                 children: [
-                  /* @__PURE__ */ jsx8(Codicon8, { name: "cloud-download", size: "0.75rem" }),
-                  /* @__PURE__ */ jsx8("span", { children: "Import" })
+                  /* @__PURE__ */ jsx6(Codicon6, { name: "cloud-download", size: "0.75rem" }),
+                  /* @__PURE__ */ jsx6("span", { children: "Import" })
+                ]
+              }
+            ),
+            /* @__PURE__ */ jsxs6(
+              Button6,
+              {
+                className: "flex-1",
+                onClick: () => setExportPack(pack),
+                size: "xs",
+                type: "button",
+                variant: "outline",
+                children: [
+                  /* @__PURE__ */ jsx6(Codicon6, { name: "export", size: "0.75rem" }),
+                  /* @__PURE__ */ jsx6("span", { children: "Export" })
                 ]
               }
             )
           ] }),
-          /* @__PURE__ */ jsx8(
-            SegmentedControl3,
+          /* @__PURE__ */ jsx6(
+            SegmentedControl4,
             {
               className: "w-full",
               onChange: setRailMode,
@@ -5105,24 +5325,24 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             }
           )
         ] }),
-        /* @__PURE__ */ jsx8(
+        /* @__PURE__ */ jsx6(
           PanelList,
           {
             className: "fmm-panel-list",
             onSearchChange: setSearchText,
             searchPlaceholder: t("library.searchPlaceholder"),
             searchValue: searchText,
-            children: railMode === "packs" ? filteredPacks.length === 0 ? /* @__PURE__ */ jsx8(
+            children: railMode === "packs" ? filteredPacks.length === 0 ? /* @__PURE__ */ jsx6(
               PanelEmpty,
               {
                 description: t("library.emptyPacksDesc"),
                 icon: "layers",
                 title: t("library.emptyPacks")
               }
-            ) : filteredPacks.map((summary) => /* @__PURE__ */ jsx8("div", { className: "mb-1", children: /* @__PURE__ */ jsx8(
+            ) : filteredPacks.map((summary) => /* @__PURE__ */ jsx6("div", { className: "mb-1", children: /* @__PURE__ */ jsx6(
               PanelListRow,
               {
-                active: pack.name === summary.name,
+                active: !selectedAgentKey && pack.name === summary.name,
                 icon: "layers",
                 menuItems: [
                   {
@@ -5135,43 +5355,43 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                   },
                   {
                     icon: "trash",
-                    label: "Delete Pack",
+                    label: "Delete Profile",
                     tone: "danger",
                     onSelect: () => setDeleteTargetName(summary.name)
                   }
                 ],
-                meta: /* @__PURE__ */ jsxs8("span", { className: "flex items-center gap-1", children: [
-                  summary.scope.auxiliary ? /* @__PURE__ */ jsxs8(PanelPill, { tone: "muted", children: [
+                meta: /* @__PURE__ */ jsxs6("span", { className: "flex items-center gap-1", children: [
+                  summary.scope.auxiliary ? /* @__PURE__ */ jsxs6(PanelPill, { tone: "muted", children: [
                     "AUX ",
                     summary.aux_configured_count
                   ] }) : null,
-                  summary.scope.delegation ? /* @__PURE__ */ jsxs8(PanelPill, { tone: "muted", children: [
+                  summary.scope.delegation ? /* @__PURE__ */ jsxs6(PanelPill, { tone: "muted", children: [
                     "R ",
                     summary.routes_count
                   ] }) : null,
-                  summary.scope.moa ? /* @__PURE__ */ jsxs8(PanelPill, { tone: "muted", children: [
+                  summary.scope.moa ? /* @__PURE__ */ jsxs6(PanelPill, { tone: "muted", children: [
                     "MOA ",
                     summary.moa_presets_count
                   ] }) : null
                 ] }),
-                onSelect: () => selectPack(summary),
+                onSelect: () => void selectSavedProfile(summary),
                 rowKey: summary.name,
                 title: summary.title
               }
-            ) }, summary.name)) : filteredSnapshots.length === 0 ? /* @__PURE__ */ jsx8(
+            ) }, summary.name)) : filteredSnapshots.length === 0 ? /* @__PURE__ */ jsx6(
               PanelEmpty,
               {
                 description: t("library.emptySnapshotsDesc"),
                 icon: "history",
                 title: t("library.emptySnapshots")
               }
-            ) : filteredSnapshots.map((snap) => /* @__PURE__ */ jsx8(
+            ) : filteredSnapshots.map((snap) => /* @__PURE__ */ jsx6(
               PanelListRow,
               {
                 active: false,
                 icon: "history",
-                meta: `Tier ${snap.tier}`,
-                onSelect: () => setActiveTab("drift"),
+                meta: "Restore",
+                onSelect: () => setRestoreTarget(snap),
                 rowKey: snap.snapshot_id,
                 title: `${snap.handle || snap.profile} \xB7 ${snap.pack_name}`
               },
@@ -5180,35 +5400,19 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           }
         )
       ] }),
-      /* @__PURE__ */ jsxs8(PanelDetail, { children: [
-        /* @__PURE__ */ jsxs8("div", { className: "fmm-tabs-bar", children: [
-          /* @__PURE__ */ jsx8(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs8(TabsList, { children: [
-            /* @__PURE__ */ jsx8(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
-            /* @__PURE__ */ jsx8(TabsTrigger, { value: "delegation", children: t("workspace.tabDelegation") }),
-            /* @__PURE__ */ jsx8(TabsTrigger, { value: "moa", children: t("workspace.tabMoa") }),
-            /* @__PURE__ */ jsx8(TabsTrigger, { value: "drift", children: t("workspace.tabDrift") })
-          ] }) }),
-          /* @__PURE__ */ jsx8("div", { className: "flex items-center gap-2", children: /* @__PURE__ */ jsxs8(
-            Button8,
-            {
-              onClick: () => setExportPack(pack),
-              size: "xs",
-              type: "button",
-              variant: "ghost",
-              children: [
-                /* @__PURE__ */ jsx8(Codicon8, { name: "export", size: "0.8rem" }),
-                /* @__PURE__ */ jsx8("span", { children: t("library.exportBtn") })
-              ]
-            }
-          ) })
-        ] }),
-        /* @__PURE__ */ jsxs8("div", { className: "pt-2", children: [
-          pack.scope.model && activeTab !== "drift" ? /* @__PURE__ */ jsxs8("div", { className: "fmm-section mb-4", children: [
-            /* @__PURE__ */ jsx8(PanelSectionLabel, { className: "mb-2", children: "Primary Agent Model (Opt-in)" }),
-            /* @__PURE__ */ jsx8("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx8("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx8("div", { className: "w-full", children: /* @__PURE__ */ jsx8(
+      /* @__PURE__ */ jsxs6(PanelDetail, { children: [
+        /* @__PURE__ */ jsx6("div", { className: "fmm-tabs-bar", children: /* @__PURE__ */ jsx6(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs6(TabsList, { children: [
+          /* @__PURE__ */ jsx6(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
+          /* @__PURE__ */ jsx6(TabsTrigger, { value: "delegation", children: t("workspace.tabDelegation") }),
+          /* @__PURE__ */ jsx6(TabsTrigger, { value: "moa", children: t("workspace.tabMoa") })
+        ] }) }) }),
+        /* @__PURE__ */ jsxs6("div", { className: "pt-2", children: [
+          pack.scope.model ? /* @__PURE__ */ jsxs6("div", { className: "fmm-section mb-4", children: [
+            /* @__PURE__ */ jsx6(PanelSectionLabel, { className: "mb-2", children: "Primary Agent Model (Opt-in)" }),
+            /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group", children: /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
               ListRow4,
               {
-                action: /* @__PURE__ */ jsx8(
+                action: /* @__PURE__ */ jsx6(
                   ModelSlotPicker,
                   {
                     allowAuto: false,
@@ -5228,12 +5432,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                     reasoningEffort: pack.model?.reasoning_effort || ""
                   }
                 ),
-                description: "Included only because Main Model (Opt-in) is enabled for this pack.",
+                description: "Included because Main Model is toggled on for this push.",
                 title: "Primary Model"
               }
             ) }) }) })
           ] }) : null,
-          activeTab === "auxiliary" ? /* @__PURE__ */ jsx8(
+          activeTab === "auxiliary" ? /* @__PURE__ */ jsx6(
             AuxiliaryEditor,
             {
               auxiliary: pack.auxiliary,
@@ -5243,7 +5447,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               profile: activeProfile
             }
           ) : null,
-          activeTab === "delegation" ? /* @__PURE__ */ jsx8(
+          activeTab === "delegation" ? /* @__PURE__ */ jsx6(
             DelegationEditor,
             {
               availableProfiles: availableProfilesOnActive,
@@ -5254,7 +5458,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               profile: activeProfile
             }
           ) : null,
-          activeTab === "moa" ? /* @__PURE__ */ jsx8(
+          activeTab === "moa" ? /* @__PURE__ */ jsx6(
             MoaEditor,
             {
               disabled: !pack.scope.moa,
@@ -5263,213 +5467,84 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               ownerConnectionId: activeConnId ?? void 0,
               profile: activeProfile
             }
-          ) : null,
-          activeTab === "drift" ? /* @__PURE__ */ jsxs8("div", { className: "space-y-6", children: [
-            fleetQuery.error ? /* @__PURE__ */ jsx8(
-              ErrorState,
-              {
-                description: String(fleetQuery.error),
-                title: "Could not enumerate connected fleet"
-              }
-            ) : /* @__PURE__ */ jsx8(
-              DriftMatrix,
-              {
-                inspections,
-                loading: fleetQuery.isFetching,
-                onOpenPushForTarget: (targetKey) => {
-                  setPushPreselectKeys([targetKey]);
-                  pushDrawerAtom.set(true);
-                },
-                onPullTargetIntoPack: (insp) => {
-                  const pulled = capturePackFromConfig(insp.rawConfig, {
-                    name: pack.name,
-                    title: pack.title,
-                    source_hint: insp.target.handle,
-                    scope: pack.scope
-                  });
-                  setPack(pulled);
-                  setDirty(true);
-                  host3.notify({
-                    kind: "info",
-                    title: "Pulled Live Routing",
-                    message: `Pulled routing state from ${insp.target.handle} into "${pack.title}"`
-                  });
-                },
-                onRefresh: () => fleetQuery.refetch(),
-                pack
-              }
-            ),
-            /* @__PURE__ */ jsxs8("div", { className: "fmm-section", children: [
-              /* @__PURE__ */ jsxs8("div", { className: "fmm-section-head", children: [
-                /* @__PURE__ */ jsx8("h3", { className: "fmm-section-title", children: "Rollback History" }),
-                /* @__PURE__ */ jsxs8(Button8, { onClick: () => snapshotsQuery.refetch(), size: "xs", type: "button", variant: "ghost", children: [
-                  /* @__PURE__ */ jsx8(Codicon8, { name: "refresh", size: "0.8rem" }),
-                  /* @__PURE__ */ jsx8("span", { children: "Refresh" })
-                ] })
-              ] }),
-              /* @__PURE__ */ jsx8(
-                SnapshotHistory,
-                {
-                  onRestored: () => {
-                    fleetQuery.refetch();
-                    snapshotsQuery.refetch();
-                  },
-                  snapshots: snapshotsQuery.data ?? [],
-                  targets
-                }
-              )
-            ] })
-          ] }) : null,
-          activeTab !== "drift" ? /* @__PURE__ */ jsxs8("div", { className: "fmm-section mt-6", children: [
-            /* @__PURE__ */ jsx8(PanelSectionLabel, { className: "mb-2", children: "Pack Identity" }),
-            /* @__PURE__ */ jsxs8("div", { className: "fmm-flat-group", children: [
-              /* @__PURE__ */ jsx8("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx8("div", { className: "w-full", children: /* @__PURE__ */ jsx8(
-                ListRow4,
-                {
-                  action: /* @__PURE__ */ jsx8(
-                    Input5,
-                    {
-                      className: "w-64",
-                      onChange: (e) => updatePack((prev) => ({ ...prev, title: e.target.value })),
-                      value: pack.title
-                    }
-                  ),
-                  description: "Display title shown in Pack Library and Push Drawer",
-                  title: "Pack Title"
-                }
-              ) }) }),
-              /* @__PURE__ */ jsx8("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx8("div", { className: "w-full", children: /* @__PURE__ */ jsx8(
-                ListRow4,
-                {
-                  action: /* @__PURE__ */ jsx8(
-                    Input5,
-                    {
-                      className: "fmm-mono w-64",
-                      onChange: (e) => updatePack((prev) => ({
-                        ...prev,
-                        name: e.target.value.replace(/[^a-zA-Z0-9._-]/g, "-")
-                      })),
-                      value: pack.name
-                    }
-                  ),
-                  description: "Unique slug used by CLI and RPC (^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)",
-                  title: "Pack Slug"
-                }
-              ) }) })
-            ] })
-          ] }) : null
+          ) : null
         ] })
       ] })
     ] }),
-    /* @__PURE__ */ jsx8(Dialog5, { onOpenChange: setCaptureOpen, open: captureOpen, children: /* @__PURE__ */ jsxs8(DialogContent5, { children: [
-      /* @__PURE__ */ jsxs8(DialogHeader5, { children: [
-        /* @__PURE__ */ jsx8(DialogTitle5, { children: t("library.captureBtn") }),
-        /* @__PURE__ */ jsx8(DialogDescription5, { children: "Reads Auxiliary, Delegation, and MoA config from any live agent while stripping all API keys and secrets." })
+    /* @__PURE__ */ jsx6(Dialog5, { onOpenChange: setSaveOpen, open: saveOpen, children: /* @__PURE__ */ jsxs6(DialogContent5, { children: [
+      /* @__PURE__ */ jsxs6(DialogHeader5, { children: [
+        /* @__PURE__ */ jsx6(DialogTitle5, { children: "Save Settings Profile" }),
+        /* @__PURE__ */ jsx6(DialogDescription5, { children: "Saves these model routing settings as a reusable, secret-free profile you can load and push anytime." })
       ] }),
-      /* @__PURE__ */ jsxs8("div", { className: "space-y-3 py-2", children: [
-        /* @__PURE__ */ jsxs8("div", { children: [
-          /* @__PURE__ */ jsx8("div", { className: "fmm-signal mb-1", children: "Source Agent" }),
-          /* @__PURE__ */ jsxs8(Select5, { onValueChange: setCaptureSourceKey, value: captureSourceKey, children: [
-            /* @__PURE__ */ jsx8(SelectTrigger5, { className: "w-full", children: /* @__PURE__ */ jsx8(SelectValue5, { placeholder: "Choose a reachable agent\u2026" }) }),
-            /* @__PURE__ */ jsx8(SelectContent5, { children: targets.filter((tgt) => tgt.reachable).map((tgt) => /* @__PURE__ */ jsxs8(SelectItem5, { value: tgt.key, children: [
-              tgt.handle,
-              " (",
-              tgt.connectionLabel,
-              ")"
-            ] }, tgt.key)) })
-          ] })
-        ] }),
-        /* @__PURE__ */ jsxs8("div", { children: [
-          /* @__PURE__ */ jsx8("div", { className: "fmm-signal mb-1", children: "Pack Title" }),
-          /* @__PURE__ */ jsx8(Input5, { onChange: (e) => setCaptureTitle(e.target.value), value: captureTitle })
-        ] }),
-        /* @__PURE__ */ jsxs8("div", { children: [
-          /* @__PURE__ */ jsx8("div", { className: "fmm-signal mb-1", children: "Pack Slug" }),
-          /* @__PURE__ */ jsx8(
+      /* @__PURE__ */ jsxs6("div", { className: "space-y-3 py-2", children: [
+        /* @__PURE__ */ jsxs6("div", { children: [
+          /* @__PURE__ */ jsx6("div", { className: "fmm-signal mb-1", children: "Profile Name" }),
+          /* @__PURE__ */ jsx6(
             Input5,
             {
-              className: "fmm-mono",
-              onChange: (e) => setCaptureName(e.target.value),
-              value: captureName
+              onChange: (e) => setSaveTitle(e.target.value),
+              placeholder: "e.g. Kosmos Standard",
+              value: saveTitle
             }
           )
         ] }),
-        /* @__PURE__ */ jsx8(
-          ToggleRow4,
-          {
-            checked: captureIncludeModel,
-            description: "Keep OFF by default so specialist agents preserve their primary model.",
-            label: "Include Primary Model (Opt-in)",
-            onChange: setCaptureIncludeModel
-          }
-        ),
-        /* @__PURE__ */ jsx8(
-          ToggleRow4,
-          {
-            checked: captureIncludeFallbacks,
-            description: "Include ordered fallback_providers list (secrets stripped).",
-            label: "Include Fallbacks (Opt-in)",
-            onChange: setCaptureIncludeFallbacks
-          }
-        ),
-        /* @__PURE__ */ jsx8(
-          ToggleRow4,
-          {
-            checked: captureIncludeProviders,
-            description: "Include non-secret provider endpoint stubs (base_url, api_mode, key_env).",
-            label: "Include Provider Stubs (Opt-in)",
-            onChange: setCaptureIncludeProviders
-          }
-        )
+        /* @__PURE__ */ jsxs6("div", { children: [
+          /* @__PURE__ */ jsx6("div", { className: "fmm-signal mb-1", children: "Notes (optional)" }),
+          /* @__PURE__ */ jsx6(
+            Input5,
+            {
+              onChange: (e) => setSaveDesc(e.target.value),
+              placeholder: "Optional short description",
+              value: saveDesc
+            }
+          )
+        ] })
       ] }),
-      /* @__PURE__ */ jsxs8(DialogFooter5, { children: [
-        /* @__PURE__ */ jsx8(Button8, { disabled: capturePulling, onClick: () => setCaptureOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx8(Button8, { disabled: !captureSourceKey || capturePulling, onClick: handleCapture, type: "button", children: capturePulling ? /* @__PURE__ */ jsxs8(Fragment4, { children: [
-          /* @__PURE__ */ jsx8(Codicon8, { name: "loading", size: "0.85rem", spinning: true }),
-          /* @__PURE__ */ jsx8("span", { children: "Capturing\u2026" })
-        ] }) : /* @__PURE__ */ jsx8("span", { children: "Capture Pack" }) })
+      /* @__PURE__ */ jsxs6(DialogFooter5, { children: [
+        /* @__PURE__ */ jsx6(Button6, { onClick: () => setSaveOpen(false), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx6(Button6, { disabled: !saveTitle.trim(), onClick: handleConfirmSaveProfile, type: "button", children: "Save Profile" })
       ] })
     ] }) }),
-    /* @__PURE__ */ jsx8(Dialog5, { onOpenChange: setImportOpen, open: importOpen, children: /* @__PURE__ */ jsxs8(DialogContent5, { className: "max-w-xl", children: [
-      /* @__PURE__ */ jsxs8(DialogHeader5, { children: [
-        /* @__PURE__ */ jsx8(DialogTitle5, { children: t("library.importBtn") }),
-        /* @__PURE__ */ jsx8(DialogDescription5, { children: "Paste YAML or JSON pack content. Literal secrets are automatically stripped on import." })
+    /* @__PURE__ */ jsx6(Dialog5, { onOpenChange: setImportOpen, open: importOpen, children: /* @__PURE__ */ jsxs6(DialogContent5, { className: "max-w-xl", children: [
+      /* @__PURE__ */ jsxs6(DialogHeader5, { children: [
+        /* @__PURE__ */ jsx6(DialogTitle5, { children: t("library.importBtn") }),
+        /* @__PURE__ */ jsx6(DialogDescription5, { children: "Paste YAML or JSON profile content. Literal secrets are automatically stripped on import." })
       ] }),
-      /* @__PURE__ */ jsxs8("div", { className: "space-y-2 py-2", children: [
-        /* @__PURE__ */ jsx8(
+      /* @__PURE__ */ jsxs6("div", { className: "space-y-2 py-2", children: [
+        /* @__PURE__ */ jsx6(
           Textarea,
           {
             className: "fmm-mono fmm-textarea-import",
             onChange: (e) => setImportText(e.target.value),
-            placeholder: "Paste Model Matrix Pack YAML or JSON\u2026",
+            placeholder: "Paste settings profile YAML or JSON\u2026",
             value: importText
           }
         ),
-        importError ? /* @__PURE__ */ jsx8("div", { className: "fmm-banner-danger", children: importError }) : null
+        importError ? /* @__PURE__ */ jsx6("div", { className: "fmm-banner-danger", children: importError }) : null
       ] }),
-      /* @__PURE__ */ jsxs8(DialogFooter5, { children: [
-        /* @__PURE__ */ jsx8(Button8, { onClick: () => setImportOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx8(Button8, { disabled: !importText.trim(), onClick: handleImport, type: "button", children: "Import Pack" })
+      /* @__PURE__ */ jsxs6(DialogFooter5, { children: [
+        /* @__PURE__ */ jsx6(Button6, { onClick: () => setImportOpen(false), type: "button", variant: "outline", children: "Cancel" }),
+        /* @__PURE__ */ jsx6(Button6, { disabled: !importText.trim(), onClick: handleImport, type: "button", children: "Import Profile" })
       ] })
     ] }) }),
-    /* @__PURE__ */ jsx8(Dialog5, { onOpenChange: (open) => !open && setExportPack(null), open: exportPack !== null, children: /* @__PURE__ */ jsxs8(DialogContent5, { className: "fmm-dialog-md", children: [
-      /* @__PURE__ */ jsxs8(DialogHeader5, { children: [
-        /* @__PURE__ */ jsxs8(DialogTitle5, { children: [
-          "Export Pack \xB7 ",
+    /* @__PURE__ */ jsx6(Dialog5, { onOpenChange: (open) => !open && setExportPack(null), open: exportPack !== null, children: /* @__PURE__ */ jsxs6(DialogContent5, { className: "fmm-dialog-md", children: [
+      /* @__PURE__ */ jsxs6(DialogHeader5, { children: [
+        /* @__PURE__ */ jsxs6(DialogTitle5, { children: [
+          "Export Profile \xB7 ",
           exportPack?.title
         ] }),
-        /* @__PURE__ */ jsxs8(DialogDescription5, { children: [
+        /* @__PURE__ */ jsxs6(DialogDescription5, { children: [
           "Secret-free portable bundle (raw API keys removed; only symbolic $",
           "{ENV_VAR}",
           " refs kept)."
         ] })
       ] }),
-      exportPack ? /* @__PURE__ */ jsxs8("div", { className: "space-y-3 py-2", children: [
-        /* @__PURE__ */ jsxs8("div", { className: "flex items-center justify-between", children: [
-          /* @__PURE__ */ jsx8(
-            SegmentedControl3,
+      exportPack ? /* @__PURE__ */ jsxs6("div", { className: "space-y-3 py-2", children: [
+        /* @__PURE__ */ jsxs6("div", { className: "flex items-center justify-between", children: [
+          /* @__PURE__ */ jsx6(
+            SegmentedControl4,
             {
-              onChange: (v) => setExportFormat(v),
+              onChange: setExportFormat,
               options: [
                 { id: "yaml", label: "YAML" },
                 { id: "json", label: "JSON" }
@@ -5478,64 +5553,82 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               value: exportFormat
             }
           ),
-          /* @__PURE__ */ jsx8(
-            CopyButton2,
+          /* @__PURE__ */ jsx6(
+            CopyButton,
             {
               appearance: "button",
-              label: "Copy Bundle",
+              buttonSize: "xs",
+              label: "Copy",
               showLabel: true,
               text: serializePack(exportPack, exportFormat)
             }
           )
         ] }),
-        /* @__PURE__ */ jsx8(
-          Textarea,
-          {
-            className: "fmm-mono fmm-textarea-export",
-            readOnly: true,
-            value: serializePack(exportPack, exportFormat)
-          }
-        )
+        /* @__PURE__ */ jsx6("pre", { className: "fmm-export-pre", children: serializePack(exportPack, exportFormat) })
       ] }) : null,
-      /* @__PURE__ */ jsx8(DialogFooter5, { children: /* @__PURE__ */ jsx8(Button8, { onClick: () => setExportPack(null), type: "button", variant: "outline", children: "Close" }) })
+      /* @__PURE__ */ jsx6(DialogFooter5, { children: /* @__PURE__ */ jsx6(Button6, { onClick: () => setExportPack(null), type: "button", variant: "outline", children: "Close" }) })
     ] }) }),
-    /* @__PURE__ */ jsx8(
-      ConfirmDialog2,
+    /* @__PURE__ */ jsx6(
+      ConfirmDialog,
       {
-        confirmLabel: "Delete Pack",
-        description: deleteTargetName ? `Permanently remove "${deleteTargetName}" from your saved pack library?` : void 0,
+        confirmLabel: "Delete Profile",
+        description: `Remove saved profile "${deleteTargetName ?? ""}"? Live agent configs are not modified.`,
         destructive: true,
         onClose: () => setDeleteTargetName(null),
         onConfirm: async () => {
           if (!deleteTargetName) return;
           await deleteStoredPack(ctx, deleteTargetName);
           await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-          if (pack.name === deleteTargetName) {
-            setPack(createBlankPack("fleet-prod", "Fleet Production"));
-            setDirty(false);
-          }
+          host2.notify({ kind: "info", title: "Profile Deleted", message: `Deleted "${deleteTargetName}"` });
           setDeleteTargetName(null);
         },
         open: deleteTargetName !== null,
-        title: "Delete Matrix Pack?"
+        title: "Delete Saved Profile?"
       }
     ),
-    /* @__PURE__ */ jsx8(
+    /* @__PURE__ */ jsx6(
+      ConfirmDialog,
+      {
+        confirmLabel: "Restore Backup",
+        description: restoreTarget ? `Restore ${restoreTarget.handle || restoreTarget.profile} to its backup from ${new Date(
+          restoreTarget.created_at
+        ).toLocaleString()}? Existing API keys on the agent are preserved.` : "",
+        onClose: () => setRestoreTarget(null),
+        onConfirm: async () => {
+          if (!restoreTarget) return;
+          const res = await rollbackSnapshot(restoreTarget, targets);
+          if (res.ok) {
+            host2.notify({ kind: "success", title: "Backup Restored", message: res.message });
+            void fleetQuery.refetch();
+            void snapshotsQuery.refetch();
+          } else {
+            host2.notifyError(res.message, "Restore Failed");
+          }
+          setRestoreTarget(null);
+        },
+        open: restoreTarget !== null,
+        title: "Restore Agent Backup?"
+      }
+    ),
+    /* @__PURE__ */ jsx6(
       PushDrawer,
       {
         ctx,
-        initialSelectedKeys: pushPreselectKeys,
+        dirty,
         inspections,
-        onOpenChange: (nextOpen) => pushDrawerAtom.set(nextOpen),
+        onInspectionsUpdated: upsertInspections,
+        onOpenChange: (open) => pushDrawerAtom.set(open),
         onPushCompleted: () => {
-          void qc.invalidateQueries({ queryKey: ["fmm-fleet-targets"] });
-          void qc.invalidateQueries({ queryKey: ["fmm-snapshots"] });
           void fleetQuery.refetch();
           void snapshotsQuery.refetch();
         },
-        onRefreshFleet: () => fleetQuery.refetch(),
+        onRefreshFleet: () => {
+          void fleetQuery.refetch();
+        },
         open: pushOpen,
-        pack: deepClone(pack)
+        pack,
+        sourceAgentKey: selectedAgentKey || void 0,
+        sourcePlugins
       }
     )
   ] });
@@ -5546,57 +5639,57 @@ var MATRIX_BASE_BUNDLES = {
   en: {
     plugin: {
       title: "Fleet Model Matrix",
-      subtitle: "Sync Auxiliary, Delegation routes, and MoA presets across your fleet",
+      subtitle: "Load any agent\u2019s model routing, tweak if needed, and push it to your fleet",
       navLabel: "Model Matrix",
       paletteOpen: "Open Fleet Model Matrix",
-      palettePush: "Fleet Model Matrix: Preview & Push to Fleet",
+      palettePush: "Fleet Model Matrix: Push to Agents",
       targetSingular: "Profile",
       targetPlural: "Profiles",
       machineSingular: "Gateway",
       machinePlural: "Gateways"
     },
     library: {
-      title: "Matrix Packs",
-      searchPlaceholder: "Filter packs or snapshots\u2026",
-      captureBtn: "Capture from Live Profile\u2026",
-      newPackBtn: "New Blank Pack",
+      title: "Saved Profiles",
+      searchPlaceholder: "Filter profiles or backups\u2026",
+      captureBtn: "Load Agent\u2026",
+      newPackBtn: "New Blank Profile",
       importBtn: "Import YAML / JSON",
       exportBtn: "Export",
-      packsTab: "Saved Packs",
-      historyTab: "Rollback History",
-      emptyPacks: "No Matrix Packs yet",
-      emptyPacksDesc: "Capture a live profile or create a pack to start syncing.",
-      emptySnapshots: "No rollback snapshots recorded",
-      emptySnapshotsDesc: "Snapshots are saved with 0600 permissions before every push."
+      packsTab: "Profiles",
+      historyTab: "Backups",
+      emptyPacks: "No saved profiles yet",
+      emptyPacksDesc: "Load any agent above, tweak its models, and click Save Profile to keep a reusable preset.",
+      emptySnapshots: "No backups recorded yet",
+      emptySnapshotsDesc: "A backup is saved automatically before every push."
     },
     workspace: {
-      scopeLabel: "Planes",
-      mergeLabel: "Merge",
-      mergeReplace: "Authoritative Replace",
-      mergePatch: "Patch / Upsert",
-      pushCta: "Preview & Push to Fleet\u2026",
-      savePack: "Save Pack",
-      unsavedChanges: "Unsaved edits",
+      scopeLabel: "Sync sections",
+      mergeLabel: "Sync Mode",
+      mergeReplace: "Exact Sync",
+      mergePatch: "Merge Only",
+      pushCta: "Push to Agents\u2026",
+      savePack: "Save Profile\u2026",
+      unsavedChanges: "Edited",
       saved: "Saved",
-      tabAuxiliary: "Auxiliary Tasks",
-      tabDelegation: "Delegation Routing",
+      tabAuxiliary: "Auxiliary",
+      tabDelegation: "Delegation",
       tabMoa: "Mixture of Agents",
-      tabDrift: "Fleet Drift Matrix",
+      tabDrift: "Fleet",
       optInWarning: "Opt-in identity planes modify primary identity if enabled",
-      activeSessionNote: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset."
+      activeSessionNote: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions pick up updated delegation routes on /new or /reset."
     },
     push: {
-      title: "Preview & Push to Fleet",
-      subtitle: "Select targets, review preflight & structural diff, and verify readback.",
-      targetsHeading: "Fleet Targets",
-      groupsLabel: "Target Groups",
+      title: "Push Settings to Agents",
+      subtitle: "Choose which agents should receive these model routing settings.",
+      targetsHeading: "Destination Agents",
+      groupsLabel: "Groups",
       saveGroupBtn: "Save Group",
-      preflightHeading: "Preflight Readiness",
-      diffHeading: "Structural Diff",
-      runPush: "Push to Selected Targets",
-      pushing: "Pushing & verifying\u2026",
-      tierABadge: "Tier A \xB7 Atomic RPC",
-      tierBBadge: "Tier B \xB7 Standard RPC Fallback \xB7 Install plugin on remote for atomic snapshots"
+      preflightHeading: "Readiness",
+      diffHeading: "Summary",
+      runPush: "Push to Selected Agents",
+      pushing: "Syncing\u2026",
+      tierABadge: "Direct",
+      tierBBadge: "CLI"
     }
   }
 };
@@ -5620,7 +5713,7 @@ var MATRIX_SHELL_WORDING = {
 var styles_default = "/* Fleet Model Matrix \u2014 Semantic-token-only flat layout (DESIGN.md) */\n\n.fmm-root {\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  padding: 12px 24px 16px;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-family: var(--portal-font-body, inherit);\n}\n\n.fmm-panel-body {\n  display: flex;\n  flex: 1 1 0%;\n  min-height: 0;\n  flex-direction: row;\n  gap: 20px;\n  overflow: hidden;\n  padding-top: 12px;\n}\n\n.fmm-rail-col {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n}\n\n.fmm-panel-list {\n  width: 100% !important;\n  min-height: 0;\n  flex: 1 1 auto;\n}\n\n.fmm-dialog-wide {\n  max-width: 56rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-dialog-md {\n  max-width: 42rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-detail-min-w {\n  min-width: 14rem;\n}\n\n.fmm-mono-truncate {\n  min-width: 0;\n  max-width: 16rem;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.fmm-catalog-popover {\n  width: 22rem;\n  padding: 0;\n}\n\n.fmm-push-scroll {\n  max-height: 65vh;\n  padding-right: 8px;\n}\n\n.fmm-textarea-import {\n  min-height: 14rem;\n  font-size: 0.75rem;\n}\n\n.fmm-textarea-export {\n  min-height: 16rem;\n  font-size: 0.75rem;\n}\n\n.fmm-meta-caption {\n  font-size: 0.7rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-meta-micro {\n  font-size: 0.68rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-stage-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 12px 16px;\n  padding: 16px 20px 12px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-display-title {\n  margin: 0;\n  font-family: var(--portal-font-display, inherit);\n  font-size: var(--portal-type-display-lg-size, 1.875rem);\n  font-weight: var(--portal-weight-display, 400);\n  letter-spacing: var(--portal-tracking-display, -0.02em);\n  line-height: 1.15;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-subtitle {\n  margin: 4px 0 0;\n  font-size: var(--portal-type-ui-size, 0.875rem);\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-header-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 10px;\n}\n\n.fmm-scope-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 16px;\n  padding: 10px 20px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-scope-pills {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.fmm-scope-chip {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 28px;\n  padding: 0 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: transparent;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.75rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-scope-chip:hover {\n  transition: none;\n  background: var(--portal-surface-row-hover, var(--ui-row-hover-background));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-active='true'] {\n  background: var(--portal-surface-brand-selected, var(--ui-row-active-background));\n  border-color: var(--portal-text-brand, var(--ui-accent));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-optin='true'] {\n  border-style: dashed;\n}\n\n.fmm-mono {\n  font-family: var(--portal-font-mono, monospace);\n}\n\n.fmm-signal {\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: var(--portal-type-caption-size, 0.75rem);\n  letter-spacing: var(--portal-tracking-caption, 0.06em);\n  text-transform: uppercase;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n}\n\n.fmm-workspace-body {\n  display: flex;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: hidden;\n  padding: 0 16px;\n}\n\n.fmm-rail {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  padding: 14px 14px 16px 4px;\n  border-right: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-rail-actions {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-bottom: 10px;\n}\n\n.fmm-rail-row-sub {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  margin-top: 2px;\n  font-size: 0.6875rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-main-stage {\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n  padding: 12px 4px 16px 20px;\n}\n\n.fmm-tabs-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-bottom: 10px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-tabs-bar [role='tablist'] {\n  flex-wrap: wrap;\n  height: auto;\n  max-width: 100%;\n}\n\n.fmm-tab-content {\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  padding: 18px 2px 32px;\n}\n\n/* Flat section rhythm \u2014 Rows, Not Cards-in-Cards */\n.fmm-section {\n  margin-bottom: 24px;\n}\n\n.fmm-section-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 8px;\n}\n\n.fmm-section-title {\n  margin: 0;\n  font-size: var(--portal-type-section-size, 0.875rem);\n  font-weight: 600;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-flat-group {\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n  padding: 0 14px;\n}\n\n.fmm-flat-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 14px;\n  padding: 11px 0;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-flat-row:last-child {\n  border-bottom: none;\n}\n\n.fmm-flat-row:hover {\n  background: transparent;\n}\n\n.fmm-toolbar-strip {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;\n  margin-bottom: 20px;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-slot-trigger {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n  max-width: 100%;\n  overflow: hidden;\n  min-height: 32px;\n  padding: 4px 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: var(--portal-surface-control, transparent);\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-size: 0.78rem;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-slot-trigger:hover {\n  transition: none;\n  background: var(--portal-surface-control-hover, var(--portal-surface-row-hover));\n}\n\n.fmm-slot-trigger[data-auto='true'] {\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-banner-warn {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-badge-warn-fill, var(--portal-surface-card));\n  color: var(--portal-status-attention, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-danger {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-danger, var(--portal-surface-card));\n  border: 1px solid var(--portal-stroke-danger, var(--ui-stroke-secondary));\n  color: var(--portal-text-danger, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-info {\n  display: flex;\n  align-items: flex-start;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-brand-card, var(--ui-bg-card));\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.78rem;\n}\n\n.fmm-table-wrap {\n  width: 100%;\n  overflow-x: auto;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.8125rem;\n}\n\n.fmm-table th {\n  text-align: left;\n  padding: 10px 12px;\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: 0.7rem;\n  font-weight: 500;\n  text-transform: uppercase;\n  letter-spacing: 0.06em;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table td {\n  padding: 10px 12px;\n  vertical-align: middle;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table tr:last-child td {\n  border-bottom: none;\n}\n\n.fmm-table tr:hover td {\n  background: var(--portal-surface-row-hover, transparent);\n}\n\n.fmm-diff-line {\n  display: grid;\n  grid-template-columns: 70px minmax(160px, 1fr) minmax(120px, 1fr) minmax(120px, 1fr);\n  gap: 8px;\n  padding: 6px 8px;\n  font-family: var(--portal-font-mono, monospace);\n  font-size: 0.72rem;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-diff-line:last-child {\n  border-bottom: none;\n}\n\n.fmm-diff-added {\n  color: var(--ui-green, var(--portal-status-online));\n}\n\n.fmm-diff-removed {\n  color: var(--portal-text-danger, var(--ui-text-primary));\n}\n\n.fmm-diff-changed {\n  color: var(--portal-status-attention, var(--ui-text-primary));\n}\n\n.fmm-flow-connector {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 0 8px 14px;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n  font-size: 0.75rem;\n}\n\n.fmm-flow-line {\n  width: 1px;\n  height: 18px;\n  background: var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n}\n\n/* Responsive layouts: Medium (640-1023px) & Compact (<640px) */\n@media (max-width: 960px) {\n  .fmm-panel-body {\n    flex-direction: column !important;\n    gap: 16px;\n    overflow-y: auto;\n  }\n\n  .fmm-rail-col {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n  }\n\n  .fmm-workspace-body {\n    flex-direction: column;\n    overflow-y: auto;\n  }\n\n  .fmm-rail {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n    border-right: none;\n    border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n    padding: 12px 0;\n  }\n\n  .fmm-main-stage {\n    padding: 12px 0 24px;\n    overflow: visible;\n  }\n}\n\n@media (max-width: 639px) {\n  .fmm-root {\n    padding: 10px 12px 14px;\n  }\n\n  .fmm-stage-header {\n    padding: 12px 14px;\n  }\n\n  .fmm-scope-bar {\n    padding: 8px 14px;\n  }\n\n  .fmm-workspace-body {\n    padding: 0 12px;\n  }\n\n  .fmm-diff-line {\n    grid-template-columns: 1fr;\n    gap: 2px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .fmm-scope-chip,\n  .fmm-slot-trigger {\n    transition: none;\n  }\n}\n";
 
 // src-desktop/index.tsx
-import { jsx as jsx9, jsxs as jsxs9 } from "react/jsx-runtime";
+import { jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
 var PLUGIN_ID = "fleet-model-matrix";
 var ROUTE_PATH = "/model-matrix";
 var STYLE_ELEMENT_ID = "fleet-model-matrix-styles";
@@ -5643,35 +5736,35 @@ function injectStyles() {
   };
 }
 function MatrixSettingsPage() {
-  return /* @__PURE__ */ jsxs9("div", { className: "space-y-4", children: [
-    /* @__PURE__ */ jsxs9("div", { className: "fmm-flat-group", children: [
-      /* @__PURE__ */ jsx9("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx9("div", { className: "w-full", children: /* @__PURE__ */ jsx9(
+  return /* @__PURE__ */ jsxs7("div", { className: "space-y-4", children: [
+    /* @__PURE__ */ jsxs7("div", { className: "fmm-flat-group", children: [
+      /* @__PURE__ */ jsx7("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx7("div", { className: "w-full", children: /* @__PURE__ */ jsx7(
         ListRow5,
         {
-          action: /* @__PURE__ */ jsxs9(Button9, { onClick: () => host4.navigate(ROUTE_PATH), size: "sm", type: "button", variant: "default", children: [
-            /* @__PURE__ */ jsx9(Codicon9, { name: "layers", size: "0.85rem" }),
-            /* @__PURE__ */ jsx9("span", { children: "Open Model Matrix" })
+          action: /* @__PURE__ */ jsxs7(Button7, { onClick: () => host3.navigate(ROUTE_PATH), size: "sm", type: "button", variant: "default", children: [
+            /* @__PURE__ */ jsx7(Codicon7, { name: "layers", size: "0.85rem" }),
+            /* @__PURE__ */ jsx7("span", { children: "Open Model Matrix" })
           ] }),
           description: "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines.",
           title: "Fleet Model Matrix Workspace"
         }
       ) }) }),
-      /* @__PURE__ */ jsx9("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx9("div", { className: "w-full", children: /* @__PURE__ */ jsx9(
+      /* @__PURE__ */ jsx7("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx7("div", { className: "w-full", children: /* @__PURE__ */ jsx7(
         ListRow5,
         {
-          action: /* @__PURE__ */ jsxs9(
-            Button9,
+          action: /* @__PURE__ */ jsxs7(
+            Button7,
             {
               onClick: () => {
                 openPushDrawerAtom.set(true);
-                host4.navigate(ROUTE_PATH);
+                host3.navigate(ROUTE_PATH);
               },
               size: "sm",
               type: "button",
               variant: "outline",
               children: [
-                /* @__PURE__ */ jsx9(Codicon9, { name: "cloud-upload", size: "0.85rem" }),
-                /* @__PURE__ */ jsx9("span", { children: "Preview & Push\u2026" })
+                /* @__PURE__ */ jsx7(Codicon7, { name: "cloud-upload", size: "0.85rem" }),
+                /* @__PURE__ */ jsx7("span", { children: "Preview & Push\u2026" })
               ]
             }
           ),
@@ -5680,9 +5773,9 @@ function MatrixSettingsPage() {
         }
       ) }) })
     ] }),
-    /* @__PURE__ */ jsxs9("div", { className: "fmm-banner-info", children: [
-      /* @__PURE__ */ jsx9(Codicon9, { name: "info", size: "0.9rem" }),
-      /* @__PURE__ */ jsx9("span", { children: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset." })
+    /* @__PURE__ */ jsxs7("div", { className: "fmm-banner-info", children: [
+      /* @__PURE__ */ jsx7(Codicon7, { name: "info", size: "0.9rem" }),
+      /* @__PURE__ */ jsx7("span", { children: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset." })
     ] })
   ] });
 }
@@ -5699,7 +5792,7 @@ var plugin = {
       area: ROUTES_AREA,
       title: "Fleet Model Matrix",
       data: { path: ROUTE_PATH },
-      render: () => /* @__PURE__ */ jsx9(MatrixWorkspace, { ctx, pushDrawerAtom: openPushDrawerAtom })
+      render: () => /* @__PURE__ */ jsx7(MatrixWorkspace, { ctx, pushDrawerAtom: openPushDrawerAtom })
     });
     ctx.register({
       id: "nav",
@@ -5715,7 +5808,7 @@ var plugin = {
       id: "palette-open",
       label: ctx.i18n.t("plugin.paletteOpen"),
       keywords: ["model", "matrix", "auxiliary", "delegation", "moa", "fleet", "sync", "presets"],
-      run: () => host4.navigate(ROUTE_PATH)
+      run: () => host3.navigate(ROUTE_PATH)
     };
     const pushContrib = {
       id: "palette-push",
@@ -5723,7 +5816,7 @@ var plugin = {
       keywords: ["push", "fleet", "sync", "diff", "model", "matrix"],
       run: () => {
         openPushDrawerAtom.set(true);
-        host4.navigate(ROUTE_PATH);
+        host3.navigate(ROUTE_PATH);
       }
     };
     ctx.register({
@@ -5741,7 +5834,7 @@ var plugin = {
       title: "Fleet Model Matrix",
       icon: "layers",
       order: 40,
-      render: () => /* @__PURE__ */ jsx9(MatrixSettingsPage, {})
+      render: () => /* @__PURE__ */ jsx7(MatrixSettingsPage, {})
     });
     ctx.onEvent("plugin", (evt) => {
       if (evt.plugin === PLUGIN_ID) {

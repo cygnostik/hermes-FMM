@@ -439,6 +439,25 @@ class TestPluginWiring(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertTrue(resp.json()["ok"])
 
+    def test_profile_name_resolved_from_data_dir_without_profile_name_attr(self) -> None:
+        """Real Hermes PluginContext has no profile_name attribute; resolve profile from data_dir."""
+        citadel_data = self.root / ".hermes" / "profiles" / "citadel" / "plugin-data" / "agent-plugin-fleet-model-matrix"
+        citadel_data.mkdir(parents=True, exist_ok=True)
+        real_like_ctx = FakePluginContext(citadel_data, profile_name="citadel")
+        delattr(real_like_ctx, "profile_name")
+        delattr(real_like_ctx.state, "profile_name")
+        self.plugin_mod.register(real_like_ctx)
+
+        with (
+            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
+            mock.patch.object(self.plugin_mod, "_hermes_config", self.fake_cfg),
+        ):
+            self.assertEqual(self.plugin_mod._get_profile_name(real_like_ctx), "citadel")
+            mismatch = real_like_ctx.rpcs["inspect_profile"]({"profile": "default"}, session_id="s-1")
+            self.assertFalse(mismatch["ok"])
+            self.assertEqual(mismatch["code"], "profile_mismatch")
+            self.assertEqual(mismatch["profile"], "citadel")
+
 
 if __name__ == "__main__":
     unittest.main()

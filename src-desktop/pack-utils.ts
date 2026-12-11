@@ -339,36 +339,66 @@ export function resetAuxSlotToAuto(slotKey: string, current: AuxSlotConfig): Aux
   return next
 }
 
-export function normalizeAuxiliary(raw: unknown): AuxiliaryConfig {
+function normalizeSingleAuxSlot(slotKey: string, rawSlot: Record<string, unknown>, includeDefaults: boolean): AuxSlotConfig {
+  const base = includeDefaults ? defaultAuxSlot(slotKey) : {}
+  const merged: AuxSlotConfig = { ...base, ...stripSecrets(rawSlot) } as AuxSlotConfig
+  const prov = typeof merged.provider === 'string' ? merged.provider.trim() : ''
+  merged.provider = !prov || prov.toLowerCase() === 'auto' ? 'auto' : prov
+  if (merged.provider === 'auto') {
+    merged.model = ''
+  } else if (typeof merged.model === 'string') {
+    merged.model = merged.model.trim()
+  }
+  if (merged.reasoning_effort === false) {
+    merged.reasoning_effort = 'none'
+  }
+  if (slotKey === 'moa_reference' || slotKey === 'moa_aggregator') {
+    delete merged.reasoning_effort
+  }
+  return merged
+}
+
+export function normalizeAuxiliary(
+  raw: unknown,
+  opts?: { includeBuiltinDefaults?: boolean }
+): AuxiliaryConfig {
+  const includeDefaults = Boolean(opts?.includeBuiltinDefaults)
   const src = isPlainObject(raw) ? stripSecrets(raw) : {}
-  const retriesRaw = src.transient_retries
-  const retries =
-    typeof retriesRaw === 'number' && Number.isFinite(retriesRaw) ? Math.max(0, Math.min(6, Math.trunc(retriesRaw))) : 2
-  const out: AuxiliaryConfig = {
-    transient_retries: retries,
-    free_only: Boolean(src.free_only ?? false),
-    openrouter_model: typeof src.openrouter_model === 'string' ? src.openrouter_model : '',
-    stream_only_base_urls: Array.isArray(src.stream_only_base_urls)
+  const out: AuxiliaryConfig = {}
+
+  if (includeDefaults || 'transient_retries' in src) {
+    const retriesRaw = src.transient_retries
+    const retries =
+      typeof retriesRaw === 'number' && Number.isFinite(retriesRaw)
+        ? Math.max(0, Math.min(6, Math.trunc(retriesRaw)))
+        : 2
+    if (includeDefaults || retries !== 2 || 'transient_retries' in src) {
+      out.transient_retries = retries
+    }
+  }
+  if (includeDefaults || ('free_only' in src && Boolean(src.free_only))) {
+    out.free_only = Boolean(src.free_only ?? false)
+  }
+  if (includeDefaults || (typeof src.openrouter_model === 'string' && src.openrouter_model.trim() !== '')) {
+    out.openrouter_model = typeof src.openrouter_model === 'string' ? src.openrouter_model.trim() : ''
+  }
+  if (includeDefaults || (Array.isArray(src.stream_only_base_urls) && src.stream_only_base_urls.length > 0)) {
+    out.stream_only_base_urls = Array.isArray(src.stream_only_base_urls)
       ? src.stream_only_base_urls.filter((x): x is string => typeof x === 'string')
       : []
   }
 
-  for (const slot of BUILTIN_AUX_SLOTS) {
-    const rawSlot = isPlainObject(src[slot]) ? src[slot] : {}
-    const merged = { ...defaultAuxSlot(slot), ...rawSlot }
-    if (!merged.provider || String(merged.provider).trim() === '') {
-      merged.provider = 'auto'
+  if (includeDefaults) {
+    for (const slot of BUILTIN_AUX_SLOTS) {
+      const rawSlot = isPlainObject(src[slot]) ? src[slot] : {}
+      out[slot] = normalizeSingleAuxSlot(slot, rawSlot, true)
     }
-    if (merged.provider === 'auto') {
-      merged.model = ''
+  } else {
+    for (const slot of BUILTIN_AUX_SLOTS) {
+      if (isPlainObject(src[slot])) {
+        out[slot] = normalizeSingleAuxSlot(slot, src[slot] as Record<string, unknown>, false)
+      }
     }
-    if (merged.reasoning_effort === false) {
-      merged.reasoning_effort = 'none'
-    }
-    if (slot === 'moa_reference' || slot === 'moa_aggregator') {
-      delete merged.reasoning_effort
-    }
-    out[slot] = merged
   }
 
   for (const [key, val] of Object.entries(src)) {
@@ -376,10 +406,7 @@ export function normalizeAuxiliary(raw: unknown): AuxiliaryConfig {
       continue
     }
     if (SLOT_KEY_RE.test(key) && isPlainObject(val)) {
-      const merged = { ...defaultAuxSlot(key), ...val }
-      if (!merged.provider) merged.provider = 'auto'
-      if (merged.reasoning_effort === false) merged.reasoning_effort = 'none'
-      out[key] = merged
+      out[key] = normalizeSingleAuxSlot(key, val, false)
     }
   }
 
@@ -576,7 +603,23 @@ export function normalizeMoa(raw: unknown): MoaConfig {
           }))
         : []
       const rawAgg = isPlainObject(v.aggregator) ? v.aggregator : {}
+      const extraPresetKeys: Record<string, unknown> = {}
+      for (const [ek, ev] of Object.entries(v)) {
+        if (
+          ek !== 'enabled' &&
+          ek !== 'reference_models' &&
+          ek !== 'aggregator' &&
+          ek !== 'reference_temperature' &&
+          ek !== 'aggregator_temperature' &&
+          ek !== 'reference_timeout' &&
+          ek !== 'degraded_reference_policy' &&
+          ek !== 'fanout'
+        ) {
+          extraPresetKeys[ek] = stripSecrets(ev)
+        }
+      }
       presets[k] = {
+        ...extraPresetKeys,
         enabled: v.enabled !== false,
         reference_models: refs,
         aggregator: {
@@ -752,9 +795,22 @@ export function capturePackFromConfig(
     description?: string
     source_hint?: string
     scope?: Partial<PackScope>
+    merge_mode?: Partial<PackMergeMode>
   }
 ): ModelMatrixPack {
-  const scope = { ...defaultScope(), ...opts.scope }
+  const rawMoa = isPlainObject(config.moa) ? config.moa : {}
+  const hasMoaPresets =
+    (isPlainObject(rawMoa.presets) && Object.keys(rawMoa.presets).length > 0) ||
+    (Array.isArray(rawMoa.reference_models) && rawMoa.reference_models.length > 0)
+  const scope: PackScope = {
+    ...defaultScope(),
+    moa: hasMoaPresets,
+    ...opts.scope
+  }
+  const merge_mode: PackMergeMode = {
+    ...defaultMergeMode(),
+    ...opts.merge_mode
+  }
   return normalizePack({
     version: 1,
     name: opts.name,
@@ -762,7 +818,7 @@ export function capturePackFromConfig(
     description: opts.description || `Captured from ${opts.source_hint || 'live agent'}`,
     source_hint: opts.source_hint || '',
     scope,
-    merge_mode: defaultMergeMode(),
+    merge_mode,
     auxiliary: config.auxiliary,
     delegation: config.delegation,
     moa: config.moa,
@@ -805,9 +861,10 @@ export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
 
   if (pack.scope.auxiliary) {
     if (
-      typeof pack.auxiliary.transient_retries !== 'number' ||
-      pack.auxiliary.transient_retries < 0 ||
-      pack.auxiliary.transient_retries > 6
+      pack.auxiliary.transient_retries !== undefined &&
+      (typeof pack.auxiliary.transient_retries !== 'number' ||
+        pack.auxiliary.transient_retries < 0 ||
+        pack.auxiliary.transient_retries > 6)
     ) {
       issues.push({
         severity: 'error',
@@ -1052,6 +1109,209 @@ export function computeTargetPackView(
   return { pack: cloned, effectiveScope }
 }
 
+function canonicalAuxSlotForDiff(slotKey: string, raw: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const s = stripSecrets(raw) as Record<string, unknown>
+  const provRaw = typeof s.provider === 'string' ? s.provider.trim() : ''
+  const prov = !provRaw || provRaw.toLowerCase() === 'auto' ? 'auto' : provRaw
+  const out: Record<string, unknown> = { provider: prov }
+  const model = prov === 'auto' ? '' : typeof s.model === 'string' ? s.model.trim() : ''
+  if (model) out.model = model
+  const baseUrl = prov === 'auto' ? '' : typeof s.base_url === 'string' ? s.base_url.trim() : ''
+  if (baseUrl) out.base_url = baseUrl
+  if (typeof s.api_key === 'string' && ENV_VAR_TEMPLATE_RE.test(s.api_key.trim())) {
+    out.api_key = s.api_key.trim()
+  }
+  if (slotKey !== 'moa_reference' && slotKey !== 'moa_aggregator') {
+    if (s.reasoning_effort === false) out.reasoning_effort = 'none'
+    else if (typeof s.reasoning_effort === 'string' && s.reasoning_effort.trim()) {
+      out.reasoning_effort = s.reasoning_effort.trim().toLowerCase()
+    }
+  }
+  if (slotKey !== 'review') {
+    const defT = slotKey === 'title_generation' ? 30 : 120
+    if (typeof s.timeout === 'number' && Number.isFinite(s.timeout) && s.timeout !== defT) {
+      out.timeout = s.timeout
+    }
+  }
+  if (slotKey === 'vision' && typeof s.download_timeout === 'number' && s.download_timeout !== 30) {
+    out.download_timeout = s.download_timeout
+  }
+  if (slotKey === 'compression' && typeof s.no_progress_timeout === 'number') {
+    out.no_progress_timeout = s.no_progress_timeout
+  }
+  if (s.enabled === false) out.enabled = false
+  if (slotKey === 'title_generation') {
+    if (s.model_upgrade_enabled === false) out.model_upgrade_enabled = false
+    if (s.prefer_fast_model === true) out.prefer_fast_model = true
+    if (typeof s.language === 'string' && s.language.trim()) out.language = s.language.trim()
+  }
+  if (slotKey === 'review' && typeof s.api_mode === 'string' && s.api_mode.trim()) {
+    out.api_mode = s.api_mode.trim()
+  }
+  if (typeof s.max_input_tokens === 'number' && s.max_input_tokens > 0) {
+    out.max_input_tokens = s.max_input_tokens
+  }
+  if (isPlainObject(s.extra_body) && Object.keys(s.extra_body).length > 0) {
+    out.extra_body = s.extra_body
+  }
+  if (Array.isArray(s.fallback_chain) && s.fallback_chain.length > 0) {
+    out.fallback_chain = s.fallback_chain
+  }
+  // Pure default auto slot is semantically equivalent to unset
+  if (Object.keys(out).length === 1 && out.provider === 'auto') {
+    return undefined
+  }
+  return out
+}
+
+function canonicalDelegationOptionForDiff(raw: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const s = stripSecrets(raw) as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  const daybreak = Boolean(s.daybreak)
+  for (const [k, v] of Object.entries(s)) {
+    if (k === 'api_key') {
+      if (typeof v === 'string' && ENV_VAR_TEMPLATE_RE.test(v.trim())) out[k] = v.trim()
+      continue
+    }
+    if (k === 'daybreak') {
+      if (daybreak) out.daybreak = true
+      continue
+    }
+    if (k === 'provider') {
+      let p = typeof v === 'string' ? v.trim() : ''
+      if (daybreak) p = 'openai-codex'
+      else if (p.toLowerCase() === 'auto') p = ''
+      if (p) out.provider = p
+      continue
+    }
+    if (k === 'base_url' || k === 'api_mode' || k === 'reasoning_effort' || k === 'service_tier') {
+      if (k === 'reasoning_effort' && v === false) out[k] = 'none'
+      else if (typeof v === 'string' && v.trim()) {
+        out[k] = k === 'reasoning_effort' || k === 'service_tier' ? v.trim().toLowerCase() : v.trim()
+      }
+      continue
+    }
+    if (k === 'fallback_providers') {
+      if (Array.isArray(v) && v.length > 0) out[k] = v
+      continue
+    }
+    if (v !== undefined && v !== null) {
+      out[k] = typeof v === 'string' && (k === 'name' || k === 'description' || k === 'model') ? v.trim() : v
+    }
+  }
+  return out
+}
+
+function canonicalMoaSlotForDiff(raw: unknown, includeEnabled: boolean): Record<string, unknown> {
+  const s = isPlainObject(raw) ? (stripSecrets(raw) as Record<string, unknown>) : {}
+  const out: Record<string, unknown> = {
+    provider: typeof s.provider === 'string' ? s.provider.trim() : '',
+    model: typeof s.model === 'string' ? s.model.trim() : ''
+  }
+  if (s.reasoning_effort === false) out.reasoning_effort = 'none'
+  else if (typeof s.reasoning_effort === 'string' && s.reasoning_effort.trim()) {
+    out.reasoning_effort = s.reasoning_effort.trim().toLowerCase()
+  }
+  if (includeEnabled) out.enabled = s.enabled !== false
+  for (const [k, v] of Object.entries(s)) {
+    if (k === 'provider' || k === 'model' || k === 'reasoning_effort' || k === 'enabled' || k === 'api_key') {
+      continue
+    }
+    if (v !== undefined && v !== null) out[k] = v
+  }
+  return out
+}
+
+function canonicalMoaPresetForDiff(raw: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const s = stripSecrets(raw) as Record<string, unknown>
+  const refs = Array.isArray(s.reference_models)
+    ? s.reference_models.filter(isPlainObject).map(r => canonicalMoaSlotForDiff(r, true))
+    : []
+  const agg = canonicalMoaSlotForDiff(s.aggregator, false)
+  const out: Record<string, unknown> = {
+    enabled: s.enabled !== false,
+    reference_models: refs,
+    aggregator: agg,
+    degraded_reference_policy: s.degraded_reference_policy === 'silent' ? 'silent' : 'loud',
+    fanout: normalizeMoaFanout(s.fanout)
+  }
+  for (const k of ['reference_temperature', 'aggregator_temperature', 'reference_timeout'] as const) {
+    if (typeof s[k] === 'number' && Number.isFinite(s[k] as number)) {
+      out[k] = s[k]
+    }
+  }
+  for (const [k, v] of Object.entries(s)) {
+    if (
+      !(k in out) &&
+      k !== 'reference_temperature' &&
+      k !== 'aggregator_temperature' &&
+      k !== 'reference_timeout' &&
+      v !== undefined &&
+      v !== null
+    ) {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+function formatModelRef(obj: Record<string, unknown>): string {
+  const prov = typeof obj.provider === 'string' ? obj.provider : ''
+  const model = typeof obj.model === 'string' ? obj.model : ''
+  const eff = typeof obj.reasoning_effort === 'string' && obj.reasoning_effort ? ` (${obj.reasoning_effort})` : ''
+  if (!prov || prov === 'auto') return 'Auto'
+  return `${prov} / ${model || '(default)'}${eff}`
+}
+
+export function formatDiffSummary(item: DiffItem): { label: string; beforeText: string; afterText: string } {
+  const fmtVal = (v: unknown): string => {
+    if (v === undefined || v === null) return 'Auto / unset'
+    if (typeof v === 'string') return v || 'unset'
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+    if (Array.isArray(v)) return `${v.length} item(s)`
+    if (isPlainObject(v)) {
+      if ('reference_models' in v && isPlainObject(v.aggregator)) {
+        const refs = Array.isArray(v.reference_models) ? v.reference_models.length : 0
+        const agg = formatModelRef(v.aggregator)
+        return `${refs} advisor(s) → ${agg}`
+      }
+      if ('provider' in v || 'model' in v) {
+        return formatModelRef(v)
+      }
+      return Object.entries(v)
+        .slice(0, 3)
+        .map(([k, val]) => `${k}=${typeof val === 'object' ? JSON.stringify(val) : String(val)}`)
+        .join(', ')
+    }
+    return String(v)
+  }
+
+  let label = item.path
+  if (item.path.startsWith('auxiliary.')) {
+    const slot = item.path.slice('auxiliary.'.length)
+    label = AUX_SLOT_LABELS[slot]?.label ? `Aux · ${AUX_SLOT_LABELS[slot].label}` : `Aux · ${slot}`
+  } else if (item.path.startsWith('delegation.model_map.options.')) {
+    label = `Route · ${item.path.slice('delegation.model_map.options.'.length)}`
+  } else if (item.path.startsWith('moa.presets.')) {
+    label = `MoA · ${item.path.slice('moa.presets.'.length)}`
+  } else if (item.path === 'delegation.backend') {
+    label = 'Delegation Backend'
+  } else if (item.path === 'delegation.backends.model_map.default') {
+    label = 'Default Route'
+  } else if (item.path === 'moa.default_preset') {
+    label = 'Default MoA Preset'
+  }
+
+  return {
+    label,
+    beforeText: item.before === undefined ? '—' : fmtVal(item.before),
+    afterText: item.after === undefined ? '—' : fmtVal(item.after)
+  }
+}
+
 export function buildStructuralDiff(
   currentConfig: Record<string, unknown>,
   pack: ModelMatrixPack,
@@ -1063,11 +1323,13 @@ export function buildStructuralDiff(
   let unchanged = 0
 
   const compareSlot = (plane: PlaneKey, path: string, before: unknown, after: unknown) => {
-    const bClean = redactDisplayValue(before)
-    const aClean = redactDisplayValue(after)
-    if (before === undefined && after !== undefined) {
+    const bClean = before === undefined ? undefined : redactDisplayValue(before)
+    const aClean = after === undefined ? undefined : redactDisplayValue(after)
+    if (bClean === undefined && aClean === undefined) {
+      unchanged += 1
+    } else if (bClean === undefined && aClean !== undefined) {
       added.push({ plane, path, kind: 'added', before: undefined, after: aClean })
-    } else if (before !== undefined && after === undefined) {
+    } else if (bClean !== undefined && aClean === undefined) {
       removed.push({ plane, path, kind: 'removed', before: bClean, after: undefined })
     } else if (!stableEquals(bClean, aClean)) {
       changed.push({ plane, path, kind: 'changed', before: bClean, after: aClean })
@@ -1076,30 +1338,64 @@ export function buildStructuralDiff(
     }
   }
 
-  // Plane A: auxiliary
+  // Plane A: auxiliary (canonical symmetric comparison; absent === default auto)
   if (effectiveScope.auxiliary) {
-    const curAux = normalizeAuxiliary(currentConfig.auxiliary)
-    for (const k of AUX_GLOBAL_KEYS) {
-      compareSlot('auxiliary', `auxiliary.${k}`, curAux[k], pack.auxiliary[k])
+    const curAuxRaw = isPlainObject(currentConfig.auxiliary) ? (currentConfig.auxiliary as Record<string, unknown>) : {}
+    const packAuxRaw = isPlainObject(pack.auxiliary) ? (pack.auxiliary as Record<string, unknown>) : {}
+
+    const curRetries = typeof curAuxRaw.transient_retries === 'number' ? curAuxRaw.transient_retries : 2
+    const packRetries = typeof packAuxRaw.transient_retries === 'number' ? packAuxRaw.transient_retries : 2
+    if (pack.merge_mode.auxiliary === 'replace' || 'transient_retries' in packAuxRaw) {
+      compareSlot('auxiliary', 'auxiliary.transient_retries', curRetries, packRetries)
     }
-    const allSlots = new Set([
-      ...Object.keys(curAux).filter(k => !AUX_GLOBAL_KEYS.has(k) && isPlainObject(curAux[k])),
-      ...Object.keys(pack.auxiliary).filter(k => !AUX_GLOBAL_KEYS.has(k) && isPlainObject(pack.auxiliary[k]))
+
+    const curFree = Boolean(curAuxRaw.free_only)
+    const packFree = Boolean(packAuxRaw.free_only)
+    if (pack.merge_mode.auxiliary === 'replace' || 'free_only' in packAuxRaw) {
+      compareSlot('auxiliary', 'auxiliary.free_only', curFree, packFree)
+    }
+
+    const curOr = typeof curAuxRaw.openrouter_model === 'string' ? curAuxRaw.openrouter_model.trim() : ''
+    const packOr = typeof packAuxRaw.openrouter_model === 'string' ? packAuxRaw.openrouter_model.trim() : ''
+    if (pack.merge_mode.auxiliary === 'replace' || 'openrouter_model' in packAuxRaw) {
+      compareSlot('auxiliary', 'auxiliary.openrouter_model', curOr, packOr)
+    }
+
+    const curUrls = Array.isArray(curAuxRaw.stream_only_base_urls) ? curAuxRaw.stream_only_base_urls : []
+    const packUrls = Array.isArray(packAuxRaw.stream_only_base_urls) ? packAuxRaw.stream_only_base_urls : []
+    if (pack.merge_mode.auxiliary === 'replace' || 'stream_only_base_urls' in packAuxRaw) {
+      compareSlot('auxiliary', 'auxiliary.stream_only_base_urls', curUrls, packUrls)
+    }
+
+    const allSlots = new Set<string>([
+      ...Object.keys(curAuxRaw).filter(
+        k => !AUX_GLOBAL_KEYS.has(k) && !RETIRED_AUX_SLOTS.has(k) && isPlainObject(curAuxRaw[k])
+      ),
+      ...Object.keys(packAuxRaw).filter(
+        k => !AUX_GLOBAL_KEYS.has(k) && !RETIRED_AUX_SLOTS.has(k) && isPlainObject(packAuxRaw[k])
+      )
     ])
+
     for (const slot of allSlots) {
-      const bSlot = isPlainObject(curAux[slot]) ? stripSecrets(curAux[slot]) : undefined
-      const aSlot = isPlainObject(pack.auxiliary[slot]) ? stripSecrets(pack.auxiliary[slot]) : undefined
-      if (pack.merge_mode.auxiliary === 'patch' && aSlot === undefined) {
+      const bCanon = canonicalAuxSlotForDiff(slot, curAuxRaw[slot])
+      const aCanon = canonicalAuxSlotForDiff(slot, packAuxRaw[slot])
+      if (pack.merge_mode.auxiliary === 'patch' && !(slot in packAuxRaw)) {
         unchanged += 1
         continue
       }
-      // Compare key fields rather than noise if equivalent
-      const bSummary = bSlot ? { provider: bSlot.provider, model: bSlot.model, reasoning_effort: bSlot.reasoning_effort ?? '' } : undefined
-      const aSummary = aSlot ? { provider: aSlot.provider, model: aSlot.model, reasoning_effort: aSlot.reasoning_effort ?? '' } : undefined
-      if (!stableEquals(bSummary, aSummary) || !stableEquals(bSlot, aSlot)) {
-        compareSlot('auxiliary', `auxiliary.${slot}`, bSlot, aSlot)
-      } else {
+      if (bCanon === undefined && aCanon === undefined) {
         unchanged += 1
+      } else if (bCanon !== undefined && aCanon === undefined) {
+        // Target had a pinned slot and pack resets it to Auto
+        changed.push({
+          plane: 'auxiliary',
+          path: `auxiliary.${slot}`,
+          kind: 'changed',
+          before: bCanon,
+          after: { provider: 'auto' }
+        })
+      } else {
+        compareSlot('auxiliary', `auxiliary.${slot}`, bCanon, aCanon)
       }
     }
   }
@@ -1109,16 +1405,44 @@ export function buildStructuralDiff(
     const curDel = normalizeDelegation(currentConfig.delegation)
     compareSlot('delegation', 'delegation.backend', curDel.backend, pack.delegation.backend)
     if (pack.delegation.backend === 'default' || curDel.backend === 'default') {
-      compareSlot('delegation', 'delegation.provider', curDel.provider ?? '', pack.delegation.provider ?? '')
-      compareSlot('delegation', 'delegation.model', curDel.model ?? '', pack.delegation.model ?? '')
+      compareSlot('delegation', 'delegation.provider', curDel.provider || undefined, pack.delegation.provider || undefined)
+      compareSlot('delegation', 'delegation.model', curDel.model || undefined, pack.delegation.model || undefined)
+    }
+    for (const boundKey of [
+      'max_concurrent_children',
+      'max_iterations',
+      'max_spawn_depth',
+      'child_timeout_seconds',
+      'max_summary_chars',
+      'inherit_mcp_toolsets'
+    ] as const) {
+      const bVal = curDel[boundKey]
+      const aVal = pack.delegation[boundKey]
+      if (aVal !== undefined || (pack.merge_mode.delegation === 'replace' && bVal !== undefined)) {
+        compareSlot('delegation', `delegation.${boundKey}`, bVal, aVal)
+      }
     }
     const curMM = curDel.backends?.model_map
     const packMM = pack.delegation.backends?.model_map
     if (packMM) {
-      compareSlot('delegation', 'delegation.backends.model_map.default', curMM?.default ?? '', packMM.default)
-      compareSlot('delegation', 'delegation.backends.model_map.active_preset', curMM?.active_preset ?? '', packMM.active_preset)
-      const curByName = new Map((curMM?.options ?? []).map(o => [o.name, o]))
-      const packByName = new Map(packMM.options.map(o => [o.name, o]))
+      compareSlot(
+        'delegation',
+        'delegation.backends.model_map.default',
+        curMM?.default || undefined,
+        packMM.default || undefined
+      )
+      compareSlot(
+        'delegation',
+        'delegation.backends.model_map.active_preset',
+        curMM?.active_preset || undefined,
+        packMM.active_preset || undefined
+      )
+      const curByName = new Map(
+        (curMM?.options ?? []).map(o => [o.name, canonicalDelegationOptionForDiff(o)])
+      )
+      const packByName = new Map(
+        packMM.options.map(o => [o.name, canonicalDelegationOptionForDiff(o)])
+      )
       for (const [name, opt] of packByName) {
         const prev = curByName.get(name)
         compareSlot('delegation', `delegation.model_map.options.${name}`, prev, opt)
@@ -1130,32 +1454,50 @@ export function buildStructuralDiff(
           }
         }
       }
-      if (!stableEquals(curMM?.presets ?? [], packMM.presets)) {
-        compareSlot('delegation', 'delegation.model_map.presets', curMM?.presets ?? [], packMM.presets)
+      const curPresets = (curMM?.presets ?? []).map(p => ({
+        name: p.name,
+        default: p.default,
+        options: p.options.map(o => canonicalDelegationOptionForDiff(o))
+      }))
+      const packPresets = packMM.presets.map(p => ({
+        name: p.name,
+        default: p.default,
+        options: p.options.map(o => canonicalDelegationOptionForDiff(o))
+      }))
+      if (!stableEquals(curPresets, packPresets)) {
+        compareSlot('delegation', 'delegation.model_map.presets', curPresets, packPresets)
       }
     }
     const curPR = curDel.backends?.profile_routes
     const packPR = pack.delegation.backends?.profile_routes
-    if (packPR && !stableEquals(curPR, packPR)) {
-      compareSlot('delegation', 'delegation.profile_routes', curPR, packPR)
+    const curHasPR = Boolean(curPR && (curPR.default || curPR.profiles.length > 0))
+    const packHasPR = Boolean(packPR && (packPR.default || packPR.profiles.length > 0))
+    if ((curHasPR || packHasPR) && !stableEquals(curPR, packPR)) {
+      compareSlot('delegation', 'delegation.profile_routes', curHasPR ? curPR : undefined, packHasPR ? packPR : undefined)
     }
   }
 
-  // Plane C: moa
+  // Plane C: moa (symmetric canonical comparison on both sides!)
   if (effectiveScope.moa) {
-    const rawCurMoa = isPlainObject(currentConfig.moa) ? currentConfig.moa : {}
-    const curMoa = normalizeMoa(rawCurMoa)
-    compareSlot('moa', 'moa.default_preset', curMoa.default_preset, pack.moa.default_preset)
-    compareSlot('moa', 'moa.active_preset', curMoa.active_preset, pack.moa.active_preset)
-    compareSlot('moa', 'moa.privacy_filter', curMoa.privacy_filter, pack.moa.privacy_filter)
-    const rawPresets = isPlainObject(rawCurMoa.presets) ? rawCurMoa.presets : curMoa.presets
+    const rawCurMoa = isPlainObject(currentConfig.moa) ? (currentConfig.moa as Record<string, unknown>) : {}
+    const curHasPresets = isPlainObject(rawCurMoa.presets) && Object.keys(rawCurMoa.presets).length > 0
+    const curMoa = curHasPresets ? normalizeMoa(rawCurMoa) : null
+    compareSlot('moa', 'moa.default_preset', curMoa?.default_preset || undefined, pack.moa.default_preset || undefined)
+    compareSlot('moa', 'moa.active_preset', curMoa?.active_preset || undefined, pack.moa.active_preset || undefined)
+    compareSlot('moa', 'moa.privacy_filter', curMoa?.privacy_filter || undefined, pack.moa.privacy_filter || undefined)
+    const curPresetsMap = curMoa ? curMoa.presets : {}
     for (const [name, preset] of Object.entries(pack.moa.presets)) {
-      compareSlot('moa', `moa.presets.${name}`, rawPresets[name], preset)
+      compareSlot(
+        'moa',
+        `moa.presets.${name}`,
+        canonicalMoaPresetForDiff(curPresetsMap[name]),
+        canonicalMoaPresetForDiff(preset)
+      )
     }
     if (pack.merge_mode.moa === 'replace') {
-      for (const name of Object.keys(rawPresets)) {
+      for (const name of Object.keys(curPresetsMap)) {
         if (!(name in pack.moa.presets)) {
-          compareSlot('moa', `moa.presets.${name}`, rawPresets[name], undefined)
+          compareSlot('moa', `moa.presets.${name}`, canonicalMoaPresetForDiff(curPresetsMap[name]), undefined)
         }
       }
     }
@@ -1163,7 +1505,17 @@ export function buildStructuralDiff(
 
   // Opt-in planes
   if (effectiveScope.model && pack.model) {
-    compareSlot('model', 'model', stripSecrets(currentConfig.model), stripSecrets(pack.model))
+    const cleanModel = (raw: unknown) => {
+      if (!isPlainObject(raw)) return undefined
+      const s = stripSecrets(raw) as Record<string, unknown>
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(s)) {
+        if (k === 'api_key' && !(typeof v === 'string' && ENV_VAR_TEMPLATE_RE.test(v.trim()))) continue
+        if (v !== undefined && v !== null && v !== '') out[k] = v
+      }
+      return Object.keys(out).length > 0 ? out : undefined
+    }
+    compareSlot('model', 'model', cleanModel(currentConfig.model), cleanModel(pack.model))
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
     compareSlot('fallback_providers', 'fallback_providers', stripSecrets(currentConfig.fallback_providers), stripSecrets(pack.fallback_providers))

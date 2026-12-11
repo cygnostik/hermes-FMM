@@ -23,6 +23,7 @@ from core.schema import (
     is_env_template,
     normalize_merge_mode,
     normalize_moa,
+    normalize_moa_fanout,
     normalize_scope,
     strip_secrets,
 )
@@ -563,6 +564,177 @@ def preserve_target_secrets_on_sections(
     return restored
 
 
+def _canonical_aux_slot(slot_name: str, raw_slot: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonicalize an auxiliary slot for zero-noise semantic diffing."""
+    slot = strip_secrets(dict(raw_slot))
+    prov = str(slot.get("provider") or "auto").strip() or "auto"
+    if prov.lower() == "auto":
+        prov = "auto"
+
+    out: dict[str, Any] = {"provider": prov}
+    model = "" if prov == "auto" else str(slot.get("model") or "").strip()
+    if model:
+        out["model"] = model
+
+    base_url = "" if prov == "auto" else str(slot.get("base_url") or "").strip()
+    if base_url:
+        out["base_url"] = base_url
+
+    ak = slot.get("api_key")
+    if isinstance(ak, str) and is_env_template(ak):
+        out["api_key"] = ak.strip()
+
+    if slot_name not in ("moa_reference", "moa_aggregator"):
+        eff = slot.get("reasoning_effort")
+        if eff is False:
+            out["reasoning_effort"] = "none"
+        elif isinstance(eff, str) and eff.strip():
+            out["reasoning_effort"] = eff.strip().lower()
+
+    if slot_name != "review":
+        default_timeout = 30 if slot_name == "title_generation" else 120
+        t = slot.get("timeout")
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and t != default_timeout:
+            out["timeout"] = t
+
+    if slot_name == "vision":
+        dt = slot.get("download_timeout")
+        if isinstance(dt, (int, float)) and not isinstance(dt, bool) and dt != 30:
+            out["download_timeout"] = dt
+
+    if slot_name == "compression":
+        npt = slot.get("no_progress_timeout")
+        if isinstance(npt, (int, float)) and not isinstance(npt, bool):
+            out["no_progress_timeout"] = npt
+
+    if slot_name in ("title_generation", "background_review"):
+        if slot.get("enabled") is False:
+            out["enabled"] = False
+    elif slot.get("enabled") is False:
+        out["enabled"] = False
+
+    if slot_name == "title_generation":
+        if slot.get("model_upgrade_enabled") is False:
+            out["model_upgrade_enabled"] = False
+        if slot.get("prefer_fast_model") is True:
+            out["prefer_fast_model"] = True
+        lang = str(slot.get("language") or "").strip()
+        if lang:
+            out["language"] = lang
+
+    if slot_name == "review":
+        am = str(slot.get("api_mode") or "").strip()
+        if am:
+            out["api_mode"] = am
+
+    mit = slot.get("max_input_tokens")
+    if isinstance(mit, int) and not isinstance(mit, bool) and mit > 0:
+        out["max_input_tokens"] = mit
+
+    eb = slot.get("extra_body")
+    if isinstance(eb, Mapping) and len(eb) > 0:
+        out["extra_body"] = dict(eb)
+
+    fc = slot.get("fallback_chain")
+    if isinstance(fc, list) and len(fc) > 0:
+        out["fallback_chain"] = fc
+
+    # Pure default auto slot is semantically equivalent to absent
+    if out == {"provider": "auto"}:
+        return {}
+    return out
+
+
+def _canonical_delegation_option(raw_opt: Mapping[str, Any]) -> dict[str, Any]:
+    opt = strip_secrets(dict(raw_opt))
+    out: dict[str, Any] = {}
+    for k, v in opt.items():
+        if k == "api_key":
+            if isinstance(v, str) and is_env_template(v):
+                out[k] = v.strip()
+            continue
+        if k in ("base_url", "api_mode", "reasoning_effort", "service_tier"):
+            if v is False and k == "reasoning_effort":
+                out[k] = "none"
+            elif isinstance(v, str) and v.strip():
+                out[k] = v.strip().lower() if k in ("reasoning_effort", "service_tier") else v.strip()
+            continue
+        if k == "daybreak":
+            if v is True:
+                out[k] = True
+            continue
+        if k == "fallback_providers":
+            if isinstance(v, list) and len(v) > 0:
+                out[k] = v
+            continue
+        if k == "provider":
+            p = str(v or "").strip()
+            if opt.get("daybreak") is True:
+                p = "openai-codex"
+            elif p.lower() == "auto":
+                p = ""
+            if p:
+                out[k] = p
+            continue
+        if v is not None:
+            out[k] = v.strip() if isinstance(v, str) and k in ("name", "description", "model") else v
+    return out
+
+
+def _canonical_moa_slot(raw_slot: Mapping[str, Any], *, include_enabled: bool) -> dict[str, Any]:
+    slot = strip_secrets(dict(raw_slot))
+    out: dict[str, Any] = {
+        "provider": str(slot.get("provider") or "").strip(),
+        "model": str(slot.get("model") or "").strip(),
+    }
+    eff = slot.get("reasoning_effort")
+    if eff is False:
+        out["reasoning_effort"] = "none"
+    elif isinstance(eff, str) and eff.strip():
+        out["reasoning_effort"] = eff.strip().lower()
+    if include_enabled:
+        out["enabled"] = bool(slot.get("enabled", True))
+    for k, v in slot.items():
+        if k in ("provider", "model", "reasoning_effort", "enabled", "api_key"):
+            continue
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def _canonical_moa_preset(raw_preset: Mapping[str, Any]) -> dict[str, Any]:
+    src = strip_secrets(dict(raw_preset))
+    refs_raw = src.get("reference_models")
+    refs = (
+        [_canonical_moa_slot(r, include_enabled=True) for r in refs_raw if isinstance(r, Mapping)]
+        if isinstance(refs_raw, list)
+        else []
+    )
+    agg_raw = src.get("aggregator")
+    agg = (
+        _canonical_moa_slot(agg_raw, include_enabled=False)
+        if isinstance(agg_raw, Mapping)
+        else {"provider": "", "model": ""}
+    )
+    out: dict[str, Any] = {
+        "enabled": bool(src.get("enabled", True)),
+        "reference_models": refs,
+        "aggregator": agg,
+        "degraded_reference_policy": (
+            str(src.get("degraded_reference_policy") or "loud").strip().lower() or "loud"
+        ),
+        "fanout": normalize_moa_fanout(src.get("fanout", "user_turn")),
+    }
+    for opt_k in ("reference_temperature", "aggregator_temperature", "reference_timeout"):
+        if src.get(opt_k) is not None:
+            out[opt_k] = src[opt_k]
+    for k, v in src.items():
+        if k not in out and k not in ("reference_temperature", "aggregator_temperature", "reference_timeout"):
+            if v is not None:
+                out[k] = v
+    return out
+
+
 def _flatten_section_for_diff(section: str, data: Any) -> dict[str, Any]:
     """Flatten a config section into meaningful comparable units for deterministic diffs."""
     items: dict[str, Any] = {}
@@ -573,12 +745,54 @@ def _flatten_section_for_diff(section: str, data: Any) -> dict[str, Any]:
         for k, v in data.items():
             if k in RETIRED_AUX_SLOTS:
                 continue
-            items[f"auxiliary.{k}"] = v
+            if k == "transient_retries":
+                if isinstance(v, int) and not isinstance(v, bool) and v != 2:
+                    items[f"auxiliary.{k}"] = v
+                continue
+            if k == "free_only":
+                if bool(v) is True:
+                    items[f"auxiliary.{k}"] = True
+                continue
+            if k == "openrouter_model":
+                if isinstance(v, str) and v.strip():
+                    items[f"auxiliary.{k}"] = v.strip()
+                continue
+            if k == "stream_only_base_urls":
+                if isinstance(v, list) and len(v) > 0:
+                    items[f"auxiliary.{k}"] = v
+                continue
+            if isinstance(v, Mapping):
+                canon = _canonical_aux_slot(str(k), v)
+                if canon:
+                    items[f"auxiliary.{k}"] = canon
+            elif v is not None:
+                items[f"auxiliary.{k}"] = v
         return items
 
     if section == "delegation" and isinstance(data, Mapping):
         for k, v in data.items():
-            if k != "backends":
+            if k == "backends":
+                continue
+            if k == "api_key":
+                if isinstance(v, str) and is_env_template(v):
+                    items[f"delegation.{k}"] = v.strip()
+                continue
+            if k == "provider":
+                p = str(v or "").strip()
+                if p and p.lower() != "auto":
+                    items["delegation.provider"] = p
+                continue
+            if k in ("model", "base_url", "api_mode", "reasoning_effort"):
+                if v is False and k == "reasoning_effort":
+                    items[f"delegation.{k}"] = "none"
+                elif isinstance(v, str) and v.strip():
+                    items[f"delegation.{k}"] = v.strip()
+                continue
+            if k == "fallback_providers":
+                if isinstance(v, list) and len(v) > 0:
+                    items[f"delegation.{k}"] = v
+                continue
+            if v is not None:
                 items[f"delegation.{k}"] = v
         backends = data.get("backends")
         if isinstance(backends, Mapping):
@@ -590,14 +804,25 @@ def _flatten_section_for_diff(section: str, data: Any) -> dict[str, Any]:
                                 if isinstance(opt, Mapping) and opt.get("name"):
                                     items[
                                         f"delegation.backends.model_map.options.{opt['name']}"
-                                    ] = opt
+                                    ] = _canonical_delegation_option(opt)
                         elif mk == "presets" and isinstance(mv, list):
                             for p in mv:
                                 if isinstance(p, Mapping) and p.get("name"):
+                                    p_copy = copy.deepcopy(dict(p))
+                                    if isinstance(p_copy.get("options"), list):
+                                        p_copy["options"] = [
+                                            _canonical_delegation_option(o)
+                                            for o in p_copy["options"]
+                                            if isinstance(o, Mapping)
+                                        ]
                                     items[
                                         f"delegation.backends.model_map.presets.{p['name']}"
-                                    ] = p
-                        else:
+                                    ] = p_copy
+                        elif mk in ("default", "active_preset"):
+                            s = str(mv or "").strip()
+                            if s:
+                                items[f"delegation.backends.model_map.{mk}"] = s
+                        elif mv is not None:
                             items[f"delegation.backends.model_map.{mk}"] = mv
                 elif b_key == "profile_routes" and isinstance(b_val, Mapping):
                     for pk, pv in b_val.items():
@@ -607,18 +832,47 @@ def _flatten_section_for_diff(section: str, data: Any) -> dict[str, Any]:
                                     items[
                                         f"delegation.backends.profile_routes.profiles.{prof['name']}"
                                     ] = prof
-                        else:
+                        elif pk == "default":
+                            s = str(pv or "").strip()
+                            if s:
+                                items["delegation.backends.profile_routes.default"] = s
+                        elif pv is not None:
                             items[f"delegation.backends.profile_routes.{pk}"] = pv
-                else:
+                elif b_val is not None:
                     items[f"delegation.backends.{b_key}"] = b_val
         return items
 
     if section == "moa" and isinstance(data, Mapping):
+        presets = data.get("presets")
+        has_presets = isinstance(presets, Mapping) and len(presets) > 0
+        if has_presets:
+            def_p = str(data.get("default_preset") or "").strip()
+            if not def_p:
+                def_p = "default" if "default" in presets else str(next(iter(presets)))
+            items["moa.default_preset"] = def_p
+
         for k, v in data.items():
             if k == "presets" and isinstance(v, Mapping):
                 for pname, pval in v.items():
-                    items[f"moa.presets.{pname}"] = pval
-            else:
+                    if isinstance(pval, Mapping):
+                        items[f"moa.presets.{pname}"] = _canonical_moa_preset(pval)
+                continue
+            if has_presets and k in MOA_FLATTENED_KEYS:
+                continue
+            if k == "default_preset":
+                if not has_presets and isinstance(v, str) and v.strip():
+                    items["moa.default_preset"] = v.strip()
+                continue
+            if k == "active_preset":
+                if isinstance(v, str) and v.strip():
+                    items["moa.active_preset"] = v.strip()
+                continue
+            if k == "privacy_filter":
+                pf = "full" if v is True else ("" if v in (False, None) else str(v).strip().lower())
+                if pf in ("display", "full"):
+                    items["moa.privacy_filter"] = pf
+                continue
+            if v is not None:
                 items[f"moa.{k}"] = v
         return items
 
@@ -629,7 +883,10 @@ def _flatten_section_for_diff(section: str, data: Any) -> dict[str, Any]:
 
     if section == "model" and isinstance(data, Mapping):
         for k, v in data.items():
-            items[f"model.{k}"] = v
+            if k == "api_key" and not (isinstance(v, str) and is_env_template(v)):
+                continue
+            if v is not None and v != "":
+                items[f"model.{k}"] = v
         return items
 
     items[section] = data

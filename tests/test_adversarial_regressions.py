@@ -73,7 +73,7 @@ export function reasoningEffortLabel(v: string): string { return v || 'default' 
 import assert from 'node:assert/strict'
 import {{ host }} from '@hermes/plugin-sdk'
 import {{ normalizePack, stripSecrets, validatePack }} from {json.dumps(pack_utils_ts)}
-import {{ deleteStoredPack, inspectTarget, listStoredPacks, loadStoredPack, pushPackToTarget, saveStoredPack }} from {json.dumps(transport_ts)}
+import {{ deleteStoredPack, detectRequiredPluginsForPack, inspectTarget, listStoredPacks, loadStoredPack, pushPackToTarget, saveStoredPack }} from {json.dumps(transport_ts)}
 
 function makeCtx() {{
   const store = new Map<string, unknown>()
@@ -459,6 +459,132 @@ class TestAdversarialRegressions(unittest.TestCase):
 
   await deleteStoredPack(realSdkCtx, 'flat-sdk-pack')
   assert.equal(disk.has('pack--flat-sdk-pack.json'), false)
+"""
+        )
+
+    def test_ts_auto_enable_plugins_and_one_shot_tier_b_reconciles_to_zero(self) -> None:
+        """Verify required plugin detection (skipping disabled source plugins), auto-enable/install
+        before push, 1-shot --force Tier-B writes, and 0-diff reconciliation."""
+        _run_ts_probe(
+            """
+  const { capturePackFromConfig, buildStructuralDiff } = await import(""" + json.dumps((PLUGIN_ROOT / "src-desktop" / "pack-utils.ts").as_posix()) + """)
+
+  const sourceCfg: any = {
+    auxiliary: {
+      vision: { provider: 'google-ai-ultra', model: 'gemini-4-carbon' },
+      alchemy_task_checkpoint: { provider: 'google-ai-ultra', model: 'gemini-4-neon', reasoning_effort: 'medium' },
+      hermes_mini_narration: { provider: 'openai-codex', model: 'gpt-6-luna' }
+    },
+    delegation: {
+      backend: 'model_map',
+      max_iterations: 185,
+      backends: {
+        model_map: {
+          default: 'Sol',
+          options: [{ name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }]
+        }
+      }
+    },
+    moa: {
+      default_preset: 'default',
+      presets: {
+        default: {
+          enabled: true,
+          reference_models: [{ provider: 'claude-subscription-directsdk-experimental', model: 'claude-opus-5-5[1m]', enabled: true }],
+          aggregator: { provider: 'openai-codex', model: 'gpt-6.1-sol' },
+          max_tokens: 4096,
+          fanout: 'user_turn'
+        }
+      }
+    }
+  }
+
+  const sourcePlugins: any[] = [
+    { name: 'advanced-delegation', key: 'advanced-delegation', status: 'enabled', catalog_name: 'advanced-delegation' },
+    { name: 'alchemy-task', key: 'alchemy-task', status: 'enabled', catalog_name: 'alchemy-task' },
+    { name: 'hermes-mini', key: 'hermes-mini', status: 'disabled', catalog_name: 'hermes-mini' },
+    { name: 'claude-subscription-directsdk-experimental', key: 'claude-subscription-directsdk-experimental', status: 'enabled', catalog_name: 'claude-subscription-directsdk-experimental' }
+  ]
+
+  const pack = capturePackFromConfig(sourceCfg, {
+    name: 'kosmos-std',
+    title: 'Kosmos Standard',
+    merge_mode: { auxiliary: 'replace', delegation: 'replace', moa: 'replace' }
+  })
+
+  // Self-diff must be 0 even with max_tokens passthrough and sparse aux slots
+  const selfDiff = buildStructuralDiff(sourceCfg, pack, pack.scope)
+  assert.equal(selfDiff.total_changes, 0, 'Self-diff must be 0')
+
+  // Required plugins: includes advanced-delegation, alchemy-task, claude-subscription; skips disabled hermes-mini
+  const req = detectRequiredPluginsForPack(pack, pack.scope, sourcePlugins)
+  const reqNames = req.map(r => r.name).sort()
+  assert.deepEqual(reqNames, ['advanced-delegation', 'alchemy-task', 'claude-subscription-directsdk-experimental'])
+
+  // Simulate destination agent @drone: advanced-delegation disabled, alchemy-task missing, claude already enabled
+  const target: any = {
+    key: 'local::drone',
+    connectionId: 'local',
+    connectionLabel: 'This device',
+    connectionKind: 'local',
+    profile: 'drone',
+    targetProfile: 'drone',
+    handle: '@drone',
+    reachable: true,
+    route: { connectionId: 'local', mode: 'local', profile: 'drone', targetProfile: 'drone' }
+  }
+  const destState: any = {
+    auxiliary: { vision: { provider: 'openrouter', model: 'old', api_key: 'sk-preserve-me' } }
+  }
+  const calls: string[] = []
+  let cliSetCount = 0
+
+  host.requestProfile = async (_r: any, method: string, params: any) => {
+    calls.push(method + ':' + (params?.action || params?.key || (params?.argv ? params.argv.join(' ') : '')))
+    if (method === 'plugin.fleet-model-matrix.ping') {
+      const err: any = new Error('Method not found'); err.code = -32601; throw err
+    }
+    if (method === 'config.get' && params?.key === 'mtime') return { mtime: 10 }
+    if (method === 'config.get' && params?.key === 'full') return { config: structuredClone(destState) }
+    if (method === 'model.options') return { providers: [{ slug: 'openai-codex', configured: true }, { slug: 'google-ai-ultra', configured: true }] }
+    if (method === 'runtime.describe') return { plugins: [] }
+    if (method === 'plugins.manage' && params?.action === 'list') {
+      return {
+        plugins: [
+          { name: 'advanced-delegation', key: 'advanced-delegation', status: 'disabled' },
+          { name: 'claude-subscription-directsdk-experimental', key: 'claude-subscription-directsdk-experimental', status: 'enabled' }
+        ]
+      }
+    }
+    if (method === 'plugins.manage' && params?.action === 'toggle') return { ok: true }
+    if (method === 'plugins.manage' && params?.action === 'install') return { ok: true }
+    if (method === 'cli.exec') {
+      cliSetCount += 1
+      const argv: string[] = params.argv
+      assert.equal(argv.includes('--force'), true, 'Tier-B section write must pass --force')
+      const setIdx = argv.indexOf('set')
+      const key = argv[setIdx + 2]
+      const val = JSON.parse(argv[setIdx + 3])
+      destState[key] = val
+      return { code: 0, output: 'ok', blocked: false }
+    }
+    return {}
+  }
+
+  const insp = await inspectTarget(target, { foreground: true })
+  const outcome = await pushPackToTarget(
+    makeCtx(),
+    insp,
+    pack,
+    { selected: true, skipPlanes: {}, keepDefaultDelegation: false, providerRemap: {} },
+    { autoEnablePlugins: true, sourcePlugins }
+  )
+
+  assert.equal(outcome.status, 'verified', outcome.message)
+  assert.deepEqual((outcome.enabledPlugins || []).sort(), ['advanced-delegation', 'alchemy-task'])
+  assert.equal(cliSetCount, 3, 'Tier-B must write auxiliary, delegation, moa in 3 section calls, not 200')
+  assert.equal(destState.auxiliary.vision.api_key, 'sk-preserve-me', 'Target api_key must be preserved')
+  assert.equal(buildStructuralDiff(destState, pack, pack.scope).total_changes, 0, 'Post-push diff must be 0')
 """
         )
 

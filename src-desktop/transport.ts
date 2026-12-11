@@ -11,21 +11,25 @@ import {
   AUX_GLOBAL_KEYS,
   buildFlattenedMoaFields,
   buildStructuralDiff,
+  capturePackFromConfig,
   collectPackProviders,
   computeTargetPackView,
   deepClone,
   defaultScope,
+  getAuxPluginSlots,
   isPlainObject,
   normalizeAuxiliary,
   normalizeDelegation,
   normalizeMoa,
   normalizePack,
+  RETIRED_AUX_SLOTS,
   sanitizeProviderStubs,
   stripSecrets,
   summarizePack,
   validatePack
 } from './pack-utils'
 import type {
+  AgentPluginRow,
   AuxSlotConfig,
   FleetTarget,
   ModelMatrixPack,
@@ -35,6 +39,7 @@ import type {
   PreflightIssue,
   PushTargetDecision,
   PushTargetOutcome,
+  RequiredPluginSpec,
   RollbackSnapshot,
   TargetGroup,
   TargetInspection
@@ -395,13 +400,13 @@ export async function inspectTarget(
       model?: unknown
       fallback_providers?: unknown
       providers?: unknown
-      managed?: string | null
+      managed?: string | boolean | null
       locked_sections?: string[]
       advanced_delegation_active?: boolean
     }
     let tierAState: TierAInspectResult | null = null
     const hasPluginRpc = Boolean(
-      pingRes?.ok && (!pingRes.profile || pingRes.profile === target.targetProfile)
+      pingRes?.ok && pingRes.profile === target.targetProfile
     )
     if (hasPluginRpc) {
       const candidate = await host
@@ -413,7 +418,7 @@ export async function inspectTarget(
           reqOpts
         )
         .catch(() => null)
-      if (candidate?.ok && (!candidate.profile || candidate.profile === target.targetProfile)) {
+      if (candidate?.ok && candidate.profile === target.targetProfile) {
         tierAState = candidate
       }
     }
@@ -482,7 +487,12 @@ export async function inspectTarget(
       catalogProviders,
       advancedDelegationActive,
       availableProfilesOnMachine: [],
-      managedError: tierAState?.managed ?? null,
+      managedError:
+        typeof tierAState?.managed === 'string' && tierAState.managed
+          ? tierAState.managed
+          : tierAState?.managed === true
+            ? 'Configuration is managed by system policy.'
+            : null,
       lockedSections: Array.isArray(tierAState?.locked_sections) ? tierAState.locked_sections : [],
       preflightIssues: []
     }
@@ -516,17 +526,243 @@ export async function inspectTarget(
   }
 }
 
+export async function fetchAgentPluginInventory(route: PluginProfileRoute): Promise<AgentPluginRow[]> {
+  const routeArg = resolveRouteArg(route)
+  try {
+    const res = await host.requestProfile<{ plugins?: AgentPluginRow[] }>(
+      routeArg,
+      'plugins.manage',
+      { action: 'list' },
+      12_000
+    )
+    if (Array.isArray(res?.plugins)) {
+      return res.plugins
+    }
+  } catch {
+    // Fall back to CLI plugins list --json
+  }
+
+  try {
+    const res = await host.requestProfile<{
+      code?: number
+      output?: string
+      stdout?: string
+      blocked?: boolean
+    }>(
+      routeArg,
+      'cli.exec',
+      { argv: ['-p', route.targetProfile, 'plugins', 'list', '--json'] },
+      15_000
+    )
+    const text = typeof res?.output === 'string' ? res.output : typeof res?.stdout === 'string' ? res.stdout : ''
+    if (res?.blocked || res?.code !== 0 || !text) return []
+    const raw = text.trim()
+    const arrStart = raw.indexOf('[')
+    const objStart = raw.indexOf('{')
+    const start =
+      arrStart >= 0 && objStart >= 0 ? Math.min(arrStart, objStart) : Math.max(arrStart, objStart)
+    if (start < 0) return []
+    const parsed = JSON.parse(raw.slice(start))
+    if (Array.isArray(parsed)) return parsed as AgentPluginRow[]
+    if (isPlainObject(parsed) && Array.isArray(parsed.plugins)) return parsed.plugins as AgentPluginRow[]
+  } catch {
+    // Non-fatal
+  }
+  return []
+}
+
+function inferPluginNameFromAuxSlot(slotKey: string): string | null {
+  const lower = slotKey.toLowerCase()
+  if (lower.startsWith('hermes_switchyard_')) return 'hermes-switchyard'
+  if (lower.startsWith('alchemy_task_')) return 'alchemy-task'
+  if (lower.startsWith('hermes_mini_')) return 'hermes-mini'
+  const parts = lower.split('_').filter(Boolean)
+  if (parts.length >= 3 && (parts[0] === 'hermes' || parts[1] === 'task')) {
+    return `${parts[0]}-${parts[1]}`
+  }
+  return null
+}
+
+export function detectRequiredPluginsForPack(
+  pack: ModelMatrixPack,
+  effectiveScope: PackScope,
+  sourcePlugins: AgentPluginRow[] = []
+): RequiredPluginSpec[] {
+  const found = new Map<string, RequiredPluginSpec>()
+  const byName = new Map<string, AgentPluginRow>()
+  for (const row of sourcePlugins) {
+    if (row.name) byName.set(row.name, row)
+    if (row.key) byName.set(row.key, row)
+  }
+
+  const addSpec = (name: string, reason: string, row?: AgentPluginRow) => {
+    if (!name || found.has(name)) return
+    found.set(name, {
+      name,
+      key: row?.key,
+      catalogName: row?.catalog_name || name,
+      repo: row?.repo,
+      sha: row?.installed_sha || row?.pinned_sha,
+      reason
+    })
+  }
+
+  // 1. Delegation backend (model_map / profile_routes) requires advanced-delegation
+  if (
+    effectiveScope.delegation &&
+    (pack.delegation.backend === 'model_map' || pack.delegation.backend === 'profile_routes')
+  ) {
+    const advRow = byName.get('advanced-delegation')
+    addSpec('advanced-delegation', `Delegation (${pack.delegation.backend})`, advRow)
+  }
+
+  // 2. Custom plugin-registered auxiliary slots
+  if (effectiveScope.auxiliary) {
+    const sortedPlugins = [...sourcePlugins]
+      .filter(p => typeof p.name === 'string' && p.name.length > 0)
+      .sort((a, b) => b.name.length - a.name.length)
+
+    for (const slotKey of getAuxPluginSlots(pack.auxiliary)) {
+      const slot = pack.auxiliary[slotKey]
+      if (!isPlainObject(slot)) continue
+      const prov = typeof slot.provider === 'string' ? slot.provider.trim().toLowerCase() : ''
+      if (!prov || prov === 'auto') continue
+
+      const lowerKey = slotKey.toLowerCase()
+      const matched = sortedPlugins.find(p => {
+        const norm = p.name.toLowerCase().replace(/-/g, '_')
+        return lowerKey === norm || lowerKey.startsWith(`${norm}_`)
+      })
+      if (matched) {
+        if (matched.status === 'disabled') continue
+        addSpec(matched.name, `Auxiliary (${slotKey})`, matched)
+      } else {
+        const inferred = inferPluginNameFromAuxSlot(slotKey)
+        if (inferred) {
+          const inferredRow = byName.get(inferred)
+          if (inferredRow?.status === 'disabled') continue
+          addSpec(inferred, `Auxiliary (${slotKey})`, inferredRow)
+        }
+      }
+    }
+  }
+
+  // 3. Plugin-backed model providers (e.g. claude-subscription-directsdk-experimental)
+  const usedProviders = collectPackProviders(pack, effectiveScope)
+  for (const prov of usedProviders) {
+    const row = byName.get(prov)
+    if (row && row.status !== 'disabled') {
+      addSpec(row.name, `Provider (${prov})`, row)
+    }
+  }
+
+  return [...found.values()]
+}
+
+export async function ensureRequiredPluginsOnTarget(
+  route: PluginProfileRoute,
+  required: RequiredPluginSpec[]
+): Promise<string[]> {
+  if (required.length === 0) return []
+  const routeArg = resolveRouteArg(route)
+  const destPlugins = await fetchAgentPluginInventory(route)
+  const activated: string[] = []
+
+  for (const req of required) {
+    const existing = destPlugins.find(
+      p => p.name === req.name || (req.key && p.key === req.key) || p.catalog_name === req.name
+    )
+    if (existing && (existing.status === 'enabled' || existing.status === 'active')) {
+      continue
+    }
+
+    if (existing) {
+      let enabledOk = false
+      try {
+        const res = await host.requestProfile<{ ok?: boolean }>(
+          routeArg,
+          'plugins.manage',
+          { action: 'toggle', key: existing.key || existing.name, enable: true },
+          20_000,
+          { spawnPriority: 'foreground' }
+        )
+        enabledOk = res?.ok !== false
+      } catch {
+        enabledOk = false
+      }
+      if (!enabledOk) {
+        const cliRes = await host.requestProfile<{ code?: number; output?: string; blocked?: boolean }>(
+          routeArg,
+          'cli.exec',
+          { argv: ['-p', route.targetProfile, 'plugins', 'enable', '--no-allow-tool-override', req.name] },
+          20_000,
+          { spawnPriority: 'foreground' }
+        )
+        if (cliRes?.blocked || cliRes?.code !== 0) {
+          throw new Error(`Could not enable plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`)
+        }
+      }
+      activated.push(req.name)
+    } else {
+      let installedOk = false
+      try {
+        const installParams: Record<string, unknown> = {
+          action: 'install',
+          enable: true,
+          ...(req.catalogName ? { catalog_name: req.catalogName } : { identifier: req.repo || req.name })
+        }
+        if (req.sha && !req.catalogName) {
+          installParams.ref = req.sha
+        }
+        const res = await host.requestProfile<{ ok?: boolean }>(
+          routeArg,
+          'plugins.manage',
+          installParams,
+          60_000,
+          { spawnPriority: 'foreground' }
+        )
+        installedOk = res?.ok !== false
+      } catch {
+        installedOk = false
+      }
+      if (!installedOk) {
+        const ident = req.catalogName || req.repo || req.name
+        const cliRes = await host.requestProfile<{ code?: number; output?: string; blocked?: boolean }>(
+          routeArg,
+          'cli.exec',
+          { argv: ['-p', route.targetProfile, 'plugins', 'install', '--yes-deps', '--enable', ident] },
+          60_000,
+          { spawnPriority: 'foreground' }
+        )
+        if (cliRes?.blocked || cliRes?.code !== 0) {
+          throw new Error(`Could not install plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`)
+        }
+      }
+      activated.push(req.name)
+    }
+  }
+
+  return activated
+}
+
 export function evaluateTargetPreflight(
   inspection: TargetInspection,
   pack: ModelMatrixPack,
   allTargetsOnMachine: string[],
-  decision?: PushTargetDecision
+  decision?: PushTargetDecision,
+  opts?: { autoEnablePlugins?: boolean; sourcePlugins?: AgentPluginRow[] }
 ): PreflightIssue[] {
   if (!inspection.ok) {
     return inspection.preflightIssues
   }
   const issues: PreflightIssue[] = []
   const { pack: effectivePack, effectiveScope } = computeTargetPackView(pack, decision)
+  const autoEnable = opts?.autoEnablePlugins !== false
+  const autoPluginNames = new Set(
+    autoEnable
+      ? detectRequiredPluginsForPack(effectivePack, effectiveScope, opts?.sourcePlugins ?? []).map(p => p.name)
+      : []
+  )
 
   if (inspection.managedError) {
     issues.push({
@@ -551,6 +787,7 @@ export function evaluateTargetPreflight(
   const usedProviders = collectPackProviders(effectivePack, effectiveScope)
   if (inspection.catalogProviders.length > 0) {
     for (const providerId of usedProviders) {
+      if (autoPluginNames.has(providerId)) continue
       const match = inspection.catalogProviders.find(cp => catalogProviderMatches(cp, providerId))
       if (!match || match.configured === false) {
         issues.push({
@@ -563,8 +800,9 @@ export function evaluateTargetPreflight(
     }
   }
 
-  // 2. Delegation backend availability check
+  // 2. Delegation backend availability check (suppressed when auto-enabling required plugins)
   if (
+    !autoEnable &&
     effectiveScope.delegation &&
     (effectivePack.delegation.backend === 'model_map' || effectivePack.delegation.backend === 'profile_routes') &&
     !inspection.advancedDelegationActive
@@ -865,163 +1103,179 @@ export function setStoredActivePackName(ctx: PluginContext, name: string): void 
   ctx.storage.set(ACTIVE_PACK_STORAGE_KEY, name)
 }
 
-function buildTierBCommands(
-  targetProfile: string,
+function preserveApiKey(incoming: Record<string, unknown>, existing: unknown): void {
+  if (!isPlainObject(existing)) return
+  const existingKey = existing.api_key
+  if (typeof existingKey !== 'string' || !existingKey) return
+  const incKey = incoming.api_key
+  if (incKey === undefined || incKey === null || incKey === '') {
+    incoming.api_key = existingKey
+  }
+}
+
+function preserveFallbackChainKeys(incoming: unknown[], existing: unknown): void {
+  if (!Array.isArray(existing)) return
+  const keyByPair = new Map<string, string>()
+  for (const item of existing) {
+    if (isPlainObject(item) && typeof item.api_key === 'string' && item.api_key) {
+      const pair = `${String(item.provider ?? '').trim()}::${String(item.model ?? '').trim()}`
+      if (!keyByPair.has(pair)) keyByPair.set(pair, item.api_key)
+    }
+  }
+  for (const item of incoming) {
+    if (!isPlainObject(item)) continue
+    const pair = `${String(item.provider ?? '').trim()}::${String(item.model ?? '').trim()}`
+    const existingKey = keyByPair.get(pair)
+    if (existingKey && (!item.api_key || item.api_key === '')) {
+      item.api_key = existingKey
+    } else if (!existingKey && item.api_key === '') {
+      delete item.api_key
+    }
+  }
+}
+
+function buildTierBSectionCommands(
   pack: ModelMatrixPack,
   effectiveScope: PackScope,
   rawBefore: Record<string, unknown>
-): Array<{ key: string; value: unknown; force?: boolean }> {
-  const commands: Array<{ key: string; value: unknown; force?: boolean }> = []
-  const pushCmd = (key: string, value: unknown, force = false) => {
-    commands.push({ key, value, force })
-  }
+): Array<{ key: string; value: unknown; force: boolean }> {
+  const commands: Array<{ key: string; value: unknown; force: boolean }> = []
 
-  // Plane A: auxiliary (strictly non-secret leaf keys; NEVER overwrite api_key!)
+  // Plane A: auxiliary — single merged section write with target api_key preservation
   if (effectiveScope.auxiliary) {
+    const curAux = isPlainObject(rawBefore.auxiliary) ? deepClone(rawBefore.auxiliary as Record<string, unknown>) : {}
+    for (const retired of RETIRED_AUX_SLOTS) delete curAux[retired]
+    const packAux = deepClone(pack.auxiliary as Record<string, unknown>)
+    for (const retired of RETIRED_AUX_SLOTS) delete packAux[retired]
+
+    const nextAux: Record<string, unknown> = pack.merge_mode.auxiliary === 'replace' ? {} : curAux
     for (const gk of AUX_GLOBAL_KEYS) {
-      pushCmd(`auxiliary.${gk}`, pack.auxiliary[gk])
+      if (gk in packAux && packAux[gk] !== undefined) {
+        nextAux[gk] = packAux[gk]
+      } else if (pack.merge_mode.auxiliary === 'replace' && gk in curAux) {
+        nextAux[gk] = curAux[gk]
+      }
     }
-    for (const [slotKey, slotVal] of Object.entries(pack.auxiliary)) {
+    for (const [slotKey, slotVal] of Object.entries(packAux)) {
       if (AUX_GLOBAL_KEYS.has(slotKey) || !isPlainObject(slotVal)) continue
-      const slot = slotVal as AuxSlotConfig
-      const leafOrder = [
-        'provider',
-        'model',
-        'base_url',
-        'timeout',
-        'reasoning_effort',
-        'extra_body',
-        'fallback_chain',
-        'enabled',
-        'download_timeout',
-        'no_progress_timeout',
-        'prefer_fast_model',
-        'model_upgrade_enabled',
-        'language',
-        'api_mode',
-        'max_input_tokens'
-      ]
-      for (const leaf of leafOrder) {
-        if (leaf in slot && slot[leaf] !== undefined) {
-          pushCmd(`auxiliary.${slotKey}.${leaf}`, slot[leaf])
-        }
+      const existingSlot = isPlainObject(curAux[slotKey]) ? (curAux[slotKey] as Record<string, unknown>) : undefined
+      const mergedSlot: Record<string, unknown> =
+        pack.merge_mode.auxiliary === 'patch' && existingSlot ? { ...deepClone(existingSlot) } : {}
+      for (const [k, v] of Object.entries(slotVal)) {
+        if (k === 'api_key' && (v === '' || v === null || v === undefined)) continue
+        if (v !== undefined) mergedSlot[k] = deepClone(v)
       }
+      preserveApiKey(mergedSlot, existingSlot)
+      if (Array.isArray(mergedSlot.fallback_chain) && existingSlot) {
+        preserveFallbackChainKeys(mergedSlot.fallback_chain, existingSlot.fallback_chain)
+      }
+      if (mergedSlot.api_key === '') delete mergedSlot.api_key
+      nextAux[slotKey] = mergedSlot
     }
+    commands.push({ key: 'auxiliary', value: nextAux, force: true })
   }
 
-  // Plane B: delegation
+  // Plane B: delegation — single merged section write preserving target route api_key & custom backends
   if (effectiveScope.delegation) {
-    const d = pack.delegation
-    pushCmd('delegation.backend', d.backend)
-    if (d.model !== undefined) pushCmd('delegation.model', d.model)
-    if (d.provider !== undefined && d.provider !== 'auto') pushCmd('delegation.provider', d.provider)
-    if (d.base_url !== undefined) pushCmd('delegation.base_url', d.base_url)
-    if (d.api_mode !== undefined) pushCmd('delegation.api_mode', d.api_mode)
-    if (d.reasoning_effort !== undefined) pushCmd('delegation.reasoning_effort', d.reasoning_effort)
-    if (d.max_concurrent_children !== undefined) pushCmd('delegation.max_concurrent_children', d.max_concurrent_children)
-    if (d.max_iterations !== undefined) pushCmd('delegation.max_iterations', d.max_iterations)
-    if (d.max_spawn_depth !== undefined) pushCmd('delegation.max_spawn_depth', d.max_spawn_depth)
-    if (d.child_timeout_seconds !== undefined) pushCmd('delegation.child_timeout_seconds', d.child_timeout_seconds)
-    if (d.max_summary_chars !== undefined) pushCmd('delegation.max_summary_chars', d.max_summary_chars)
-    if (d.inherit_mcp_toolsets !== undefined) pushCmd('delegation.inherit_mcp_toolsets', d.inherit_mcp_toolsets)
-    if (d.fallback_providers !== undefined && d.fallback_providers !== null) {
-      const beforeDel = isPlainObject(rawBefore.delegation) ? rawBefore.delegation : {}
-      const beforeFallbacks = Array.isArray(beforeDel.fallback_providers) ? beforeDel.fallback_providers : []
-      const keyByRoute = new Map<string, string>()
-      for (const bf of beforeFallbacks) {
-        if (isPlainObject(bf) && typeof bf.api_key === 'string' && bf.api_key) {
-          keyByRoute.set(`${String(bf.provider ?? '')}::${String(bf.model ?? '')}`, bf.api_key)
-        }
+    const curDel = isPlainObject(rawBefore.delegation) ? deepClone(rawBefore.delegation as Record<string, unknown>) : {}
+    const d = deepClone(pack.delegation) as unknown as Record<string, unknown>
+    const nextDel: Record<string, unknown> = { ...curDel }
+
+    for (const [k, v] of Object.entries(d)) {
+      if (k === 'backends') continue
+      if (k === 'api_key' && (v === '' || v === null || v === undefined)) continue
+      if (k === 'provider' && v === 'auto') {
+        nextDel.provider = ''
+        continue
       }
-      const nextFallbacks = deepClone(stripSecrets(d.fallback_providers))
-      for (const fb of nextFallbacks) {
-        const existingKey = keyByRoute.get(`${String(fb.provider ?? '')}::${String(fb.model ?? '')}`)
-        if (existingKey && !fb.api_key) {
-          fb.api_key = existingKey
-        } else if (!existingKey && !fb.api_key) {
-          delete fb.api_key
-        }
-      }
-      pushCmd('delegation.fallback_providers', nextFallbacks)
+      if (v !== undefined) nextDel[k] = deepClone(v)
+    }
+    preserveApiKey(nextDel, curDel)
+    if (Array.isArray(nextDel.fallback_providers)) {
+      preserveFallbackChainKeys(nextDel.fallback_providers, curDel.fallback_providers)
     }
 
-    if (d.backends?.model_map) {
-      // Preserve any existing target route api_key before writing model_map block
-      const beforeMM =
-        isPlainObject(rawBefore.delegation) &&
-        isPlainObject((rawBefore.delegation as Record<string, unknown>).backends) &&
-        isPlainObject(((rawBefore.delegation as Record<string, unknown>).backends as Record<string, unknown>).model_map)
-          ? (((rawBefore.delegation as Record<string, unknown>).backends as Record<string, unknown>).model_map as Record<
-              string,
-              unknown
-            >)
-          : {}
-      const beforeOpts = Array.isArray(beforeMM.options) ? beforeMM.options : []
-      const secretKeyByRoute = new Map<string, string>()
-      for (const bo of beforeOpts) {
-        if (isPlainObject(bo) && typeof bo.name === 'string' && typeof bo.api_key === 'string' && bo.api_key) {
-          secretKeyByRoute.set(bo.name, bo.api_key)
-        }
-      }
-      const nextMM = deepClone(d.backends.model_map)
-      for (const opt of nextMM.options) {
-        if (PRESERVED_SECRET_FIELDS.has('api_key')) {
-          const existingKey = secretKeyByRoute.get(opt.name)
-          if (existingKey && !opt.api_key) {
-            opt.api_key = existingKey
-          } else if (!existingKey) {
-            delete opt.api_key
-          }
-        }
-      }
-      pushCmd('delegation.backends.model_map', nextMM)
-    }
+    const curBackends = isPlainObject(curDel.backends) ? deepClone(curDel.backends as Record<string, unknown>) : {}
+    const incBackends = isPlainObject(d.backends) ? (d.backends as Record<string, unknown>) : {}
 
-    if (d.backends?.profile_routes) {
-      pushCmd('delegation.backends.profile_routes', d.backends.profile_routes)
+    if (isPlainObject(incBackends.model_map)) {
+      const curMM = isPlainObject(curBackends.model_map) ? (curBackends.model_map as Record<string, unknown>) : {}
+      const incMM = deepClone(incBackends.model_map as Record<string, unknown>)
+      const curOpts = Array.isArray(curMM.options) ? curMM.options : []
+      const secretByRoute = new Map<string, Record<string, unknown>>()
+      for (const bo of curOpts) {
+        if (isPlainObject(bo) && typeof bo.name === 'string') secretByRoute.set(bo.name, bo)
+      }
+      const incOpts = Array.isArray(incMM.options) ? incMM.options : []
+      for (const opt of incOpts) {
+        if (!isPlainObject(opt)) continue
+        const ex = typeof opt.name === 'string' ? secretByRoute.get(opt.name) : undefined
+        preserveApiKey(opt, ex)
+        if (opt.api_key === '') delete opt.api_key
+        if (Array.isArray(opt.fallback_providers) && ex) {
+          preserveFallbackChainKeys(opt.fallback_providers, ex.fallback_providers)
+        }
+      }
+      if (pack.merge_mode.delegation === 'patch') {
+        const incNames = new Set(incOpts.filter(isPlainObject).map(o => String(o.name ?? '')))
+        const kept = curOpts.filter(o => isPlainObject(o) && !incNames.has(String(o.name ?? '')))
+        incMM.options = [...kept, ...incOpts]
+      }
+      curBackends.model_map = incMM
     }
+    if (isPlainObject(incBackends.profile_routes)) {
+      curBackends.profile_routes = deepClone(incBackends.profile_routes)
+    }
+    nextDel.backends = curBackends
+    commands.push({ key: 'delegation', value: nextDel, force: true })
   }
 
-  // Plane C: moa
+  // Plane C: moa — single merged section write preserving save_traces/trace_dir & flattened mirrors
   if (effectiveScope.moa) {
-    if (pack.merge_mode.moa === 'patch') {
-      for (const [presetName, presetObj] of Object.entries(pack.moa.presets)) {
-        pushCmd(`moa.presets.${presetName}`, presetObj)
-      }
-    } else {
-      pushCmd('moa.presets', pack.moa.presets, true)
-    }
-    pushCmd('moa.default_preset', pack.moa.default_preset)
-    pushCmd('moa.active_preset', pack.moa.active_preset)
-    pushCmd('moa.privacy_filter', pack.moa.privacy_filter)
-    const flattened = buildFlattenedMoaFields(pack.moa)
-    for (const [k, v] of Object.entries(flattened)) {
-      pushCmd(`moa.${k}`, v)
-    }
+    const curMoa = isPlainObject(rawBefore.moa) ? deepClone(rawBefore.moa as Record<string, unknown>) : {}
+    const nextMoa: Record<string, unknown> = { ...curMoa }
+    const nextPresets: Record<string, unknown> =
+      pack.merge_mode.moa === 'patch' && isPlainObject(curMoa.presets)
+        ? { ...deepClone(curMoa.presets as Record<string, unknown>), ...deepClone(pack.moa.presets) }
+        : deepClone(pack.moa.presets)
+
+    nextMoa.default_preset = pack.moa.default_preset
+    nextMoa.active_preset = pack.moa.active_preset
+    nextMoa.privacy_filter = pack.moa.privacy_filter
+    nextMoa.presets = nextPresets
+    Object.assign(nextMoa, buildFlattenedMoaFields({ ...pack.moa, presets: nextPresets as ModelMatrixPack['moa']['presets'] }))
+    commands.push({ key: 'moa', value: nextMoa, force: true })
   }
 
   // Opt-in planes
   if (effectiveScope.model && pack.model) {
-    if (pack.model.default !== undefined) pushCmd('model.default', pack.model.default)
-    if (pack.model.provider !== undefined) pushCmd('model.provider', pack.model.provider)
-    if (pack.model.base_url !== undefined) pushCmd('model.base_url', pack.model.base_url)
-    if (pack.model.reasoning_effort !== undefined) pushCmd('model.reasoning_effort', pack.model.reasoning_effort)
+    const curM = isPlainObject(rawBefore.model) ? deepClone(rawBefore.model as Record<string, unknown>) : {}
+    const nextM: Record<string, unknown> =
+      pack.merge_mode.model === 'replace' ? deepClone(pack.model as Record<string, unknown>) : { ...curM, ...deepClone(pack.model as Record<string, unknown>) }
+    preserveApiKey(nextM, curM)
+    if (nextM.api_key === '') delete nextM.api_key
+    commands.push({ key: 'model', value: nextM, force: true })
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
-    pushCmd('fallback_providers', stripSecrets(pack.fallback_providers), true)
+    const nextFb = deepClone(stripSecrets(pack.fallback_providers)) as unknown[]
+    preserveFallbackChainKeys(nextFb, rawBefore.fallback_providers)
+    commands.push({ key: 'fallback_providers', value: nextFb, force: true })
   }
   if (effectiveScope.providers && pack.providers) {
+    const curP = isPlainObject(rawBefore.providers) ? deepClone(rawBefore.providers as Record<string, unknown>) : {}
     const cleanStubs = sanitizeProviderStubs(pack.providers) ?? {}
+    const nextP: Record<string, unknown> = pack.merge_mode.providers === 'replace' ? {} : curP
     for (const [slug, stub] of Object.entries(cleanStubs)) {
-      for (const [leaf, val] of Object.entries(stub)) {
-        if (!PRESERVED_SECRET_FIELDS.has(leaf.toLowerCase()) && val !== undefined) {
-          pushCmd(`providers.${slug}.${leaf}`, val)
-        }
-      }
+      const ex = isPlainObject(curP[slug]) ? (curP[slug] as Record<string, unknown>) : undefined
+      const merged: Record<string, unknown> =
+        pack.merge_mode.providers === 'patch' && ex ? { ...deepClone(ex), ...deepClone(stub) } : deepClone(stub)
+      preserveApiKey(merged, ex)
+      if (merged.api_key === '') delete merged.api_key
+      nextP[slug] = merged
     }
+    commands.push({ key: 'providers', value: nextP, force: true })
   }
 
-  void targetProfile
   return commands
 }
 
@@ -1054,7 +1308,8 @@ export async function pushPackToTarget(
   ctx: PluginContext,
   inspection: TargetInspection,
   pack: ModelMatrixPack,
-  decision: PushTargetDecision
+  decision: PushTargetDecision,
+  opts?: { autoEnablePlugins?: boolean; sourcePlugins?: AgentPluginRow[] }
 ): Promise<PushTargetOutcome> {
   const target = inspection.target
   if (!decision.selected) {
@@ -1073,6 +1328,50 @@ export async function pushPackToTarget(
   const routeArg = resolveRouteArg(target.route)
   const release = await retainRouteSocket(target.route, { spawnPriority: 'foreground' })
   try {
+    // 0. Automatically install/enable any required plugins on the destination agent before pushing settings
+    let enabledPlugins: string[] = []
+    if (opts?.autoEnablePlugins !== false) {
+      const requiredPlugins = detectRequiredPluginsForPack(
+        targetPack,
+        effectiveScope,
+        opts?.sourcePlugins ?? []
+      )
+      if (requiredPlugins.length > 0) {
+        enabledPlugins = await ensureRequiredPluginsOnTarget(target.route, requiredPlugins)
+      }
+    }
+
+    // If enabling plugins modified config.yaml on the target, refresh expected mtime before CAS write
+    let expectedMtime = inspection.mtime
+    if (enabledPlugins.length > 0) {
+      if (inspection.tier === 'A') {
+        const refreshed = await host
+          .requestProfile<{ ok?: boolean; mtime?: number }>(
+            routeArg,
+            'plugin.fleet-model-matrix.inspect_profile',
+            { profile: target.targetProfile },
+            10_000,
+            { spawnPriority: 'foreground' }
+          )
+          .catch(() => null)
+        if (typeof refreshed?.mtime === 'number') expectedMtime = refreshed.mtime
+      } else {
+        const refreshed = await host
+          .requestProfile<{ mtime?: number }>(
+            routeArg,
+            'config.get',
+            { key: 'mtime' },
+            10_000,
+            { spawnPriority: 'foreground' }
+          )
+          .catch(() => null)
+        if (typeof refreshed?.mtime === 'number') expectedMtime = refreshed.mtime
+      }
+    }
+
+    const syncedMsg =
+      enabledPlugins.length > 0 ? `Synced (enabled ${enabledPlugins.join(', ')})` : 'Synced'
+
     // Try Tier-A atomic plugin RPC first
     if (inspection.tier === 'A') {
       try {
@@ -1090,7 +1389,7 @@ export async function pushPackToTarget(
           {
             profile: target.targetProfile,
             pack: targetPack,
-            expected_mtime: inspection.mtime,
+            expected_mtime: expectedMtime,
             merge_mode: targetPack.merge_mode,
             scope: effectiveScope,
             dry_run: false,
@@ -1110,7 +1409,8 @@ export async function pushPackToTarget(
             snapshotId: res.snapshot_id,
             newMtime: res.new_mtime,
             verifiedChanges: res.verified_diff?.total_changes ?? 0,
-            message: 'Atomic RPC applied & verified'
+            enabledPlugins,
+            message: syncedMsg
           }
         }
         if (res?.code === 'revision_conflict') {
@@ -1143,23 +1443,62 @@ export async function pushPackToTarget(
       }
     }
 
-    // Tier B: Zero-Install Remote Fallback via cli.exec
-    const mtimeCheck = await host.requestProfile<{ mtime?: number }>(
-      routeArg,
-      'config.get',
-      { key: 'mtime' },
-      15_000,
-      { spawnPriority: 'foreground' }
-    )
-    const liveMtime = typeof mtimeCheck?.mtime === 'number' ? mtimeCheck.mtime : 0
-    if (Math.abs(liveMtime - inspection.mtime) > 1e-6) {
-      return {
-        targetKey: target.key,
-        handle: target.handle,
-        status: 'conflict',
-        tier: 'B',
-        message: 'Target config.yaml changed since preview; re-run diff.'
+    // Tier B: 1-shot section writes via cli.exec --force (fast, atomic per section, supports custom plugin slots)
+    let liveRawForKeyPreservation: Record<string, unknown> = inspection.rawConfig
+    let liveMtime = expectedMtime
+
+    if (target.connectionId !== 'local' || target.targetProfile === 'default') {
+      const mtimeCheck = await host
+        .requestProfile<{ mtime?: number }>(
+          routeArg,
+          'config.get',
+          { key: 'mtime' },
+          15_000,
+          { spawnPriority: 'foreground' }
+        )
+        .catch(() => null)
+      liveMtime = typeof mtimeCheck?.mtime === 'number' ? mtimeCheck.mtime : expectedMtime
+      if (expectedMtime > 0 && Math.abs(liveMtime - expectedMtime) > 1e-6) {
+        return {
+          targetKey: target.key,
+          handle: target.handle,
+          status: 'conflict',
+          tier: 'B',
+          message: 'Target config.yaml changed since preview; please retry.'
+        }
       }
+    }
+
+    try {
+      const liveFull = await host.requestProfile<{ config?: Record<string, unknown> }>(
+        routeArg,
+        'config.get',
+        { key: 'full' },
+        15_000,
+        { spawnPriority: 'foreground' }
+      )
+      if (isPlainObject(liveFull?.config)) {
+        liveRawForKeyPreservation = liveFull.config
+        if (target.connectionId === 'local' && target.targetProfile !== 'default') {
+          // Secondary local profiles check per-profile content CAS (avoiding launch-profile mtime coupling)
+          const drifted = enabledPlanes.some(
+            plane =>
+              JSON.stringify(stripSecrets(liveFull.config?.[plane] ?? null)) !==
+              JSON.stringify(stripSecrets(inspection.rawConfig?.[plane] ?? null))
+          )
+          if (drifted) {
+            return {
+              targetKey: target.key,
+              handle: target.handle,
+              status: 'conflict',
+              tier: 'B',
+              message: 'Target config.yaml changed since preview; please retry.'
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back to sanitized inspection.rawConfig if unavailable
     }
 
     // Save client-side secret-redacted rollback snapshot before writing
@@ -1188,25 +1527,7 @@ export async function pushPackToTarget(
     }
     await saveClientSnapshot(ctx, snap)
 
-    // Fetch live config.get(full) solely in-memory to preserve existing target api_key values
-    // during Tier-B writes (never persisted into snapshots or inspection.rawConfig).
-    let liveRawForKeyPreservation: Record<string, unknown> = inspection.rawConfig
-    try {
-      const liveFull = await host.requestProfile<{ config?: Record<string, unknown> }>(
-        routeArg,
-        'config.get',
-        { key: 'full' },
-        15_000,
-        { spawnPriority: 'foreground' }
-      )
-      if (isPlainObject(liveFull?.config)) {
-        liveRawForKeyPreservation = liveFull.config
-      }
-    } catch {
-      // Fall back to sanitized inspection.rawConfig if unavailable
-    }
-
-    const commands = buildTierBCommands(target.targetProfile, targetPack, effectiveScope, liveRawForKeyPreservation)
+    const commands = buildTierBSectionCommands(targetPack, effectiveScope, liveRawForKeyPreservation)
     for (const cmd of commands) {
       await execCliSet(target.route, cmd)
     }
@@ -1262,7 +1583,8 @@ export async function pushPackToTarget(
       snapshotId,
       newMtime,
       verifiedChanges: 0,
-      message: 'Tier-B RPC applied & readback verified'
+      enabledPlugins,
+      message: syncedMsg
     }
   } catch (err) {
     return {
@@ -1282,7 +1604,8 @@ export async function pushPackToFleet(
   inspections: TargetInspection[],
   pack: ModelMatrixPack,
   decisions: Record<string, PushTargetDecision>,
-  onProgress: (outcome: PushTargetOutcome) => void
+  onProgress: (outcome: PushTargetOutcome) => void,
+  opts?: { autoEnablePlugins?: boolean; sourcePlugins?: AgentPluginRow[] }
 ): Promise<PushTargetOutcome[]> {
   // Group selected targets by connectionId and enforce <= 3 concurrent writes per connection
   const byConn = new Map<string, TargetInspection[]>()
@@ -1308,7 +1631,7 @@ export async function pushPackToFleet(
           cursor += 1
           const insp = connTargets[idx]
           onProgress({ targetKey: insp.target.key, handle: insp.target.handle, status: 'running', tier: insp.tier })
-          const outcome = await pushPackToTarget(ctx, insp, pack, decisions[insp.target.key])
+          const outcome = await pushPackToTarget(ctx, insp, pack, decisions[insp.target.key], opts)
           results.push(outcome)
           onProgress(outcome)
         }

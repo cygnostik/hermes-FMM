@@ -699,6 +699,71 @@ class TestSecretStrippingAndDiffEngine(unittest.TestCase):
             saved = storage.save_pack(pack, overwrite=True, base_dir=Path(td))
             self.assertEqual(saved["name"], "default-live")
 
+    def test_golden_round_trip_zero_phantom_diffs_on_sparse_config(self) -> None:
+        """Capturing an untouched sparse Hermes config (including MoA max_tokens passthrough)
+        and diffing against itself must yield 0 phantom changes."""
+        untouched = {
+            "auxiliary": {
+                "vision": {"provider": "google-ai-ultra", "model": "gemini-4-carbon"},
+                "compression": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna-900k",
+                    "reasoning_effort": "minimal",
+                },
+                "hermes_switchyard_writer": {
+                    "provider": "openai-codex",
+                    "model": "gpt-6-luna",
+                },
+            },
+            "delegation": {
+                "backend": "model_map",
+                "max_iterations": 185,
+                "backends": {
+                    "model_map": {
+                        "default": "Sol",
+                        "options": [
+                            {
+                                "name": "Sol",
+                                "description": "Primary route",
+                                "provider": "openai-codex",
+                                "model": "gpt-6.1-sol",
+                            }
+                        ],
+                    }
+                },
+            },
+            "moa": {
+                "presets": {
+                    "default": {
+                        "reference_models": [
+                            {"provider": "openai-codex", "model": "gpt-6.1-sol", "enabled": True}
+                        ],
+                        "aggregator": {"provider": "google-ai-ultra", "model": "gemini-4-carbon"},
+                        "degraded_reference_policy": "loud",
+                        "fanout": "user_turn",
+                    },
+                    "Business Reviews": {
+                        "enabled": True,
+                        "reference_models": [
+                            {"provider": "openai-codex", "model": "gpt-6.1-sol", "enabled": True}
+                        ],
+                        "aggregator": {"provider": "google-ai-ultra", "model": "gemini-4-carbon"},
+                        "max_tokens": 4096,
+                        "fanout": "user_turn",
+                    },
+                }
+            },
+        }
+        pack = capture_pack_from_config(untouched, name="golden-self")
+        self.assertEqual(pack["moa"]["presets"]["Business Reviews"]["max_tokens"], 4096)
+        _, self_diff = compute_section_patch(untouched, pack)
+        self.assertEqual(self_diff["total_changes"], 0, self_diff)
+
+        # Applying to an empty target and re-diffing must also yield 0 changes
+        after_empty, _ = compute_section_patch({}, pack)
+        _, post_diff = compute_section_patch(after_empty, pack)
+        self.assertEqual(post_diff["total_changes"], 0, post_diff)
+
 
 if __name__ == "__main__":
     unittest.main()

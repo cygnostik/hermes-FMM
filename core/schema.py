@@ -1625,6 +1625,9 @@ def _normalize_moa_preset(raw_preset: Mapping[str, Any]) -> dict[str, Any]:
         or "loud",
         "fanout": normalize_moa_fanout(src.get("fanout", "user_turn")),
     }
+    for k, v in src.items():
+        if k not in out:
+            out[k] = copy.deepcopy(v)
     return out
 
 

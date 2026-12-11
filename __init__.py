@@ -61,10 +61,43 @@ def _resolve_base_dir(ctx: Any) -> Path | None:
     return None
 
 
+def _profile_name_from_path(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        resolved = Path(path).expanduser()
+    except Exception:
+        return None
+    for cand in (resolved, *resolved.parents):
+        if cand.parent.name == "profiles" and cand.name:
+            return cand.name
+    return None
+
+
 def _get_profile_name(ctx: Any) -> str:
     state = getattr(ctx, "state", None)
     prof = getattr(ctx, "profile_name", None) or getattr(state, "profile_name", None)
-    return str(prof or "default").strip() or "default"
+    if isinstance(prof, str) and prof.strip():
+        return prof.strip()
+
+    for candidate in (
+        _resolve_base_dir(ctx),
+        getattr(getattr(ctx, "_manager", None), "home_path", None),
+    ):
+        found = _profile_name_from_path(candidate)
+        if found:
+            return found
+
+    if _hermes_config is not None:
+        try:
+            cfg_path = Path(_hermes_config.get_config_path())
+            found = _profile_name_from_path(cfg_path.parent)
+            if found:
+                return found
+        except Exception:
+            pass
+
+    return "default"
 
 
 def _check_requested_profile(ctx: Any, params: Mapping[str, Any]) -> dict[str, Any] | None:

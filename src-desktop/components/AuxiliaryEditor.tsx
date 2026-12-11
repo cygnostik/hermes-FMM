@@ -11,6 +11,7 @@ import {
   DisclosureCaret,
   Input,
   ListRow,
+  SegmentedControl,
   Select,
   SelectContent,
   SelectItem,
@@ -18,7 +19,7 @@ import {
   SelectValue,
   ToggleRow
 } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 
 import {
   AUX_CATEGORIES,
@@ -57,8 +58,31 @@ export function AuxiliaryEditor({
   })
   const [newPluginSlot, setNewPluginSlot] = useState('')
   const [showAddPluginSlot, setShowAddPluginSlot] = useState(false)
+  const [slotFilter, setSlotFilter] = useState<'configured' | 'all'>('configured')
+  const [showGlobalOpts, setShowGlobalOpts] = useState(() =>
+    Boolean(
+      (auxiliary.transient_retries !== undefined && auxiliary.transient_retries !== 2) ||
+        auxiliary.free_only ||
+        (auxiliary.openrouter_model && auxiliary.openrouter_model.trim() !== '')
+    )
+  )
 
   const pluginSlots = getAuxPluginSlots(auxiliary)
+
+  const isSlotConfigured = (slotKey: string): boolean => {
+    const raw = auxiliary[slotKey]
+    if (!isPlainObject(raw)) return false
+    const prov = typeof raw.provider === 'string' ? raw.provider.trim().toLowerCase() : ''
+    return Boolean(prov && prov !== 'auto')
+  }
+
+  const configuredBuiltinCount = useMemo(
+    () => BUILTIN_AUX_SLOTS.filter(s => isSlotConfigured(s)).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [auxiliary]
+  )
+  const configuredTotal = configuredBuiltinCount + pluginSlots.filter(s => isSlotConfigured(s)).length
+  const effectiveFilter: 'configured' | 'all' = configuredTotal === 0 ? 'all' : slotFilter
 
   const updateSlot = (slotKey: string, nextSlot: AuxSlotConfig) => {
     onChange({ ...auxiliary, [slotKey]: nextSlot })
@@ -330,10 +354,18 @@ export function AuxiliaryEditor({
 
   return (
     <div>
-      {/* Quick Bulk Assign Bar */}
+      {/* Quick Filter & Bulk Assign Bar */}
       <div className="fmm-toolbar-strip">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="fmm-signal">Bulk Actions</span>
+          <SegmentedControl
+            onChange={v => setSlotFilter(v)}
+            options={[
+              { id: 'configured', label: `Configured (${configuredTotal})` },
+              { id: 'all', label: `All Slots (${BUILTIN_AUX_SLOTS.length + pluginSlots.length})` }
+            ]}
+            sizing="content"
+            value={effectiveFilter}
+          />
           <Button
             disabled={disabled}
             onClick={() => {
@@ -345,7 +377,7 @@ export function AuxiliaryEditor({
             variant="outline"
           >
             <Codicon name="layers" size="0.8rem" />
-            <span>Set all unpinned slots…</span>
+            <span>Set all unpinned…</span>
           </Button>
           <Button
             disabled={disabled}
@@ -358,7 +390,7 @@ export function AuxiliaryEditor({
             variant="outline"
           >
             <Codicon name="zap" size="0.8rem" />
-            <span>Bulk-assign side-jobs…</span>
+            <span>Assign side-jobs…</span>
           </Button>
         </div>
         <Button disabled={disabled} onClick={resetAllToAuto} size="xs" type="button" variant="ghost">
@@ -367,126 +399,156 @@ export function AuxiliaryEditor({
         </Button>
       </div>
 
-      {/* Global Auxiliary Options */}
-      <div className="fmm-section">
-        <div className="fmm-section-head">
-          <h3 className="fmm-section-title">Global Auxiliary Settings</h3>
-        </div>
-        <div className="fmm-flat-group">
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <Input
-                    className="w-24"
-                    disabled={disabled}
-                    max={6}
-                    min={0}
-                    onChange={e =>
-                      onChange({
-                        ...auxiliary,
-                        transient_retries: Math.max(0, Math.min(6, Math.trunc(Number(e.target.value) || 0)))
-                      })
-                    }
-                    type="number"
-                    value={auxiliary.transient_retries ?? 2}
-                  />
-                }
-                description="Automatic retry count for transient auxiliary provider failures (0–6)"
-                hint="auxiliary.transient_retries"
-                title="Transient Retries"
-              />
+      {/* Categorized Built-In Slot Groups */}
+      {AUX_CATEGORIES.map(cat => {
+        const visibleSlots =
+          effectiveFilter === 'configured' ? cat.slots.filter(s => isSlotConfigured(s)) : cat.slots
+        if (visibleSlots.length === 0) return null
+        return (
+          <div className="fmm-section" key={cat.id}>
+            <div className="fmm-section-head">
+              <h3 className="fmm-section-title">{cat.label}</h3>
+              <span className="fmm-signal">
+                {visibleSlots.length} {visibleSlots.length === 1 ? 'slot' : 'slots'}
+              </span>
             </div>
+            <div className="fmm-flat-group">{visibleSlots.map(slot => renderSlotRow(slot, false))}</div>
           </div>
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ToggleRow
-                checked={Boolean(auxiliary.free_only)}
-                description="Skip OpenRouter auto-fallback unless model carries :free"
-                disabled={disabled}
-                hint="auxiliary.free_only"
-                label="Free-Only Auto-Fallback"
-                onChange={checked => onChange({ ...auxiliary, free_only: checked })}
-              />
-            </div>
-          </div>
-          <div className="fmm-flat-row">
-            <div className="w-full">
-              <ListRow
-                action={
-                  <Input
-                    className="w-64"
-                    disabled={disabled}
-                    onChange={e => onChange({ ...auxiliary, openrouter_model: e.target.value })}
-                    placeholder="e.g. google/gemini-3.5-flash-lite"
-                    value={auxiliary.openrouter_model ?? ''}
-                  />
-                }
-                description="Optional OpenRouter fallback slug when auto-routing"
-                hint="auxiliary.openrouter_model"
-                title="OpenRouter Fallback Model"
-              />
-            </div>
-          </div>
-        </div>
-      </div>
+        )
+      })}
 
-      {/* 4 Categorized Built-In Slot Groups */}
-      {AUX_CATEGORIES.map(cat => (
-        <div className="fmm-section" key={cat.id}>
-          <div className="fmm-section-head">
-            <h3 className="fmm-section-title">{cat.label}</h3>
-            <span className="fmm-signal">{cat.slots.length} slots</span>
-          </div>
-          <div className="fmm-flat-group">{cat.slots.map(slot => renderSlotRow(slot, false))}</div>
-        </div>
-      ))}
-
-      {/* Dynamic Plugin-Registered Tasks */}
-      <div className="fmm-section">
-        <div className="fmm-section-head">
-          <h3 className="fmm-section-title">Plugin-Registered Auxiliary Tasks</h3>
-          <Button
-            disabled={disabled}
-            onClick={() => setShowAddPluginSlot(v => !v)}
-            size="xs"
-            type="button"
-            variant="outline"
-          >
+      {effectiveFilter === 'configured' && configuredBuiltinCount < BUILTIN_AUX_SLOTS.length ? (
+        <div className="mb-4">
+          <Button onClick={() => setSlotFilter('all')} size="xs" type="button" variant="ghost">
             <Codicon name="add" size="0.8rem" />
-            <span>Add Plugin Slot</span>
+            <span>
+              Show {BUILTIN_AUX_SLOTS.length - configuredBuiltinCount} more built-in Auto slot(s)
+            </span>
           </Button>
         </div>
+      ) : null}
 
-        {showAddPluginSlot ? (
-          <div className="fmm-toolbar-strip">
-            <Input
-              onChange={e => setNewPluginSlot(e.target.value)}
-              placeholder="Slot key (e.g. custom_summarizer)"
-              value={newPluginSlot}
-            />
-            <div className="flex items-center gap-2">
-              <Button onClick={addPluginSlot} size="xs" type="button">
-                Add
-              </Button>
-              <Button onClick={() => setShowAddPluginSlot(false)} size="xs" type="button" variant="ghost">
-                Cancel
-              </Button>
+      {/* Dynamic Plugin-Registered Tasks */}
+      {(pluginSlots.length > 0 || effectiveFilter === 'all' || showAddPluginSlot) ? (
+        <div className="fmm-section">
+          <div className="fmm-section-head">
+            <h3 className="fmm-section-title">Plugin Auxiliary Tasks</h3>
+            <Button
+              disabled={disabled}
+              onClick={() => setShowAddPluginSlot(v => !v)}
+              size="xs"
+              type="button"
+              variant="outline"
+            >
+              <Codicon name="add" size="0.8rem" />
+              <span>Add Plugin Slot</span>
+            </Button>
+          </div>
+
+          {showAddPluginSlot ? (
+            <div className="fmm-toolbar-strip">
+              <Input
+                onChange={e => setNewPluginSlot(e.target.value)}
+                placeholder="Slot key (e.g. custom_summarizer)"
+                value={newPluginSlot}
+              />
+              <div className="flex items-center gap-2">
+                <Button onClick={addPluginSlot} size="xs" type="button">
+                  Add
+                </Button>
+                <Button onClick={() => setShowAddPluginSlot(false)} size="xs" type="button" variant="ghost">
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {pluginSlots.length > 0 ? (
+            <div className="fmm-flat-group">{pluginSlots.map(slot => renderSlotRow(slot, true))}</div>
+          ) : (
+            <div className="fmm-flat-group">
+              <div className="fmm-flat-row">
+                <span className="text-xs text-muted-foreground">
+                  No custom plugin auxiliary slots configured.
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Global Auxiliary Options (collapsed by default unless non-default) */}
+      <div className="fmm-section">
+        <div className="fmm-section-head">
+          <Button
+            onClick={() => setShowGlobalOpts(v => !v)}
+            size="xs"
+            type="button"
+            variant="ghost"
+          >
+            <DisclosureCaret open={showGlobalOpts} />
+            <span>Global Retry &amp; Fallback Options</span>
+          </Button>
+        </div>
+        {showGlobalOpts ? (
+          <div className="fmm-flat-group">
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <Input
+                      className="w-24"
+                      disabled={disabled}
+                      max={6}
+                      min={0}
+                      onChange={e =>
+                        onChange({
+                          ...auxiliary,
+                          transient_retries: Math.max(0, Math.min(6, Math.trunc(Number(e.target.value) || 0)))
+                        })
+                      }
+                      type="number"
+                      value={auxiliary.transient_retries ?? 2}
+                    />
+                  }
+                  description="Automatic retry count for transient auxiliary provider failures (0–6)"
+                  hint="auxiliary.transient_retries"
+                  title="Transient Retries"
+                />
+              </div>
+            </div>
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ToggleRow
+                  checked={Boolean(auxiliary.free_only)}
+                  description="Skip OpenRouter auto-fallback unless model carries :free"
+                  disabled={disabled}
+                  hint="auxiliary.free_only"
+                  label="Free-Only Auto-Fallback"
+                  onChange={checked => onChange({ ...auxiliary, free_only: checked })}
+                />
+              </div>
+            </div>
+            <div className="fmm-flat-row">
+              <div className="w-full">
+                <ListRow
+                  action={
+                    <Input
+                      className="w-64"
+                      disabled={disabled}
+                      onChange={e => onChange({ ...auxiliary, openrouter_model: e.target.value })}
+                      placeholder="e.g. google/gemini-3.5-flash-lite"
+                      value={auxiliary.openrouter_model ?? ''}
+                    />
+                  }
+                  description="Optional OpenRouter fallback slug when auto-routing"
+                  hint="auxiliary.openrouter_model"
+                  title="OpenRouter Fallback Model"
+                />
+              </div>
             </div>
           </div>
         ) : null}
-
-        {pluginSlots.length > 0 ? (
-          <div className="fmm-flat-group">{pluginSlots.map(slot => renderSlotRow(slot, true))}</div>
-        ) : (
-          <div className="fmm-flat-group">
-            <div className="fmm-flat-row">
-              <span className="text-xs text-muted-foreground">
-                No custom plugin auxiliary slots in this pack. Slots discovered from live agents appear here automatically.
-              </span>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Bulk Assign Dialog */}

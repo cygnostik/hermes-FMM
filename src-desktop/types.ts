@@ -51,10 +51,10 @@ export interface AuxSlotConfig {
 }
 
 export interface AuxiliaryConfig {
-  transient_retries: number
-  free_only: boolean
-  openrouter_model: string
-  stream_only_base_urls: string[]
+  transient_retries?: number
+  free_only?: boolean
+  openrouter_model?: string
+  stream_only_base_urls?: string[]
   [slotKey: string]: unknown
 }
 
@@ -288,6 +288,26 @@ export interface PushTargetDecision {
   providerRemap: Record<string, string>
 }
 
+export interface AgentPluginRow {
+  name: string
+  key?: string
+  status?: string
+  source?: string
+  catalog_name?: string
+  installed_sha?: string
+  pinned_sha?: string
+  repo?: string
+}
+
+export interface RequiredPluginSpec {
+  name: string
+  key?: string
+  catalogName?: string
+  repo?: string
+  sha?: string
+  reason: string
+}
+
 export interface PushTargetOutcome {
   targetKey: string
   handle: string
@@ -298,6 +318,7 @@ export interface PushTargetOutcome {
   snapshotId?: string
   newMtime?: number
   verifiedChanges?: number
+  enabledPlugins?: string[]
 }
 
 export interface RollbackSnapshot {

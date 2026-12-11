@@ -5,14 +5,12 @@ import {
   Checkbox,
   Codicon,
   ConnectionGlyph,
-  CopyButton,
   Dialog,
   DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DisclosureCaret,
   Input,
   type PluginContext,
   randomUuid,
@@ -23,18 +21,21 @@ import {
   SelectTrigger,
   SelectValue,
   StatusDot,
+  ToggleRow,
   usePluginI18n
 } from '@hermes/plugin-sdk'
 import { useEffect, useMemo, useState } from 'react'
 
-import { buildStructuralDiff, computeTargetPackView } from '../pack-utils'
 import {
+  detectRequiredPluginsForPack,
   evaluateTargetPreflight,
+  inspectTarget,
   loadTargetGroups,
   pushPackToFleet,
   saveTargetGroups
 } from '../transport'
 import type {
+  AgentPluginRow,
   ModelMatrixPack,
   PushTargetDecision,
   PushTargetOutcome,
@@ -48,8 +49,11 @@ interface PushDrawerProps {
   onOpenChange: (open: boolean) => void
   pack: ModelMatrixPack
   inspections: TargetInspection[]
-  initialSelectedKeys?: string[]
+  sourceAgentKey?: string
+  sourcePlugins: AgentPluginRow[]
+  dirty: boolean
   onRefreshFleet: () => void
+  onInspectionsUpdated?: (fresh: TargetInspection[]) => void
   onPushCompleted: () => void
 }
 
@@ -68,30 +72,38 @@ export function PushDrawer({
   onOpenChange,
   pack,
   inspections,
-  initialSelectedKeys,
+  sourceAgentKey,
+  sourcePlugins,
+  dirty,
   onRefreshFleet,
+  onInspectionsUpdated,
   onPushCompleted
 }: PushDrawerProps) {
   const t = usePluginI18n('fleet-model-matrix')
   const [decisions, setDecisions] = useState<Record<string, PushTargetDecision>>({})
-  const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({})
+  const [autoEnablePlugins, setAutoEnablePlugins] = useState(true)
   const [groups, setGroups] = useState<TargetGroup[]>(() => loadTargetGroups(ctx))
   const [newGroupName, setNewGroupName] = useState('')
   const [running, setRunning] = useState(false)
   const [outcomes, setOutcomes] = useState<Record<string, PushTargetOutcome>>({})
 
+  const requiredPlugins = useMemo(
+    () => detectRequiredPluginsForPack(pack, pack.scope, sourcePlugins),
+    [pack, sourcePlugins]
+  )
+
   useEffect(() => {
     if (!open) return
+    const okCount = inspections.filter(i => i.ok).length
     const next: Record<string, PushTargetDecision> = {}
     for (const insp of inspections) {
-      const preselected = initialSelectedKeys
-        ? initialSelectedKeys.includes(insp.target.key)
-        : insp.ok
-      next[insp.target.key] = defaultDecision(preselected && insp.ok)
+      const preselected =
+        insp.ok && (dirty || !sourceAgentKey || okCount <= 1 || insp.target.key !== sourceAgentKey)
+      next[insp.target.key] = defaultDecision(preselected)
     }
     setDecisions(next)
     setOutcomes({})
-  }, [open, inspections, initialSelectedKeys])
+  }, [open, inspections, sourceAgentKey, dirty])
 
   const groupedByMachine = useMemo(() => {
     const map = new Map<
@@ -133,10 +145,16 @@ export function PushDrawer({
     for (const insp of inspections) {
       const dec = decisions[insp.target.key] ?? defaultDecision(false)
       const machineProfiles = profilesByMachine.get(insp.target.connectionId) ?? []
-      map.set(insp.target.key, evaluateTargetPreflight(insp, pack, machineProfiles, dec))
+      map.set(
+        insp.target.key,
+        evaluateTargetPreflight(insp, pack, machineProfiles, dec, {
+          autoEnablePlugins,
+          sourcePlugins
+        })
+      )
     }
     return map
-  }, [decisions, inspections, pack, profilesByMachine])
+  }, [decisions, inspections, pack, profilesByMachine, autoEnablePlugins, sourcePlugins])
 
   const selectedCount = Object.values(decisions).filter(d => d.selected).length
 
@@ -155,6 +173,22 @@ export function PushDrawer({
       for (const item of grp.items) {
         if (!item.ok && checked) continue
         next[item.target.key] = { ...(next[item.target.key] ?? defaultDecision(false)), selected: checked }
+      }
+      return next
+    })
+  }
+
+  const selectPreset = (mode: 'others' | 'all' | 'none') => {
+    setDecisions(prev => {
+      const next = { ...prev }
+      for (const insp of inspections) {
+        const selected =
+          mode === 'none'
+            ? false
+            : mode === 'all'
+              ? insp.ok
+              : insp.ok && insp.target.key !== sourceAgentKey
+        next[insp.target.key] = { ...(next[insp.target.key] ?? defaultDecision(false)), selected }
       }
       return next
     })
@@ -193,9 +227,28 @@ export function PushDrawer({
     setRunning(true)
     setOutcomes({})
     try {
-      await pushPackToFleet(ctx, inspections, pack, decisions, outcome => {
-        setOutcomes(prev => ({ ...prev, [outcome.targetKey]: outcome }))
-      })
+      const results = await pushPackToFleet(
+        ctx,
+        inspections,
+        pack,
+        decisions,
+        outcome => {
+          setOutcomes(prev => ({ ...prev, [outcome.targetKey]: outcome }))
+        },
+        { autoEnablePlugins, sourcePlugins }
+      )
+      const pushedKeys = new Set(
+        results.filter(r => r.status === 'verified').map(r => r.targetKey)
+      )
+      if (pushedKeys.size > 0 && onInspectionsUpdated) {
+        const pushedTargets = inspections
+          .filter(i => pushedKeys.has(i.target.key))
+          .map(i => i.target)
+        const fresh = await Promise.all(
+          pushedTargets.map(tgt => inspectTarget(tgt, { foreground: true }))
+        )
+        onInspectionsUpdated(fresh)
+      }
       onPushCompleted()
     } finally {
       setRunning(false)
@@ -215,14 +268,41 @@ export function PushDrawer({
         </DialogHeader>
 
         <ScrollArea className="fmm-push-scroll">
-          {/* Target Groups Toolbar */}
+          {/* Required Plugins Auto-Enable Toggle */}
+          {requiredPlugins.length > 0 ? (
+            <div className="fmm-flat-group mb-4">
+              <div className="fmm-flat-row">
+                <div className="w-full">
+                  <ToggleRow
+                    checked={autoEnablePlugins}
+                    description={`Ensures ${requiredPlugins.map(p => p.name).join(', ')} are installed and enabled on selected agents before applying settings.`}
+                    disabled={running}
+                    label="Auto-install & enable required plugins on destination agents"
+                    onChange={setAutoEnablePlugins}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Quick Selection & Groups Toolbar */}
           <div className="fmm-toolbar-strip">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="fmm-signal">{t('push.groupsLabel')}</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sourceAgentKey ? (
+                <Button disabled={running} onClick={() => selectPreset('others')} size="xs" type="button" variant="outline">
+                  All Other Agents
+                </Button>
+              ) : null}
+              <Button disabled={running} onClick={() => selectPreset('all')} size="xs" type="button" variant="outline">
+                All Agents
+              </Button>
+              <Button disabled={running} onClick={() => selectPreset('none')} size="xs" type="button" variant="ghost">
+                Clear
+              </Button>
               {groups.length > 0 ? (
                 <Select onValueChange={applyGroup}>
-                  <SelectTrigger className="w-48" size="sm">
-                    <SelectValue placeholder="Load saved target group…" />
+                  <SelectTrigger className="w-44" size="sm">
+                    <SelectValue placeholder="Saved group…" />
                   </SelectTrigger>
                   <SelectContent>
                     {groups.map(g => (
@@ -232,15 +312,13 @@ export function PushDrawer({
                     ))}
                   </SelectContent>
                 </Select>
-              ) : (
-                <span className="text-xs text-muted-foreground">No saved target groups yet</span>
-              )}
+              ) : null}
             </div>
             <div className="flex items-center gap-1.5">
               <Input
-                className="h-7 w-40 text-xs"
+                className="h-7 w-36 text-xs"
                 onChange={e => setNewGroupName(e.target.value)}
-                placeholder="Group name…"
+                placeholder="Save selection…"
                 value={newGroupName}
               />
               <Button disabled={!newGroupName.trim() || selectedCount === 0} onClick={saveGroup} size="xs" type="button" variant="outline">
@@ -257,7 +335,7 @@ export function PushDrawer({
               </h3>
               <Button disabled={running} onClick={onRefreshFleet} size="xs" type="button" variant="ghost">
                 <Codicon name="refresh" size="0.8rem" />
-                <span>Re-run Preflight</span>
+                <span>Refresh Agents</span>
               </Button>
             </div>
 
@@ -281,7 +359,6 @@ export function PushDrawer({
                       />
                       <ConnectionGlyph connection={{ kind: machine.kind }} />
                       <span className="text-sm font-medium">{machine.label}</span>
-                      <span className="fmm-mono text-xs text-muted-foreground">({machine.kind})</span>
                     </div>
                     <span className="fmm-signal">
                       {selectedInMachine.length}/{machine.items.length}
@@ -292,11 +369,11 @@ export function PushDrawer({
                     {machine.items.map(insp => {
                       const tInfo = insp.target
                       const dec = decisions[tInfo.key] ?? defaultDecision(false)
-                      const issues = preflightMap.get(tInfo.key) ?? []
-                      const { pack: effPack, effectiveScope } = computeTargetPackView(pack, dec)
-                      const diff = insp.ok ? buildStructuralDiff(insp.rawConfig, effPack, effectiveScope) : null
-                      const diffOpen = Boolean(expandedDiffs[tInfo.key])
+                      const issues = (preflightMap.get(tInfo.key) ?? []).filter(
+                        i => i.severity === 'error' || i.code === 'missing_credentials' || i.code === 'missing_advanced_delegation'
+                      )
                       const outcome = outcomes[tInfo.key]
+                      const isSource = tInfo.key === sourceAgentKey
 
                       return (
                         <div className="fmm-flat-row" key={tInfo.key}>
@@ -311,20 +388,20 @@ export function PushDrawer({
                                 <AgentOrb connectionId={tInfo.connectionId} profile={tInfo.targetProfile} size={22} />
                                 <div className="min-w-0">
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <span className="fmm-mono text-xs font-medium">{tInfo.handle}</span>
-                                    {tInfo.primaryModel ? (
-                                      <span className="fmm-mono fmm-meta-caption">
-                                        {tInfo.primaryModel}
-                                      </span>
+                                    <span className="text-sm font-medium">
+                                      {tInfo.displayName || tInfo.targetProfile}
+                                    </span>
+                                    <span className="fmm-mono text-xs text-muted-foreground">{tInfo.handle}</span>
+                                    {isSource ? (
+                                      <Badge size="xs" variant="muted">
+                                        Loaded source
+                                      </Badge>
                                     ) : null}
-                                    <Badge size="xs" variant={insp.tier === 'A' ? 'default' : 'muted'}>
-                                      {insp.tier === 'A' ? t('push.tierABadge') : t('push.tierBBadge')}
-                                    </Badge>
                                   </div>
                                   {insp.ok ? (
-                                    <div className="fmm-mono fmm-meta-micro">
-                                      mtime {insp.mtime} · {diff?.total_changes ?? 0} structural change(s)
-                                    </div>
+                                    tInfo.primaryModel ? (
+                                      <div className="fmm-mono fmm-meta-micro">{tInfo.primaryModel}</div>
+                                    ) : null
                                   ) : (
                                     <div className="text-xs text-destructive">{insp.error}</div>
                                   )}
@@ -357,29 +434,17 @@ export function PushDrawer({
                                     />
                                     <span>
                                       {outcome.status === 'verified'
-                                        ? `Verified (${outcome.tier})`
-                                        : outcome.status}
+                                        ? 'Synced'
+                                        : outcome.status === 'running'
+                                          ? 'Syncing…'
+                                          : outcome.status}
                                     </span>
                                   </Badge>
-                                ) : null}
-
-                                {insp.ok && diff ? (
-                                  <Button
-                                    onClick={() =>
-                                      setExpandedDiffs(prev => ({ ...prev, [tInfo.key]: !diffOpen }))
-                                    }
-                                    size="xs"
-                                    type="button"
-                                    variant="ghost"
-                                  >
-                                    <DisclosureCaret open={diffOpen} />
-                                    <span>Diff ({diff.total_changes})</span>
-                                  </Button>
                                 ) : null}
                               </div>
                             </div>
 
-                            {/* Preflight Issues */}
+                            {/* Actionable blockers / credential remaps only */}
                             {dec.selected && issues.length > 0 ? (
                               <div className="mt-2 space-y-1.5 pl-7">
                                 {issues.map((issue, idx) => (
@@ -389,21 +454,6 @@ export function PushDrawer({
                                   >
                                     <span className="min-w-0 flex-1">{issue.message}</span>
                                     <div className="flex shrink-0 items-center gap-1.5">
-                                      {issue.canKeepDefaultDelegation ? (
-                                        <Button
-                                          onClick={() =>
-                                            setDecisions(prev => ({
-                                              ...prev,
-                                              [tInfo.key]: { ...dec, keepDefaultDelegation: true }
-                                            }))
-                                          }
-                                          size="xs"
-                                          type="button"
-                                          variant="outline"
-                                        >
-                                          Keep backend: default
-                                        </Button>
-                                      ) : null}
                                       {issue.canSkipPlane ? (
                                         <Button
                                           onClick={() =>
@@ -453,53 +503,10 @@ export function PushDrawer({
                               </div>
                             ) : null}
 
-                            {/* Outcome Message & Snapshot Copy */}
-                            {outcome?.message ? (
-                              <div className="mt-2 flex items-center justify-between pl-7 text-xs text-muted-foreground">
-                                <span>{outcome.message}</span>
-                                {outcome.snapshotId ? (
-                                  <CopyButton
-                                    appearance="button"
-                                    buttonSize="xs"
-                                    label={`Snap ${outcome.snapshotId}`}
-                                    showLabel
-                                    text={outcome.snapshotId}
-                                  />
-                                ) : null}
-                              </div>
-                            ) : null}
-
-                            {/* Collapsible Structural Diff */}
-                            {diffOpen && diff ? (
-                              <div className="mt-2 pl-7">
-                                {diff.total_changes === 0 ? (
-                                  <div className="py-1 text-xs text-muted-foreground">
-                                    Already in sync with pack.
-                                  </div>
-                                ) : (
-                                  [...diff.added, ...diff.changed, ...diff.removed].slice(0, 50).map((d, idx) => (
-                                    <div className="fmm-diff-line" key={`${d.path}-${idx}`}>
-                                      <span
-                                        className={
-                                          d.kind === 'added'
-                                            ? 'fmm-diff-added'
-                                            : d.kind === 'removed'
-                                              ? 'fmm-diff-removed'
-                                              : 'fmm-diff-changed'
-                                        }
-                                      >
-                                        {d.kind.toUpperCase()}
-                                      </span>
-                                      <span className="truncate">{d.path}</span>
-                                      <span className="truncate text-muted-foreground">
-                                        {d.before === undefined ? '—' : JSON.stringify(d.before)}
-                                      </span>
-                                      <span className="truncate">
-                                        {d.after === undefined ? '—' : JSON.stringify(d.after)}
-                                      </span>
-                                    </div>
-                                  ))
-                                )}
+                            {/* Outcome Message */}
+                            {outcome?.message && outcome.status !== 'skipped' ? (
+                              <div className="mt-1.5 pl-7 text-xs text-muted-foreground">
+                                {outcome.message}
                               </div>
                             ) : null}
                           </div>

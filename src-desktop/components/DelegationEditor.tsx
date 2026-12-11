@@ -51,7 +51,6 @@ export function DelegationEditor({
 }: DelegationEditorProps) {
   const [newPresetName, setNewPresetName] = useState('')
   const [showPresetModal, setShowPresetModal] = useState(false)
-  const [diffPreset, setDiffPreset] = useState<ModelMapPreset | null>(null)
 
   const mode: DelegationMode =
     delegation.backend === 'model_map' || delegation.backend === 'profile_routes'
@@ -279,9 +278,6 @@ export function DelegationEditor({
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
-                        <Button onClick={() => setDiffPreset(preset)} size="xs" type="button" variant="ghost">
-                          Quick Diff
-                        </Button>
                         <Button
                           disabled={disabled}
                           onClick={() => applyPreset(preset.name)}
@@ -639,59 +635,6 @@ export function DelegationEditor({
             </Button>
             <Button disabled={!newPresetName.trim()} onClick={saveCurrentAsPreset} type="button">
               Save Preset
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Preset Quick Diff Modal */}
-      <Dialog onOpenChange={open => !open && setDiffPreset(null)} open={diffPreset !== null}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Preset Comparison · {diffPreset?.name}</DialogTitle>
-            <DialogDescription>Comparing saved preset routes against current live model_map routes.</DialogDescription>
-          </DialogHeader>
-          {diffPreset ? (
-            <div className="max-h-80 overflow-y-auto py-2">
-              {diffPreset.options.map(po => {
-                const live = modelMap.options.find(o => o.name === po.name)
-                const changed =
-                  !live ||
-                  live.provider !== po.provider ||
-                  live.model !== po.model ||
-                  (live.reasoning_effort ?? '') !== (po.reasoning_effort ?? '')
-                return (
-                  <div className="fmm-diff-line" key={po.name}>
-                    <span className={changed ? 'fmm-diff-changed' : 'text-muted-foreground'}>
-                      {!live ? 'ADDED' : changed ? 'CHANGED' : 'SAME'}
-                    </span>
-                    <span>{po.name}</span>
-                    <span className="truncate text-muted-foreground">
-                      {live ? `${live.provider} · ${live.model}` : '—'}
-                    </span>
-                    <span className="truncate">
-                      {po.provider} · {po.model}
-                    </span>
-                  </div>
-                )
-              })}
-              {modelMap.options
-                .filter(o => !diffPreset.options.some(po => po.name === o.name))
-                .map(o => (
-                  <div className="fmm-diff-line" key={`rem-${o.name}`}>
-                    <span className="fmm-diff-removed">REMOVED</span>
-                    <span>{o.name}</span>
-                    <span className="truncate">
-                      {o.provider} · {o.model}
-                    </span>
-                    <span className="text-muted-foreground">—</span>
-                  </div>
-                ))}
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button onClick={() => setDiffPreset(null)} type="button" variant="outline">
-              Close
             </Button>
           </DialogFooter>
         </DialogContent>
