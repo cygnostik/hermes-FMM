@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import struct
 import subprocess
 import unittest
 from pathlib import Path
@@ -169,6 +170,51 @@ class TestValidateGate(unittest.TestCase):
         self.assertEqual(caps.get("provides_hooks"), manifest["provides_hooks"])
         self.assertEqual(caps.get("provides_middleware", []), [])
         self.assertEqual(caps.get("requires_env"), manifest["requires_env"])
+
+    def test_catalog_media_dimensions_and_safe_band(self) -> None:
+        shots_dir = PLUGIN_ROOT / "docs" / "screenshots"
+        expected_dims = {
+            "banner-1200x600.png": (1200, 600),
+            "catalog-banner-1200x600.png": (1200, 600),
+            "01-matrix-overview-dark.png": (2880, 1800),
+            "02-fleet-diff-preview.png": (2880, 1800),
+            "03-moa-and-delegation-editor.png": (2880, 1800),
+            "04-light-theme.png": (2880, 1800),
+        }
+        for filename, (exp_w, exp_h) in expected_dims.items():
+            path = shots_dir / filename
+            self.assertTrue(path.is_file(), f"Missing media asset: {path}")
+            raw = path.read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", f"Invalid PNG header: {filename}")
+            width, height = struct.unpack(">II", raw[16:24])
+            self.assertEqual((width, height), (exp_w, exp_h), f"Unexpected PNG dimensions for {filename}")
+
+        readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/screenshots/banner-1200x600.png", readme_text)
+
+        catalog_path = PLUGIN_ROOT / "plugin-catalog" / "fleet-model-matrix.yaml"
+        if catalog_path.is_file():
+            catalog_text = catalog_path.read_text(encoding="utf-8")
+            self.assertIn("/docs/screenshots/catalog-banner-1200x600.png", catalog_text)
+
+        try:
+            from PIL import Image  # type: ignore[import-untyped]
+        except ImportError:
+            return
+
+        # Shared Hermes Marketplace safe band surviving 360x180 card, 1134x359 wide-hero,
+        # 900x359 medium-hero, and 390x194 narrow-hero centered object-fit: cover crops.
+        safe_left, safe_top, safe_right, safe_bottom = 60, 130, 1140, 470
+        im = Image.open(shots_dir / "catalog-banner-1200x600.png").convert("RGB")
+        w, h = im.size
+        px = im.load()
+        fg_rows = [y for y in range(h) if any(max(px[x, y]) > 65 for x in range(w))]
+        fg_cols = [x for x in range(w) if any(max(px[x, y]) > 65 for y in range(h))]
+        self.assertTrue(fg_rows and fg_cols, "Catalog banner has no detectable foreground content")
+        self.assertGreaterEqual(min(fg_cols), safe_left)
+        self.assertLessEqual(max(fg_cols), safe_right)
+        self.assertGreaterEqual(min(fg_rows), safe_top)
+        self.assertLessEqual(max(fg_rows), safe_bottom)
 
 
 if __name__ == "__main__":
