@@ -34,7 +34,7 @@ try:
 except ImportError:
     _hermes_make_user_dir = None
 
-from core.schema import (
+from .schema import (
     AUX_GLOBAL_KEYS,
     PACK_NAME_RE,
     normalize_pack,

@@ -15,7 +15,7 @@ try:
 except ImportError:
     _hermes_redact_sensitive_text = None
 
-from core.schema import (
+from .schema import (
     AUX_GLOBAL_KEYS,
     MOA_FLATTENED_KEYS,
     RETIRED_AUX_SLOTS,

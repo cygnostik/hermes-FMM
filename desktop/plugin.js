@@ -127,7 +127,8 @@ var SECRET_KEYS = /* @__PURE__ */ new Set([
   "private_key",
   "access_token",
   "refresh_token",
-  "auth_token"
+  "auth_token",
+  "agent_key"
 ]);
 var ALLOWED_PROVIDER_STUB_KEYS = /* @__PURE__ */ new Set([
   "api",

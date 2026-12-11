@@ -12,7 +12,7 @@ Use this skill when inspecting, comparing, updating, or rolling back the three H
 
 ## Safety Invariants
 
-- **Non-interactive CLI always uses `--yes` and `--json`:** Mutating commands (`apply`, `rollback`, `pack delete`) refuse to prompt when stdin is not a TTY unless `--yes` is passed.
+- **Preview diff & ask user approval before passing `--yes`:** Always run `diff` or `apply --dry-run` first and show the user the added, changed, and removed paths (calling out any opt-in `model`, `fallback_providers`, or `providers` changes explicitly). Mutating commands (`apply`, `rollback`, `pack delete`) refuse to prompt when stdin is not a TTY unless `--yes` is passed — pass `--yes` **only after the user explicitly agrees** to the previewed diff.
 - **Main model protection:** Packs exclude `model`, `fallback_providers`, and `providers` by default (`scope.* = false`) unless explicitly opted in.
 - **Secret-free packs & `0600` snapshots:** Never copy raw API keys into packs. Saved/exported packs strip credential literals (`""` or `${ENV_VAR}` references only), and applying a pack preserves any existing target `api_key` values. Pre-change snapshots are section-scoped and written with `0600` permissions.
 - **Optimistic `expected_mtime` CAS:** Previewing returns `mtime`. Pass `expected_mtime` to `apply_pack` or `rollback_snapshot` so concurrent edits abort cleanly with `code: "revision_conflict"` instead of overwriting silently.
@@ -35,14 +35,15 @@ hermes fleet-model-matrix pack export fleet-prod --format yaml --output fleet-pr
 hermes fleet-model-matrix pack import fleet-prod.yaml --overwrite --json
 ```
 
-### 2. Diff Before Applying
-Always run `diff` (or `apply --dry-run`) to inspect added, changed, and removed paths before writing:
+### 2. Diff & Confirm Before Applying
+Always run `diff` (or `apply --dry-run`) first, show the structural diff and active scope planes to the user (explicitly calling out any opt-in `model`, `fallback_providers`, or `providers` scope changes), and wait for the user's agreement before writing:
 ```bash
 hermes fleet-model-matrix diff fleet-prod --mode replace --json
 hermes fleet-model-matrix apply fleet-prod --dry-run --json
 ```
 
-### 3. Apply Atomically (Non-Interactive)
+### 3. Apply Atomically (After User Approval)
+Pass `--yes --json` only after the user approves the previewed diff:
 ```bash
 hermes fleet-model-matrix apply fleet-prod --mode replace --yes --json
 ```

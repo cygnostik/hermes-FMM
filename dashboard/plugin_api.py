@@ -3,16 +3,11 @@
 from __future__ import annotations
 
 import math
-import sys
 from pathlib import Path
 from typing import Any, Mapping
 
-_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-if str(_PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_ROOT))
-
-from core import storage, writer
-from core.schema import strip_secrets
+from ..core import storage, writer
+from ..core.schema import strip_secrets
 
 try:
     from fastapi import APIRouter, HTTPException

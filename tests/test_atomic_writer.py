@@ -396,24 +396,21 @@ class TestAtomicWriterAndRollback(unittest.TestCase):
         self.events.append((plugin_id, event, payload))
 
     def test_mtime_token_cas_replace_readback_and_rollback(self) -> None:
+        self.assertFalse(hasattr(writer, "_hermes_get_provider_auth_state"))
         with mock.patch.object(writer, "_hermes_config", self.cfg_mod), mock.patch.object(
             writer, "_hermes_broadcast_event", self._broadcast
         ), mock.patch.object(
             writer, "_hermes_list_backends", return_value=["default", "model_map"]
-        ), mock.patch.object(
-            writer,
-            "_hermes_get_provider_auth_state",
-            return_value={"configured": True, "token": "sk-should-not-leak"},
         ):
-            # 1. inspect_profile_state prefers raw ${VAR} ref and strips expanded secrets
+            # 1. inspect_profile_state prefers raw ${VAR} ref, strips expanded secrets, and omits provider_auth
             inspected = writer.inspect_profile_state()
+            self.assertNotIn("provider_auth", inspected)
             self.assertEqual(
                 inspected["auxiliary"]["approval"]["api_key"], "${OPENROUTER_API_KEY}"
             )
             self.assertEqual(inspected["auxiliary"]["vision"]["api_key"], "")
             self.assertNotIn("sk-expanded-env-secret", json.dumps(inspected))
             self.assertNotIn("sk-target-vision-secret", json.dumps(inspected))
-            self.assertNotIn("sk-should-not-leak", json.dumps(inspected))
             self.assertTrue(inspected["advanced_delegation_active"])
             self.assertGreater(inspected["mtime"], 0)
 

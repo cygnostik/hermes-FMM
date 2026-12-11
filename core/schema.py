@@ -161,6 +161,7 @@ SECRET_KEY_NAMES: frozenset[str] = frozenset(
         "access_token",
         "refresh_token",
         "auth_token",
+        "agent_key",
         "bearer_token",
         "secret_key",
     }

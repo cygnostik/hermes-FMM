@@ -10,7 +10,7 @@ import tempfile
 import threading
 import zlib
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping
 
 try:
     import fcntl
@@ -28,21 +28,16 @@ except ImportError:
     _hermes_broadcast_event = None
 
 try:
-    from hermes_cli.auth import get_provider_auth_state as _hermes_get_provider_auth_state
-except ImportError:
-    _hermes_get_provider_auth_state = None
-
-try:
     from agent.delegation_backends import list_backends as _hermes_list_backends
 except ImportError:
     _hermes_list_backends = None
 
-from core import storage
-from core.diff_engine import (
+from . import storage
+from .diff_engine import (
     compute_section_patch,
     preserve_target_secrets_on_sections,
 )
-from core.schema import (
+from .schema import (
     AUX_GLOBAL_KEYS,
     AUX_PLUGIN_TASK_RE,
     BUILTIN_AUX_SLOTS,
@@ -216,65 +211,6 @@ def _read_effective_or_empty() -> dict[str, Any]:
         return {}
 
 
-def _collect_referenced_providers(state: Mapping[str, Any]) -> list[str]:
-    providers: set[str] = set()
-    aux = state.get("auxiliary")
-    if isinstance(aux, Mapping):
-        for slot in aux.values():
-            if isinstance(slot, Mapping):
-                p = str(slot.get("provider") or "").strip()
-                if p and p.lower() != "auto":
-                    providers.add(p)
-    deleg = state.get("delegation")
-    if isinstance(deleg, Mapping):
-        p = str(deleg.get("provider") or "").strip()
-        if p and p.lower() != "auto":
-            providers.add(p)
-        mm = (
-            deleg.get("backends", {}).get("model_map", {})
-            if isinstance(deleg.get("backends"), Mapping)
-            else {}
-        )
-        if isinstance(mm, Mapping):
-            for opt in mm.get("options", []):
-                if isinstance(opt, Mapping):
-                    op = str(opt.get("provider") or "").strip()
-                    if op:
-                        providers.add(op)
-    moa = state.get("moa")
-    if isinstance(moa, Mapping) and isinstance(moa.get("presets"), Mapping):
-        for preset in moa["presets"].values():
-            if not isinstance(preset, Mapping):
-                continue
-            for r in preset.get("reference_models", []):
-                if isinstance(r, Mapping) and r.get("provider"):
-                    providers.add(str(r["provider"]).strip())
-            agg = preset.get("aggregator")
-            if isinstance(agg, Mapping) and agg.get("provider"):
-                providers.add(str(agg["provider"]).strip())
-    if isinstance(state.get("model"), Mapping):
-        mp = str(state["model"].get("provider") or "").strip()
-        if mp:
-            providers.add(mp)
-    if isinstance(state.get("providers"), Mapping):
-        for slug in state["providers"]:
-            providers.add(str(slug))
-    return sorted(p for p in providers if p)
-
-
-def _probe_provider_auth(providers: Sequence[str]) -> dict[str, Any]:
-    if _hermes_get_provider_auth_state is None:
-        return {}
-    result: dict[str, Any] = {}
-    for slug in providers:
-        try:
-            auth_info = _hermes_get_provider_auth_state(slug)
-            result[slug] = strip_secrets(auth_info)
-        except Exception:
-            result[slug] = {"configured": False}
-    return result
-
-
 def inspect_profile_state() -> dict[str, Any]:
     """Inspect the active profile's secret-free routing state, locks, and mtime token."""
     cfg_mod = _require_config_module()
@@ -337,9 +273,6 @@ def inspect_profile_state() -> dict[str, Any]:
         "locked_sections": locked_sections,
         "advanced_delegation_active": _is_advanced_delegation_active(),
     }
-    payload["provider_auth"] = _probe_provider_auth(
-        _collect_referenced_providers(payload)
-    )
     return strip_secrets(payload)
 
 

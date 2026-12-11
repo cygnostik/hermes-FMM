@@ -11,11 +11,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent
-if str(_PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from core import storage, writer
-from core.schema import SCOPE_KEYS, capture_pack_from_config, strip_secrets
+from .core import storage, writer
+from .core.schema import SCOPE_KEYS, capture_pack_from_config, strip_secrets
 
 if TYPE_CHECKING:
     from hermes_cli.plugins import PluginContext

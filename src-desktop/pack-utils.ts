@@ -102,7 +102,8 @@ const SECRET_KEYS = new Set([
   'private_key',
   'access_token',
   'refresh_token',
-  'auth_token'
+  'auth_token',
+  'agent_key'
 ])
 
 const ALLOWED_PROVIDER_STUB_KEYS = new Set([

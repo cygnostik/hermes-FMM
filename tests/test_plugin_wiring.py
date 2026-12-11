@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import builtins
 import contextlib
+import importlib
 import importlib.util
 import io
 import json
@@ -26,18 +27,26 @@ try:
 except ImportError:
     from test_atomic_writer import FakeHermesConfigModule, _sample_pack
 
-from core import storage, writer
-from dashboard import plugin_api
-
-
 def _load_plugin_module() -> Any:
+    pkg_name = "fleet_model_matrix_plugin"
+    if pkg_name in sys.modules:
+        return sys.modules[pkg_name]
     spec = importlib.util.spec_from_file_location(
-        "fleet_model_matrix_plugin", PLUGIN_ROOT / "__init__.py"
+        pkg_name,
+        PLUGIN_ROOT / "__init__.py",
+        submodule_search_locations=[str(PLUGIN_ROOT)],
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[pkg_name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+_PLUGIN_PKG = _load_plugin_module()
+storage = _PLUGIN_PKG.storage
+writer = _PLUGIN_PKG.writer
+plugin_api = importlib.import_module("fleet_model_matrix_plugin.dashboard.plugin_api")
 
 
 class FakePluginContext:
@@ -135,6 +144,21 @@ class TestPluginWiring(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_package_relative_imports_and_no_provider_auth(self) -> None:
+        init_src = (PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8")
+        api_src = (PLUGIN_ROOT / "dashboard" / "plugin_api.py").read_text(encoding="utf-8")
+        self.assertNotIn("sys.path.insert", init_src)
+        self.assertNotIn("sys.path.insert", api_src)
+        with (
+            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
+            mock.patch.object(self.plugin_mod, "_hermes_config", self.fake_cfg),
+            mock.patch.object(writer, "_is_advanced_delegation_active", return_value=True),
+        ):
+            insp = self.ctx.rpcs["inspect_profile"]({}, session_id="s-auth")
+            self.assertNotIn("provider_auth", insp)
+            status = plugin_api.api_status(base_dir=self.data_dir)
+            self.assertNotIn("provider_auth", status)
 
     def test_registrations_cover_10_rpcs_skill_cli_and_slash(self) -> None:
         expected_rpcs = {
