@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 try:
     from hermes_cli.config import redact_config_value as _hermes_redact_config_value
@@ -17,9 +17,13 @@ except ImportError:
 
 from .schema import (
     AUX_GLOBAL_KEYS,
+    BUILTIN_AUX_SLOTS,
     MOA_FLATTENED_KEYS,
     RETIRED_AUX_SLOTS,
     SCOPE_KEYS,
+    SECRET_KEY_NAMES,
+    _AUX_TIMEOUT_DEFAULTS,
+    _is_auth_header,
     is_env_template,
     normalize_merge_mode,
     normalize_moa,
@@ -27,6 +31,88 @@ from .schema import (
     normalize_scope,
     strip_secrets,
 )
+
+
+class RoutingCredentialConflict(ValueError):
+    """A routing change would reuse an existing target credential at a new destination."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        super().__init__(
+            f"Changing the provider or endpoint for {path} would reuse its existing credential. "
+            "Specify a credential reference for the new destination or remove the old override "
+            "in Hermes, then retry."
+        )
+
+
+def _named_entries(value: Any) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    if isinstance(value, list):
+        for entry in value:
+            if isinstance(entry, Mapping) and entry.get("name"):
+                yield str(entry["name"]).strip(), entry
+
+
+def _credential_routes(config: Mapping[str, Any]) -> Iterator[tuple[tuple[str, ...], Mapping[str, Any]]]:
+    for section in ("auxiliary", "providers"):
+        routes = config.get(section)
+        if isinstance(routes, Mapping):
+            for name, route in routes.items():
+                if isinstance(route, Mapping):
+                    yield (section, str(name)), route
+
+    model = config.get("model")
+    if isinstance(model, Mapping):
+        yield ("model",), model
+
+    delegation = config.get("delegation")
+    if not isinstance(delegation, Mapping):
+        return
+    yield ("delegation",), delegation
+    backends = delegation.get("backends")
+    model_map = backends.get("model_map") if isinstance(backends, Mapping) else None
+    if not isinstance(model_map, Mapping):
+        return
+    prefix = ("delegation", "backends", "model_map")
+    for name, route in _named_entries(model_map.get("options")):
+        yield (*prefix, "options", name), route
+    for preset_name, preset in _named_entries(model_map.get("presets")):
+        for name, route in _named_entries(preset.get("options")):
+            yield (*prefix, "presets", preset_name, "options", name), route
+
+
+def _credential_destination(route: Mapping[str, Any]) -> tuple[str, str]:
+    provider = str(route.get("provider") or "").strip().lower() or "auto"
+    base_url = route.get("base_url") or route.get("baseUrl") or route.get("url")
+    return provider, str(base_url or "").strip().rstrip("/")
+
+
+def _credential_overrides(route: Mapping[str, Any]) -> dict[tuple[str, ...], Any]:
+    credentials = {
+        (str(key).strip().lower(),): value
+        for key, value in route.items()
+        if str(key).strip().lower() in SECRET_KEY_NAMES | {"key_env", "api_key_env"}
+        and value not in (None, "")
+    }
+    headers = route.get("headers")
+    if isinstance(headers, Mapping):
+        credentials.update(
+            (("headers", str(key).strip().lower()), value)
+            for key, value in headers.items()
+            if _is_auth_header(str(key)) and value not in (None, "")
+        )
+    return credentials
+
+
+def _validate_routing_credentials(before: Mapping[str, Any], after: Mapping[str, Any]) -> None:
+    current_routes = dict(_credential_routes(before))
+    for path, route in _credential_routes(after):
+        current = current_routes.get(path)
+        if current is None or _credential_destination(current) == _credential_destination(route):
+            continue
+        existing = _credential_overrides(current)
+        retained = _credential_overrides(route)
+        if any(key in existing and existing[key] == value for key, value in retained.items()):
+            raise RoutingCredentialConflict(".".join(path))
 
 
 def _redact_value(val: Any) -> Any:
@@ -71,28 +157,27 @@ def _preserve_api_key(incoming: dict[str, Any], existing: Mapping[str, Any] | No
         incoming["api_key"] = existing_key
 
 
+def _fallback_route_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(entry.get("provider") or "").strip(),
+        str(entry.get("model") or "").strip(),
+        str(entry.get("base_url") or "").strip().rstrip("/"),
+    )
+
+
 def _preserve_fallback_chain_keys(
     incoming_chain: list[dict[str, Any]],
     existing_chain: Any,
 ) -> None:
     if not isinstance(existing_chain, list):
         return
-    by_pair: dict[tuple[str, str], Mapping[str, Any]] = {}
+    by_route: dict[tuple[str, str, str], Mapping[str, Any]] = {}
     for entry in existing_chain:
         if isinstance(entry, Mapping):
-            pair = (
-                str(entry.get("provider") or "").strip(),
-                str(entry.get("model") or "").strip(),
-            )
-            if pair not in by_pair:
-                by_pair[pair] = entry
+            by_route.setdefault(_fallback_route_key(entry), entry)
     for item in incoming_chain:
         if isinstance(item, dict):
-            pair = (
-                str(item.get("provider") or "").strip(),
-                str(item.get("model") or "").strip(),
-            )
-            _preserve_api_key(item, by_pair.get(pair))
+            _preserve_api_key(item, by_route.get(_fallback_route_key(item)))
 
 
 def _apply_auxiliary(
@@ -212,6 +297,10 @@ def _merge_named_list(
                     continue
                 merged[k] = copy.deepcopy(v)
             _preserve_api_key(merged, existing_by_name[name])
+            if isinstance(inc_item.get("fallback_providers"), list):
+                _preserve_fallback_chain_keys(
+                    merged["fallback_providers"], existing_by_name[name].get("fallback_providers")
+                )
             result.append(merged)
         else:
             result.append(existing_by_name[name])
@@ -492,11 +581,25 @@ def _apply_providers(
     return next_p
 
 
+def _restore_provider_credentials(snapshot: dict[str, Any], current: Mapping[str, Any]) -> None:
+    for key, content in snapshot.items():
+        existing = current.get(key)
+        lowered = str(key).strip().lower()
+        if content == "" and lowered in SECRET_KEY_NAMES and existing not in (None, ""):
+            snapshot[key] = copy.deepcopy(existing)
+        elif isinstance(content, dict) and isinstance(existing, Mapping):
+            if lowered == "headers":
+                for header, value in existing.items():
+                    if _is_auth_header(str(header)) and header not in content and not is_env_template(value):
+                        content[header] = copy.deepcopy(value)
+            _restore_provider_credentials(content, existing)
+
+
 def preserve_target_secrets_on_sections(
     current_raw: Mapping[str, Any],
     sections_map: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Preserve target ``api_key`` secrets when restoring sections from a secret-scrubbed snapshot."""
+    """Preserve target credentials when restoring sections from a secret-scrubbed snapshot."""
     restored = copy.deepcopy(dict(sections_map))
 
     if isinstance(restored.get("auxiliary"), Mapping) and isinstance(
@@ -560,7 +663,9 @@ def preserve_target_secrets_on_sections(
         for slug, stub in restored["providers"].items():
             if isinstance(stub, dict) and isinstance(cur_p.get(slug), Mapping):
                 _preserve_api_key(stub, cur_p[slug])
+                _restore_provider_credentials(stub, cur_p[slug])
 
+    _validate_routing_credentials(current_raw, restored)
     return restored
 
 
@@ -572,11 +677,11 @@ def _canonical_aux_slot(slot_name: str, raw_slot: Mapping[str, Any]) -> dict[str
         prov = "auto"
 
     out: dict[str, Any] = {"provider": prov}
-    model = "" if prov == "auto" else str(slot.get("model") or "").strip()
+    model = str(slot.get("model") or "").strip()
     if model:
         out["model"] = model
 
-    base_url = "" if prov == "auto" else str(slot.get("base_url") or "").strip()
+    base_url = str(slot.get("base_url") or "").strip()
     if base_url:
         out["base_url"] = base_url
 
@@ -592,7 +697,9 @@ def _canonical_aux_slot(slot_name: str, raw_slot: Mapping[str, Any]) -> dict[str
             out["reasoning_effort"] = eff.strip().lower()
 
     if slot_name != "review":
-        default_timeout = 30 if slot_name == "title_generation" else 120
+        default_timeout = _AUX_TIMEOUT_DEFAULTS.get(slot_name)
+        if default_timeout is None and slot_name in BUILTIN_AUX_SLOTS:
+            default_timeout = 120
         t = slot.get("timeout")
         if isinstance(t, (int, float)) and not isinstance(t, bool) and t != default_timeout:
             out["timeout"] = t
@@ -622,10 +729,13 @@ def _canonical_aux_slot(slot_name: str, raw_slot: Mapping[str, Any]) -> dict[str
         if lang:
             out["language"] = lang
 
-    if slot_name == "review":
-        am = str(slot.get("api_mode") or "").strip()
-        if am:
-            out["api_mode"] = am
+    am = str(slot.get("api_mode") or "").strip()
+    if am:
+        out["api_mode"] = am
+
+    key_env = str(slot.get("key_env") or slot.get("api_key_env") or "").strip()
+    if key_env:
+        out["key_env"] = key_env
 
     mit = slot.get("max_input_tokens")
     if isinstance(mit, int) and not isinstance(mit, bool) and mit > 0:
@@ -1051,22 +1161,17 @@ def compute_section_patch(
                 if isinstance(current_raw.get("fallback_providers"), list)
                 else []
             )
-            by_pair = {
-                (
-                    str(e.get("provider") or "").strip(),
-                    str(e.get("model") or "").strip(),
-                ): idx
+            by_route = {
+                _fallback_route_key(e): idx
                 for idx, e in enumerate(cur_fb)
                 if isinstance(e, Mapping)
             }
             for item in inc_fb:
-                pair = (
-                    str(item.get("provider") or "").strip(),
-                    str(item.get("model") or "").strip(),
-                )
-                if pair in by_pair:
-                    cur_fb[by_pair[pair]] = item
+                route = _fallback_route_key(item)
+                if route in by_route:
+                    cur_fb[by_route[route]] = item
                 else:
+                    by_route[route] = len(cur_fb)
                     cur_fb.append(item)
             next_raw["fallback_providers"] = cur_fb
 
@@ -1077,5 +1182,6 @@ def compute_section_patch(
             eff_mode["providers"],
         )
 
+    _validate_routing_credentials(current_raw, next_raw)
     diff = build_diff_summary(current_raw, next_raw, eff_scope)
     return next_raw, diff

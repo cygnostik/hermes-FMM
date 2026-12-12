@@ -6,11 +6,12 @@ import contextlib
 import copy
 import hashlib
 import os
+import sys
 import tempfile
 import threading
 import zlib
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 try:
     import fcntl
@@ -23,9 +24,9 @@ except ImportError:
     _hermes_config = None  # type: ignore[assignment]
 
 try:
-    from hermes_cli.plugin_events import broadcast_plugin_event as _hermes_broadcast_event
+    from hermes_cli.plugin_events import broadcast_plugin_event as _host_broadcast_plugin_event
 except ImportError:
-    _hermes_broadcast_event = None
+    _host_broadcast_plugin_event = None
 
 try:
     from agent.delegation_backends import list_backends as _hermes_list_backends
@@ -34,6 +35,7 @@ except ImportError:
 
 from . import storage
 from .diff_engine import (
+    RoutingCredentialConflict,
     compute_section_patch,
     preserve_target_secrets_on_sections,
 )
@@ -63,6 +65,11 @@ ACTIVE_SESSION_NOTICE = (
 
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, list[Any]] = {}
+_MISSING = object()
+
+
+class _ConfigRevisionConflict(Exception):
+    pass
 
 
 @contextlib.contextmanager
@@ -122,15 +129,14 @@ def _require_config_module() -> Any:
     return _hermes_config
 
 
-def get_config_mtime_token() -> float:
-    """Return the exact Hermes ``config.get { key: 'mtime' }`` version token."""
-    cfg_mod = _require_config_module()
+def _config_version(cfg_mod: Any, config_path: Path) -> tuple[Any, ...] | None:
     try:
-        config_path = Path(cfg_mod.get_config_path())
-        backend = cfg_mod.get_config_backend()
-        version = backend.version(config_path.parent)
-    except (OSError, FileNotFoundError):
-        return 0.0
+        return cfg_mod.get_config_backend().version(config_path.parent)
+    except FileNotFoundError:
+        return None
+
+
+def _version_token(version: tuple[Any, ...] | None) -> float:
     if not version:
         return 0.0
     try:
@@ -139,6 +145,15 @@ def get_config_mtime_token() -> float:
             return first / 1_000_000_000
         return float(zlib.crc32(repr(version).encode("utf-8")) or 1)
     except (TypeError, IndexError):
+        return 0.0
+
+
+def get_config_mtime_token() -> float:
+    """Return the exact Hermes ``config.get { key: 'mtime' }`` version token."""
+    cfg_mod = _require_config_module()
+    try:
+        return _version_token(_config_version(cfg_mod, Path(cfg_mod.get_config_path())))
+    except OSError:
         return 0.0
 
 
@@ -163,12 +178,53 @@ def check_write_guards(sections: Sequence[str]) -> str | None:
     return None
 
 
+def _changed_paths(before: Any, after: Any, path: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+    before_map = isinstance(before, Mapping)
+    after_map = isinstance(after, Mapping)
+    if before_map or after_map:
+        if before_map != after_map:
+            yield path
+        old = before if before_map else {}
+        new = after if after_map else {}
+        for key in dict.fromkeys([*old, *new]):
+            yield from _changed_paths(old.get(key, _MISSING), new.get(key, _MISSING), (*path, str(key)))
+    elif type(before) is not type(after) or before != after:
+        yield path
+
+
+def _changed_key_guard(
+    cfg_mod: Any,
+    config_path: Path,
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    sections: Sequence[str],
+) -> str | None:
+    backend = cfg_mod.get_config_backend()
+    for sec in sections:
+        for path in _changed_paths(before.get(sec, _MISSING), after.get(sec, _MISSING), (sec,)):
+            dotted = ".".join(part.replace("\\", "\\\\").replace(".", "\\.") for part in path)
+            if backend.locked(config_path.parent, dotted):
+                return f"Configuration key '{dotted}' is locked by the active config backend."
+    return None
+
+
 def _is_advanced_delegation_active() -> bool:
     if _hermes_list_backends is None:
         return False
     try:
-        backends = _hermes_list_backends()
-        return "model_map" in backends or "profile_routes" in backends
+        # Current Hermes returns BackendInfo instances, including unavailable
+        # backends. Older registries exposed the names directly.
+        for backend in _hermes_list_backends():
+            if isinstance(backend, str):
+                name, available = backend, True
+            elif isinstance(backend, Mapping):
+                name, available = backend.get("name"), backend.get("available")
+            else:
+                name = getattr(backend, "name", None)
+                available = getattr(backend, "available", False)
+            if name in ("model_map", "profile_routes") and available is True:
+                return True
+        return False
     except Exception:
         return False
 
@@ -194,12 +250,31 @@ def _prefer_raw_env_refs(effective: Any, raw: Any) -> Any:
 
 
 def _read_raw_or_empty(config_path: Path) -> dict[str, Any]:
-    cfg_mod = _require_config_module()
     try:
-        raw = cfg_mod.read_user_config_raw(config_path)
-        return dict(raw) if isinstance(raw, Mapping) else {}
-    except (FileNotFoundError, OSError):
+        return _read_raw_config(_require_config_module(), config_path)
+    except OSError:
         return {}
+
+
+def _read_raw_config(cfg_mod: Any, config_path: Path) -> dict[str, Any]:
+    try:
+        return dict(cfg_mod.read_user_config_raw(config_path))
+    except FileNotFoundError:
+        return {}
+
+
+def _read_config_for_write(cfg_mod: Any, config_path: Path) -> dict[str, Any]:
+    require_writable = getattr(cfg_mod, "require_writable_config", None)
+    read = require_writable or cfg_mod.require_readable_config_before_write
+    try:
+        current = dict(read(config_path))
+    except FileNotFoundError:
+        return {}
+    if not cfg_mod.supports_file_tooling():
+        # The remote backend derives document write intent from this context's last raw read.
+        # The strict pre-write guard can return a cached parse without setting that read base.
+        current = _read_raw_config(cfg_mod, config_path)
+    return current
 
 
 def _read_effective_or_empty() -> dict[str, Any]:
@@ -322,16 +397,25 @@ def preview_pack_application(
             )
 
     config_path = Path(cfg_mod.get_config_path())
-    raw_before = _read_raw_or_empty(config_path)
-    mtime = get_config_mtime_token()
+    version = _config_version(cfg_mod, config_path)
+    raw_before = _read_raw_config(cfg_mod, config_path)
+    latest_version = _config_version(cfg_mod, config_path)
+    mtime = _version_token(latest_version)
+    if latest_version != version:
+        return _revision_conflict(mtime, _version_token(version), "re-run diff")
 
     norm_pack = normalize_pack(pack)
-    next_raw, diff = compute_section_patch(
-        raw_before,
-        norm_pack,
-        merge_mode=merge_mode,
-        scope=eff_scope,
-    )
+    try:
+        next_raw, diff = compute_section_patch(
+            raw_before,
+            norm_pack,
+            merge_mode=merge_mode,
+            scope=eff_scope,
+        )
+    except RoutingCredentialConflict as exc:
+        return _routing_credential_conflict(exc, issues)
+    if managed_error is None:
+        managed_error = _changed_key_guard(cfg_mod, config_path, raw_before, next_raw, enabled_sections)
 
     preview_after = strip_secrets(
         {sec: next_raw[sec] for sec in enabled_sections if sec in next_raw}
@@ -349,13 +433,83 @@ def preview_pack_application(
     }
 
 
-def _mtimes_match(a: float | int, b: float | int) -> bool:
-    return abs(float(a) - float(b)) <= 1e-6
+def _revision_conflict(
+    current: float, expected: float | int, retry: str
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "code": "revision_conflict",
+        "current_mtime": current,
+        "expected_mtime": expected,
+        "detail": f"Target config changed concurrently; {retry}.",
+    }
+
+
+def _routing_credential_conflict(
+    exc: RoutingCredentialConflict, issues: Sequence[ValidationIssue] = ()
+) -> dict[str, Any]:
+    code = "routing_credential_conflict"
+    conflict = ValidationIssue(severity="error", path=exc.path, message=str(exc), code=code)
+    return {
+        "ok": False,
+        "valid": False,
+        "code": code,
+        "detail": conflict.message,
+        "issues": [issue.to_dict() for issue in (*issues, conflict)],
+    }
+
+
+def _update_config(
+    cfg_mod: Any,
+    config_path: Path,
+    *,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    replace: bool,
+) -> None:
+    update = getattr(cfg_mod, "update_user_config", None)
+    if callable(update):
+        def edit(latest: dict[str, Any]) -> dict[str, Any]:
+            if latest != before:
+                raise _ConfigRevisionConflict
+            return after
+
+        update(edit)
+    elif replace:
+        cfg_mod.atomic_config_replace(config_path, after)
+    else:
+        cfg_mod.atomic_config_write(config_path, after)
+
+
+def _readback_failure(
+    cfg_mod: Any,
+    config_path: Path,
+    after: Mapping[str, Any],
+    sections: Sequence[str],
+    snapshot_id: str,
+) -> dict[str, Any] | None:
+    try:
+        raw_after = dict(cfg_mod.read_user_config_raw(config_path))
+    except Exception:
+        detail = "Could not read the target config after writing."
+    else:
+        for sec in sections:
+            if raw_after.get(sec, _MISSING) != after.get(sec, _MISSING):
+                detail = f"Post-write readback mismatch in section '{sec}'."
+                break
+        else:
+            return None
+    return {"ok": False, "code": "readback_mismatch", "snapshot_id": snapshot_id, "detail": detail}
+
+
+def _hermes_broadcast_event(plugin_id: str, event_type: str, payload: dict[str, Any]) -> None:
+    # The host API lazily imports the gateway, which takes over stdout on import.
+    # A serving gateway has already loaded it, so standalone CLI output stays intact.
+    if _host_broadcast_plugin_event is not None and sys.modules.get("tui_gateway.server") is not None:
+        _host_broadcast_plugin_event(plugin_id, event_type, payload)
 
 
 def _broadcast_event(event_type: str, payload: Mapping[str, Any]) -> None:
-    if _hermes_broadcast_event is None:
-        return
     try:
         _hermes_broadcast_event(PLUGIN_ID, event_type, dict(payload))
     except Exception:
@@ -410,113 +564,76 @@ def apply_pack_atomic(
             "detail": guard_error,
         }
 
-    current_mtime = get_config_mtime_token()
-    if expected_mtime is not None and not _mtimes_match(current_mtime, expected_mtime):
-        return {
-            "ok": False,
-            "code": "revision_conflict",
-            "current_mtime": current_mtime,
-            "expected_mtime": expected_mtime,
-            "detail": "Target config.yaml changed since preview; re-run diff.",
-        }
-
     config_path = Path(cfg_mod.get_config_path())
-    raw_before = (
-        dict(cfg_mod.require_readable_config_before_write(config_path))
-        if config_path.exists()
-        else {}
-    )
-
-    next_raw, diff = compute_section_patch(
-        raw_before,
-        norm_pack,
-        merge_mode=eff_mode,
-        scope=eff_scope,
-    )
-
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "current_mtime": current_mtime,
-            "diff": diff,
-        }
-
-    snapshot = storage.create_snapshot(
-        profile_name,
-        raw_before,
-        enabled_sections,
-        label=snapshot_label or f"Pre-push: {norm_pack.get('name', 'pack')}",
-        pack_name=str(norm_pack.get("name") or ""),
-        mtime_before=current_mtime,
-        max_snapshots=max_snapshots,
-        base_dir=base_dir,
-    )
+    version = _config_version(cfg_mod, config_path)
+    current_mtime = _version_token(version)
+    if expected_mtime is not None and current_mtime != float(expected_mtime):
+        return _revision_conflict(current_mtime, expected_mtime, "re-run diff")
 
     with _config_write_lock(config_path):
-        latest_mtime = get_config_mtime_token()
-        if expected_mtime is not None and not _mtimes_match(latest_mtime, expected_mtime):
+        latest_version = _config_version(cfg_mod, config_path)
+        if latest_version != version:
+            return _revision_conflict(_version_token(latest_version), current_mtime, "re-run diff")
+        raw_before = _read_config_for_write(cfg_mod, config_path)
+        try:
+            next_raw, diff = compute_section_patch(raw_before, norm_pack, merge_mode=eff_mode, scope=eff_scope)
+        except RoutingCredentialConflict as exc:
+            return _routing_credential_conflict(exc, issues)
+        guard_error = _changed_key_guard(cfg_mod, config_path, raw_before, next_raw, enabled_sections)
+        if guard_error is not None:
+            return {"ok": False, "code": "managed_or_locked", "detail": guard_error}
+        latest_version = _config_version(cfg_mod, config_path)
+        if latest_version != version:
+            return _revision_conflict(_version_token(latest_version), current_mtime, "re-run diff")
+
+        if dry_run:
             return {
-                "ok": False,
-                "code": "revision_conflict",
-                "current_mtime": latest_mtime,
-                "expected_mtime": expected_mtime,
-                "detail": "Target config.yaml changed since preview; re-run diff.",
-            }
-        if not _mtimes_match(latest_mtime, current_mtime):
-            return {
-                "ok": False,
-                "code": "revision_conflict",
-                "current_mtime": latest_mtime,
-                "expected_mtime": current_mtime,
-                "detail": "Target config.yaml changed concurrently before write; re-run diff.",
+                "ok": True,
+                "dry_run": True,
+                "current_mtime": current_mtime,
+                "diff": diff,
             }
 
-        update_user_config = getattr(cfg_mod, "update_user_config", None)
-        if callable(update_user_config):
-            def _edit_fn(latest_raw: dict[str, Any]) -> dict[str, Any]:
-                patched, _ = compute_section_patch(
-                    latest_raw,
-                    norm_pack,
-                    merge_mode=eff_mode,
-                    scope=eff_scope,
-                )
-                return patched
+        snapshot = storage.create_snapshot(
+            profile_name,
+            raw_before,
+            enabled_sections,
+            label=snapshot_label or f"Pre-push: {norm_pack.get('name', 'pack')}",
+            pack_name=str(norm_pack.get("name") or ""),
+            mtime_before=current_mtime,
+            max_snapshots=0,
+            base_dir=base_dir,
+        )
+        snapshot_id = snapshot["snapshot_id"]
+        latest_version = _config_version(cfg_mod, config_path)
+        if latest_version != version:
+            storage.discard_snapshot(snapshot_id, base_dir=base_dir)
+            return _revision_conflict(_version_token(latest_version), current_mtime, "re-run diff")
 
-            update_user_config(_edit_fn)
-        else:
-            uses_replace = any(
-                eff_mode.get(sec) == "replace" for sec in enabled_sections
+        uses_replace = any(eff_mode.get(sec) == "replace" for sec in enabled_sections)
+        try:
+            _update_config(
+                cfg_mod, config_path, before=raw_before, after=next_raw,
+                replace=uses_replace or _has_omitted_key_paths(raw_before, next_raw),
             )
-            has_omissions = _has_omitted_key_paths(raw_before, next_raw)
-            if uses_replace or has_omissions:
-                cfg_mod.atomic_config_replace(config_path, next_raw)
-            else:
-                cfg_mod.atomic_config_write(config_path, next_raw)
+        except _ConfigRevisionConflict:
+            storage.discard_snapshot(snapshot_id, base_dir=base_dir)
+            return _revision_conflict(get_config_mtime_token(), current_mtime, "re-run diff")
 
-        # Post-write read-back verification
-        raw_after = _read_raw_or_empty(config_path)
-        _ = _read_effective_or_empty()
-        for sec in enabled_sections:
-            if raw_after.get(sec) != next_raw.get(sec):
-                return {
-                    "ok": False,
-                    "code": "readback_mismatch",
-                    "snapshot_id": snapshot["snapshot_id"],
-                    "detail": f"Post-write readback mismatch in section '{sec}'.",
-                }
-
+        failure = _readback_failure(cfg_mod, config_path, next_raw, enabled_sections, snapshot_id)
+        if failure is not None:
+            return failure
         new_mtime = get_config_mtime_token()
-    storage.update_snapshot_after_mtime(
-        snapshot["snapshot_id"], new_mtime, base_dir=base_dir
-    )
+        storage.update_snapshot_after_mtime(
+            snapshot_id, new_mtime, base_dir=base_dir, max_snapshots=max_snapshots
+        )
 
     _broadcast_event(
         "pack.applied",
         {
             "profile": profile_name,
             "pack": norm_pack.get("name"),
-            "snapshot_id": snapshot["snapshot_id"],
+            "snapshot_id": snapshot_id,
             "new_mtime": new_mtime,
         },
     )
@@ -524,7 +641,7 @@ def apply_pack_atomic(
     return {
         "ok": True,
         "new_mtime": new_mtime,
-        "snapshot_id": snapshot["snapshot_id"],
+        "snapshot_id": snapshot_id,
         "verified": True,
         "verified_diff": diff,
         "active_session_notice": ACTIVE_SESSION_NOTICE,
@@ -534,12 +651,20 @@ def apply_pack_atomic(
 def rollback_from_snapshot(
     snapshot_id: str,
     *,
+    profile_name: str | None = None,
     expected_mtime: float | int | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Restore touched sections from a 0600 snapshot while preserving current target secrets."""
     cfg_mod = _require_config_module()
     snap = storage.get_snapshot(snapshot_id, base_dir=base_dir)
+
+    if profile_name is not None and snap.get("profile") != profile_name:
+        return {
+            "ok": False,
+            "code": "profile_mismatch",
+            "detail": "This backup belongs to a different profile.",
+        }
 
     had_keys = [str(k) for k in snap.get("had_keys", [])]
     snap_sections = snap.get("sections") if isinstance(snap.get("sections"), Mapping) else {}
@@ -549,6 +674,10 @@ def rollback_from_snapshot(
     else:
         touched_sections = list(dict.fromkeys([*had_keys, *snap_sections.keys()]))
 
+    if (not touched_sections or not set(touched_sections).issubset(SCOPE_KEYS)
+            or not set(had_keys).issubset(touched_sections)
+            or not set(had_keys).issubset(snap_sections)):
+        return {"ok": False, "code": "invalid_snapshot", "detail": "Invalid routing backup."}
     guard_error = check_write_guards(touched_sections)
     if guard_error is not None:
         return {
@@ -557,44 +686,23 @@ def rollback_from_snapshot(
             "detail": guard_error,
         }
 
-    current_mtime = get_config_mtime_token()
-    if expected_mtime is not None and not _mtimes_match(current_mtime, expected_mtime):
-        return {
-            "ok": False,
-            "code": "revision_conflict",
-            "current_mtime": current_mtime,
-            "expected_mtime": expected_mtime,
-            "detail": "Target config.yaml changed since snapshot inspection; re-run check.",
-        }
-
     config_path = Path(cfg_mod.get_config_path())
-    with _config_write_lock(config_path):
-        latest_mtime = get_config_mtime_token()
-        if expected_mtime is not None and not _mtimes_match(latest_mtime, expected_mtime):
-            return {
-                "ok": False,
-                "code": "revision_conflict",
-                "current_mtime": latest_mtime,
-                "expected_mtime": expected_mtime,
-                "detail": "Target config.yaml changed since snapshot inspection; re-run check.",
-            }
-        if not _mtimes_match(latest_mtime, current_mtime):
-            return {
-                "ok": False,
-                "code": "revision_conflict",
-                "current_mtime": latest_mtime,
-                "expected_mtime": current_mtime,
-                "detail": "Target config.yaml changed concurrently before rollback; re-run check.",
-            }
+    version = _config_version(cfg_mod, config_path)
+    current_mtime = _version_token(version)
+    if expected_mtime is not None and current_mtime != float(expected_mtime):
+        return _revision_conflict(current_mtime, expected_mtime, "re-run check")
 
-        raw_before = (
-            dict(cfg_mod.require_readable_config_before_write(config_path))
-            if config_path.exists()
-            else {}
-        )
+    with _config_write_lock(config_path):
+        latest_version = _config_version(cfg_mod, config_path)
+        if latest_version != version:
+            return _revision_conflict(_version_token(latest_version), current_mtime, "re-run check")
+        raw_before = _read_config_for_write(cfg_mod, config_path)
         next_raw = copy.deepcopy(raw_before)
 
-        restored_sections = preserve_target_secrets_on_sections(raw_before, snap_sections)
+        try:
+            restored_sections = preserve_target_secrets_on_sections(raw_before, snap_sections)
+        except RoutingCredentialConflict as exc:
+            return _routing_credential_conflict(exc)
         for sec in had_keys:
             if sec in restored_sections:
                 next_raw[sec] = copy.deepcopy(restored_sections[sec])
@@ -602,42 +710,23 @@ def rollback_from_snapshot(
             if sec not in had_keys:
                 next_raw.pop(sec, None)
 
-        update_user_config = getattr(cfg_mod, "update_user_config", None)
-        if callable(update_user_config):
-            def _rollback_edit(latest_raw: dict[str, Any]) -> dict[str, Any]:
-                out = copy.deepcopy(latest_raw)
-                res = preserve_target_secrets_on_sections(latest_raw, snap_sections)
-                for sec in had_keys:
-                    if sec in res:
-                        out[sec] = copy.deepcopy(res[sec])
-                for sec in touched_sections:
-                    if sec not in had_keys:
-                        out.pop(sec, None)
-                return out
+        guard_error = _changed_key_guard(cfg_mod, config_path, raw_before, next_raw, touched_sections)
+        if guard_error is not None:
+            return {"ok": False, "code": "managed_or_locked", "detail": guard_error}
+        latest_version = _config_version(cfg_mod, config_path)
+        if latest_version != version:
+            return _revision_conflict(_version_token(latest_version), current_mtime, "re-run check")
+        try:
+            _update_config(
+                cfg_mod, config_path, before=raw_before, after=next_raw,
+                replace=True,
+            )
+        except _ConfigRevisionConflict:
+            return _revision_conflict(get_config_mtime_token(), current_mtime, "re-run check")
 
-            update_user_config(_rollback_edit)
-        else:
-            cfg_mod.atomic_config_replace(config_path, next_raw)
-
-        raw_after = _read_raw_or_empty(config_path)
-        _ = _read_effective_or_empty()
-        for sec in had_keys:
-            if sec in next_raw and raw_after.get(sec) != next_raw.get(sec):
-                return {
-                    "ok": False,
-                    "code": "readback_mismatch",
-                    "snapshot_id": snapshot_id,
-                    "detail": f"Post-rollback readback mismatch in section '{sec}'.",
-                }
-        for sec in touched_sections:
-            if sec not in had_keys and sec in raw_after:
-                return {
-                    "ok": False,
-                    "code": "readback_mismatch",
-                    "snapshot_id": snapshot_id,
-                    "detail": f"Newly added section '{sec}' was not removed during rollback.",
-                }
-
+        failure = _readback_failure(cfg_mod, config_path, next_raw, touched_sections, snapshot_id)
+        if failure is not None:
+            return failure
         new_mtime = get_config_mtime_token()
     _broadcast_event(
         "pack.rolled_back",

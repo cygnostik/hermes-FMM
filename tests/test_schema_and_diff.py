@@ -441,7 +441,7 @@ class TestSecretStrippingAndDiffEngine(unittest.TestCase):
             "agent": {"max_turns": 40},
             "auxiliary": {
                 "vision": {
-                    "provider": "openrouter",
+                    "provider": "google-ai-ultra",
                     "model": "old-vision",
                     "api_key": "sk-target-vision-key",
                     "download_timeout": 55,

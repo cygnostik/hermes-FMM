@@ -1,7 +1,7 @@
 [project]
 name = "fleet-model-matrix"
-version = "1.0.0"
-description = "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines."
+version = "1.1.0"
+description = "Compare and sync model settings across Hermes agents. Preview each change and restore previous settings from backups."
 requires-python = ">=3.10"
 dependencies = []
 

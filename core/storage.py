@@ -419,14 +419,24 @@ def get_snapshot(snapshot_id: str, base_dir: Path | None = None) -> dict[str, An
     return strip_secrets(data)
 
 
+def discard_snapshot(snapshot_id: str, base_dir: Path | None = None) -> None:
+    """Remove a snapshot for an edit that was refused before writing."""
+    _safe_snapshot_path(snapshot_id, base_dir).unlink(missing_ok=True)
+
+
 def update_snapshot_after_mtime(
-    snapshot_id: str, mtime_after: float | int, base_dir: Path | None = None
+    snapshot_id: str,
+    mtime_after: float | int,
+    base_dir: Path | None = None,
+    *,
+    max_snapshots: int = 0,
 ) -> None:
-    """Record post-write mtime on an existing 0600 snapshot."""
+    """Record verified post-write mtime on an existing snapshot and prune history."""
     path = _safe_snapshot_path(snapshot_id, base_dir)
-    if not path.exists():
-        raise FileNotFoundError(f"Snapshot '{snapshot_id}' does not exist.")
     data = _read_json_or_empty(path)
+    if not data or data.get("snapshot_id") != snapshot_id:
+        raise FileNotFoundError(f"Snapshot '{snapshot_id}' is missing or unreadable.")
     data["mtime_after"] = mtime_after
     _atomic_json_write(path, data)
     os.chmod(path, 0o600)
+    _prune_profile_snapshots(str(data.get("profile") or "default"), max_snapshots, base_dir)

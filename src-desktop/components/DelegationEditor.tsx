@@ -401,11 +401,11 @@ export function DelegationEditor({
                                   }
                                   value={opt.service_tier || 'none'}
                                 >
-                                  <SelectTrigger className="w-24" size="sm">
+                                  <SelectTrigger className="fmm-tier-select" size="sm">
                                     <SelectValue placeholder="Tier" />
                                   </SelectTrigger>
                                   <SelectContent>
-                                    <SelectItem value="none">Auto tier</SelectItem>
+                                    <SelectItem value="none">Auto</SelectItem>
                                     <SelectItem value="normal">normal</SelectItem>
                                     <SelectItem value="fast">fast</SelectItem>
                                     <SelectItem value="ultrafast">ultrafast</SelectItem>

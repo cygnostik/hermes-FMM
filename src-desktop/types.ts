@@ -335,6 +335,7 @@ export interface RollbackSnapshot {
   mtime_after?: number
   sections: Record<string, unknown>
   had_keys: string[]
+  tier_b_changes?: Array<{ key: string; before?: unknown; after?: unknown }>
 }
 
 export interface TargetGroup {

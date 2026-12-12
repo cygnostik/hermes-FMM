@@ -48,6 +48,21 @@ export const AUX_CATEGORIES: ReadonlyArray<{
 export const BUILTIN_AUX_SLOTS: readonly string[] = AUX_CATEGORIES.flatMap(c => c.slots)
 export const AUX_GLOBAL_KEYS = new Set(['transient_retries', 'free_only', 'openrouter_model', 'stream_only_base_urls'])
 export const RETIRED_AUX_SLOTS = new Set(['web_extract', 'session_search', 'skills_hub'])
+const AUX_TIMEOUT_DEFAULTS: Partial<Record<string, number>> = {
+  approval: 30,
+  curator: 600,
+  goal_judge: 60,
+  group_router: 20,
+  kanban_decomposer: 180,
+  mcp: 30,
+  memory_query_rewrite: 8,
+  moa_aggregator: 900,
+  moa_reference: 900,
+  monitor: 60,
+  profile_describer: 60,
+  title_generation: 30,
+  tts_audio_tags: 30
+}
 
 export const AUX_SLOT_LABELS: Record<string, { label: string; description: string }> = {
   vision: { label: 'Vision', description: 'Image and screenshot analysis fallback model' },
@@ -306,7 +321,7 @@ export function defaultAuxSlot(slotKey: string): AuxSlotConfig {
     model: '',
     base_url: '',
     api_key: '',
-    timeout: slotKey === 'title_generation' ? 30 : 120,
+    timeout: AUX_TIMEOUT_DEFAULTS[slotKey] ?? 120,
     extra_body: {}
   }
   if (slotKey === 'vision') base.download_timeout = 30
@@ -343,12 +358,15 @@ export function resetAuxSlotToAuto(slotKey: string, current: AuxSlotConfig): Aux
 function normalizeSingleAuxSlot(slotKey: string, rawSlot: Record<string, unknown>, includeDefaults: boolean): AuxSlotConfig {
   const base = includeDefaults ? defaultAuxSlot(slotKey) : {}
   const merged: AuxSlotConfig = { ...base, ...stripSecrets(rawSlot) } as AuxSlotConfig
-  const prov = typeof merged.provider === 'string' ? merged.provider.trim() : ''
-  merged.provider = !prov || prov.toLowerCase() === 'auto' ? 'auto' : prov
-  if (merged.provider === 'auto') {
-    merged.model = ''
-  } else if (typeof merged.model === 'string') {
-    merged.model = merged.model.trim()
+  if ('provider' in merged) {
+    const provider = typeof merged.provider === 'string' ? merged.provider.trim() : ''
+    merged.provider = !provider || provider.toLowerCase() === 'auto' ? 'auto' : provider
+  }
+  for (const key of ['model', 'base_url'] as const) {
+    if (key in merged) {
+      const value = merged[key]
+      merged[key] = typeof value === 'string' ? value.trim() : ''
+    }
   }
   if (merged.reasoning_effort === false) {
     merged.reasoning_effort = 'none'
@@ -377,15 +395,15 @@ export function normalizeAuxiliary(
       out.transient_retries = retries
     }
   }
-  if (includeDefaults || ('free_only' in src && Boolean(src.free_only))) {
+  if (includeDefaults || 'free_only' in src) {
     out.free_only = Boolean(src.free_only ?? false)
   }
-  if (includeDefaults || (typeof src.openrouter_model === 'string' && src.openrouter_model.trim() !== '')) {
+  if (includeDefaults || 'openrouter_model' in src) {
     out.openrouter_model = typeof src.openrouter_model === 'string' ? src.openrouter_model.trim() : ''
   }
-  if (includeDefaults || (Array.isArray(src.stream_only_base_urls) && src.stream_only_base_urls.length > 0)) {
+  if (includeDefaults || 'stream_only_base_urls' in src) {
     out.stream_only_base_urls = Array.isArray(src.stream_only_base_urls)
-      ? src.stream_only_base_urls.filter((x): x is string => typeof x === 'string')
+      ? src.stream_only_base_urls.flatMap(x => (typeof x === 'string' && x.trim() ? [x.trim()] : []))
       : []
   }
 
@@ -1162,9 +1180,9 @@ function canonicalAuxSlotForDiff(slotKey: string, raw: unknown): Record<string, 
   const provRaw = typeof s.provider === 'string' ? s.provider.trim() : ''
   const prov = !provRaw || provRaw.toLowerCase() === 'auto' ? 'auto' : provRaw
   const out: Record<string, unknown> = { provider: prov }
-  const model = prov === 'auto' ? '' : typeof s.model === 'string' ? s.model.trim() : ''
+  const model = typeof s.model === 'string' ? s.model.trim() : ''
   if (model) out.model = model
-  const baseUrl = prov === 'auto' ? '' : typeof s.base_url === 'string' ? s.base_url.trim() : ''
+  const baseUrl = typeof s.base_url === 'string' ? s.base_url.trim() : ''
   if (baseUrl) out.base_url = baseUrl
   if (typeof s.api_key === 'string' && ENV_VAR_TEMPLATE_RE.test(s.api_key.trim())) {
     out.api_key = s.api_key.trim()
@@ -1176,7 +1194,7 @@ function canonicalAuxSlotForDiff(slotKey: string, raw: unknown): Record<string, 
     }
   }
   if (slotKey !== 'review') {
-    const defT = slotKey === 'title_generation' ? 30 : 120
+    const defT = BUILTIN_AUX_SLOTS.includes(slotKey) ? (AUX_TIMEOUT_DEFAULTS[slotKey] ?? 120) : undefined
     if (typeof s.timeout === 'number' && Number.isFinite(s.timeout) && s.timeout !== defT) {
       out.timeout = s.timeout
     }
@@ -1193,9 +1211,11 @@ function canonicalAuxSlotForDiff(slotKey: string, raw: unknown): Record<string, 
     if (s.prefer_fast_model === true) out.prefer_fast_model = true
     if (typeof s.language === 'string' && s.language.trim()) out.language = s.language.trim()
   }
-  if (slotKey === 'review' && typeof s.api_mode === 'string' && s.api_mode.trim()) {
+  if (typeof s.api_mode === 'string' && s.api_mode.trim()) {
     out.api_mode = s.api_mode.trim()
   }
+  const keyEnv = [s.key_env, s.api_key_env].find(value => typeof value === 'string' && value.trim())
+  if (typeof keyEnv === 'string') out.key_env = keyEnv.trim()
   if (typeof s.max_input_tokens === 'number' && s.max_input_tokens > 0) {
     out.max_input_tokens = s.max_input_tokens
   }
@@ -1392,25 +1412,25 @@ export function buildStructuralDiff(
 
     const curRetries = typeof curAuxRaw.transient_retries === 'number' ? curAuxRaw.transient_retries : 2
     const packRetries = typeof packAuxRaw.transient_retries === 'number' ? packAuxRaw.transient_retries : 2
-    if (pack.merge_mode.auxiliary === 'replace' || 'transient_retries' in packAuxRaw) {
+    if ('transient_retries' in packAuxRaw) {
       compareSlot('auxiliary', 'auxiliary.transient_retries', curRetries, packRetries)
     }
 
     const curFree = Boolean(curAuxRaw.free_only)
     const packFree = Boolean(packAuxRaw.free_only)
-    if (pack.merge_mode.auxiliary === 'replace' || 'free_only' in packAuxRaw) {
+    if ('free_only' in packAuxRaw) {
       compareSlot('auxiliary', 'auxiliary.free_only', curFree, packFree)
     }
 
     const curOr = typeof curAuxRaw.openrouter_model === 'string' ? curAuxRaw.openrouter_model.trim() : ''
     const packOr = typeof packAuxRaw.openrouter_model === 'string' ? packAuxRaw.openrouter_model.trim() : ''
-    if (pack.merge_mode.auxiliary === 'replace' || 'openrouter_model' in packAuxRaw) {
+    if ('openrouter_model' in packAuxRaw) {
       compareSlot('auxiliary', 'auxiliary.openrouter_model', curOr, packOr)
     }
 
     const curUrls = Array.isArray(curAuxRaw.stream_only_base_urls) ? curAuxRaw.stream_only_base_urls : []
     const packUrls = Array.isArray(packAuxRaw.stream_only_base_urls) ? packAuxRaw.stream_only_base_urls : []
-    if (pack.merge_mode.auxiliary === 'replace' || 'stream_only_base_urls' in packAuxRaw) {
+    if ('stream_only_base_urls' in packAuxRaw) {
       compareSlot('auxiliary', 'auxiliary.stream_only_base_urls', curUrls, packUrls)
     }
 
@@ -1424,12 +1444,19 @@ export function buildStructuralDiff(
     ])
 
     for (const slot of allSlots) {
-      const bCanon = canonicalAuxSlotForDiff(slot, curAuxRaw[slot])
-      const aCanon = canonicalAuxSlotForDiff(slot, packAuxRaw[slot])
-      if (pack.merge_mode.auxiliary === 'patch' && !(slot in packAuxRaw)) {
+      const current = curAuxRaw[slot]
+      const incoming = packAuxRaw[slot]
+      const patch = pack.merge_mode.auxiliary === 'patch'
+      if (patch && !isPlainObject(incoming)) {
         unchanged += 1
         continue
       }
+      const bCanon = canonicalAuxSlotForDiff(slot, current)
+      const next = isPlainObject(incoming) ? { ...(patch && isPlainObject(current) ? current : {}), ...incoming } : undefined
+      if (next && (next.api_key === undefined || next.api_key === null || next.api_key === '') && isPlainObject(current)) {
+        next.api_key = current.api_key
+      }
+      const aCanon = canonicalAuxSlotForDiff(slot, next)
       if (bCanon === undefined && aCanon === undefined) {
         unchanged += 1
       } else if (bCanon !== undefined && aCanon === undefined) {

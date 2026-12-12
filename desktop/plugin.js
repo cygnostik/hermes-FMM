@@ -77,6 +77,21 @@ var AUX_CATEGORIES = [
 var BUILTIN_AUX_SLOTS = AUX_CATEGORIES.flatMap((c) => c.slots);
 var AUX_GLOBAL_KEYS = /* @__PURE__ */ new Set(["transient_retries", "free_only", "openrouter_model", "stream_only_base_urls"]);
 var RETIRED_AUX_SLOTS = /* @__PURE__ */ new Set(["web_extract", "session_search", "skills_hub"]);
+var AUX_TIMEOUT_DEFAULTS = {
+  approval: 30,
+  curator: 600,
+  goal_judge: 60,
+  group_router: 20,
+  kanban_decomposer: 180,
+  mcp: 30,
+  memory_query_rewrite: 8,
+  moa_aggregator: 900,
+  moa_reference: 900,
+  monitor: 60,
+  profile_describer: 60,
+  title_generation: 30,
+  tts_audio_tags: 30
+};
 var AUX_SLOT_LABELS = {
   vision: { label: "Vision", description: "Image and screenshot analysis fallback model" },
   compression: { label: "Context Compression", description: "Summarizes long conversations before context limit" },
@@ -297,7 +312,7 @@ function defaultAuxSlot(slotKey) {
     model: "",
     base_url: "",
     api_key: "",
-    timeout: slotKey === "title_generation" ? 30 : 120,
+    timeout: AUX_TIMEOUT_DEFAULTS[slotKey] ?? 120,
     extra_body: {}
   };
   if (slotKey === "vision") base.download_timeout = 30;
@@ -332,12 +347,15 @@ function resetAuxSlotToAuto(slotKey, current) {
 function normalizeSingleAuxSlot(slotKey, rawSlot, includeDefaults) {
   const base = includeDefaults ? defaultAuxSlot(slotKey) : {};
   const merged = { ...base, ...stripSecrets(rawSlot) };
-  const prov = typeof merged.provider === "string" ? merged.provider.trim() : "";
-  merged.provider = !prov || prov.toLowerCase() === "auto" ? "auto" : prov;
-  if (merged.provider === "auto") {
-    merged.model = "";
-  } else if (typeof merged.model === "string") {
-    merged.model = merged.model.trim();
+  if ("provider" in merged) {
+    const provider = typeof merged.provider === "string" ? merged.provider.trim() : "";
+    merged.provider = !provider || provider.toLowerCase() === "auto" ? "auto" : provider;
+  }
+  for (const key of ["model", "base_url"]) {
+    if (key in merged) {
+      const value = merged[key];
+      merged[key] = typeof value === "string" ? value.trim() : "";
+    }
   }
   if (merged.reasoning_effort === false) {
     merged.reasoning_effort = "none";
@@ -358,14 +376,14 @@ function normalizeAuxiliary(raw, opts) {
       out.transient_retries = retries;
     }
   }
-  if (includeDefaults || "free_only" in src && Boolean(src.free_only)) {
+  if (includeDefaults || "free_only" in src) {
     out.free_only = Boolean(src.free_only ?? false);
   }
-  if (includeDefaults || typeof src.openrouter_model === "string" && src.openrouter_model.trim() !== "") {
+  if (includeDefaults || "openrouter_model" in src) {
     out.openrouter_model = typeof src.openrouter_model === "string" ? src.openrouter_model.trim() : "";
   }
-  if (includeDefaults || Array.isArray(src.stream_only_base_urls) && src.stream_only_base_urls.length > 0) {
-    out.stream_only_base_urls = Array.isArray(src.stream_only_base_urls) ? src.stream_only_base_urls.filter((x) => typeof x === "string") : [];
+  if (includeDefaults || "stream_only_base_urls" in src) {
+    out.stream_only_base_urls = Array.isArray(src.stream_only_base_urls) ? src.stream_only_base_urls.flatMap((x) => typeof x === "string" && x.trim() ? [x.trim()] : []) : [];
   }
   if (includeDefaults) {
     for (const slot of BUILTIN_AUX_SLOTS) {
@@ -1013,9 +1031,9 @@ function canonicalAuxSlotForDiff(slotKey, raw) {
   const provRaw = typeof s.provider === "string" ? s.provider.trim() : "";
   const prov = !provRaw || provRaw.toLowerCase() === "auto" ? "auto" : provRaw;
   const out = { provider: prov };
-  const model = prov === "auto" ? "" : typeof s.model === "string" ? s.model.trim() : "";
+  const model = typeof s.model === "string" ? s.model.trim() : "";
   if (model) out.model = model;
-  const baseUrl = prov === "auto" ? "" : typeof s.base_url === "string" ? s.base_url.trim() : "";
+  const baseUrl = typeof s.base_url === "string" ? s.base_url.trim() : "";
   if (baseUrl) out.base_url = baseUrl;
   if (typeof s.api_key === "string" && ENV_VAR_TEMPLATE_RE.test(s.api_key.trim())) {
     out.api_key = s.api_key.trim();
@@ -1027,7 +1045,7 @@ function canonicalAuxSlotForDiff(slotKey, raw) {
     }
   }
   if (slotKey !== "review") {
-    const defT = slotKey === "title_generation" ? 30 : 120;
+    const defT = BUILTIN_AUX_SLOTS.includes(slotKey) ? AUX_TIMEOUT_DEFAULTS[slotKey] ?? 120 : void 0;
     if (typeof s.timeout === "number" && Number.isFinite(s.timeout) && s.timeout !== defT) {
       out.timeout = s.timeout;
     }
@@ -1044,9 +1062,11 @@ function canonicalAuxSlotForDiff(slotKey, raw) {
     if (s.prefer_fast_model === true) out.prefer_fast_model = true;
     if (typeof s.language === "string" && s.language.trim()) out.language = s.language.trim();
   }
-  if (slotKey === "review" && typeof s.api_mode === "string" && s.api_mode.trim()) {
+  if (typeof s.api_mode === "string" && s.api_mode.trim()) {
     out.api_mode = s.api_mode.trim();
   }
+  const keyEnv = [s.key_env, s.api_key_env].find((value) => typeof value === "string" && value.trim());
+  if (typeof keyEnv === "string") out.key_env = keyEnv.trim();
   if (typeof s.max_input_tokens === "number" && s.max_input_tokens > 0) {
     out.max_input_tokens = s.max_input_tokens;
   }
@@ -1167,22 +1187,22 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
     const packAuxRaw = isPlainObject(pack.auxiliary) ? pack.auxiliary : {};
     const curRetries = typeof curAuxRaw.transient_retries === "number" ? curAuxRaw.transient_retries : 2;
     const packRetries = typeof packAuxRaw.transient_retries === "number" ? packAuxRaw.transient_retries : 2;
-    if (pack.merge_mode.auxiliary === "replace" || "transient_retries" in packAuxRaw) {
+    if ("transient_retries" in packAuxRaw) {
       compareSlot("auxiliary", "auxiliary.transient_retries", curRetries, packRetries);
     }
     const curFree = Boolean(curAuxRaw.free_only);
     const packFree = Boolean(packAuxRaw.free_only);
-    if (pack.merge_mode.auxiliary === "replace" || "free_only" in packAuxRaw) {
+    if ("free_only" in packAuxRaw) {
       compareSlot("auxiliary", "auxiliary.free_only", curFree, packFree);
     }
     const curOr = typeof curAuxRaw.openrouter_model === "string" ? curAuxRaw.openrouter_model.trim() : "";
     const packOr = typeof packAuxRaw.openrouter_model === "string" ? packAuxRaw.openrouter_model.trim() : "";
-    if (pack.merge_mode.auxiliary === "replace" || "openrouter_model" in packAuxRaw) {
+    if ("openrouter_model" in packAuxRaw) {
       compareSlot("auxiliary", "auxiliary.openrouter_model", curOr, packOr);
     }
     const curUrls = Array.isArray(curAuxRaw.stream_only_base_urls) ? curAuxRaw.stream_only_base_urls : [];
     const packUrls = Array.isArray(packAuxRaw.stream_only_base_urls) ? packAuxRaw.stream_only_base_urls : [];
-    if (pack.merge_mode.auxiliary === "replace" || "stream_only_base_urls" in packAuxRaw) {
+    if ("stream_only_base_urls" in packAuxRaw) {
       compareSlot("auxiliary", "auxiliary.stream_only_base_urls", curUrls, packUrls);
     }
     const allSlots = /* @__PURE__ */ new Set([
@@ -1194,12 +1214,19 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
       )
     ]);
     for (const slot of allSlots) {
-      const bCanon = canonicalAuxSlotForDiff(slot, curAuxRaw[slot]);
-      const aCanon = canonicalAuxSlotForDiff(slot, packAuxRaw[slot]);
-      if (pack.merge_mode.auxiliary === "patch" && !(slot in packAuxRaw)) {
+      const current = curAuxRaw[slot];
+      const incoming = packAuxRaw[slot];
+      const patch = pack.merge_mode.auxiliary === "patch";
+      if (patch && !isPlainObject(incoming)) {
         unchanged += 1;
         continue;
       }
+      const bCanon = canonicalAuxSlotForDiff(slot, current);
+      const next = isPlainObject(incoming) ? { ...patch && isPlainObject(current) ? current : {}, ...incoming } : void 0;
+      if (next && (next.api_key === void 0 || next.api_key === null || next.api_key === "") && isPlainObject(current)) {
+        next.api_key = current.api_key;
+      }
+      const aCanon = canonicalAuxSlotForDiff(slot, next);
       if (bCanon === void 0 && aCanon === void 0) {
         unchanged += 1;
       } else if (bCanon !== void 0 && aCanon === void 0) {
@@ -1884,6 +1911,9 @@ async function inspectTarget(target, opts) {
         tierAState = candidate;
       }
     }
+    if (hasPluginRpc && !tierAState) {
+      throw new Error("The agent did not return its routing settings. Refresh before syncing.");
+    }
     if (tierAState) {
       if (typeof tierAState.mtime === "number") mtime = tierAState.mtime;
       const tierASections = {};
@@ -1918,7 +1948,7 @@ async function inspectTarget(target, opts) {
         const cliCfg = await fetchCliJsonConfig(target.route, reqOpts);
         if (cliCfg) {
           safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) };
-        } else if (fullRes === null) {
+        } else {
           throw new Error(`Could not read config from ${target.handle} (gateway timed out and CLI fallback unavailable).`);
         }
       }
@@ -1949,7 +1979,7 @@ async function inspectTarget(target, opts) {
     return {
       target,
       ok: true,
-      tier: hasPluginRpc ? "A" : "B",
+      tier: tierAState ? "A" : "B",
       mtime,
       rawConfig: safeConfig,
       normalizedAux: normalizeAuxiliary(safeConfig.auxiliary),
@@ -2106,70 +2136,18 @@ async function ensureRequiredPluginsOnTarget(route, required) {
     if (existing && (existing.status === "enabled" || existing.status === "active")) {
       continue;
     }
-    if (existing) {
-      let enabledOk = false;
-      try {
-        const res = await host.requestProfile(
-          routeArg,
-          "plugins.manage",
-          { action: "toggle", key: existing.key || existing.name, enable: true },
-          2e4,
-          { spawnPriority: "foreground" }
-        );
-        enabledOk = res?.ok !== false;
-      } catch {
-        enabledOk = false;
-      }
-      if (!enabledOk) {
-        const cliRes = await host.requestProfile(
-          routeArg,
-          "cli.exec",
-          { argv: ["-p", route.targetProfile, "plugins", "enable", "--no-allow-tool-override", req.name] },
-          2e4,
-          { spawnPriority: "foreground" }
-        );
-        if (cliRes?.blocked || cliRes?.code !== 0) {
-          throw new Error(`Could not enable plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`);
-        }
-      }
-      activated.push(req.name);
-    } else {
-      let installedOk = false;
-      try {
-        const installParams = {
-          action: "install",
-          enable: true,
-          ...req.catalogName ? { catalog_name: req.catalogName } : { identifier: req.repo || req.name }
-        };
-        if (req.sha && !req.catalogName) {
-          installParams.ref = req.sha;
-        }
-        const res = await host.requestProfile(
-          routeArg,
-          "plugins.manage",
-          installParams,
-          6e4,
-          { spawnPriority: "foreground" }
-        );
-        installedOk = res?.ok !== false;
-      } catch {
-        installedOk = false;
-      }
-      if (!installedOk) {
-        const ident = req.catalogName || req.repo || req.name;
-        const cliRes = await host.requestProfile(
-          routeArg,
-          "cli.exec",
-          { argv: ["-p", route.targetProfile, "plugins", "install", "--yes-deps", "--enable", ident] },
-          6e4,
-          { spawnPriority: "foreground" }
-        );
-        if (cliRes?.blocked || cliRes?.code !== 0) {
-          throw new Error(`Could not install plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`);
-        }
-      }
-      activated.push(req.name);
+    const action = existing ? "toggle" : "install";
+    const res = await host.requestProfile(
+      routeArg,
+      "plugins.manage",
+      existing ? { action, key: existing.key || existing.name, enable: true } : { action, enable: true, catalog_name: req.catalogName || req.name },
+      existing ? 2e4 : 6e4,
+      { spawnPriority: "foreground" }
+    );
+    if (res?.ok !== true || res.enabled === false || res.restart_required === true) {
+      throw new Error("Check " + req.name + " in Hermes Market, then refresh agents before applying.");
     }
+    activated.push(req.name);
   }
   return activated;
 }
@@ -2177,9 +2155,9 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
   if (!inspection.ok) {
     return inspection.preflightIssues;
   }
-  const issues = [];
+  const issues = [...inspection.preflightIssues];
   const { pack: effectivePack, effectiveScope } = computeTargetPackView(pack, decision);
-  const autoEnable = opts?.autoEnablePlugins !== false;
+  const autoEnable = opts?.autoEnablePlugins === true;
   const autoPluginNames = new Set(
     autoEnable ? detectRequiredPluginsForPack(effectivePack, effectiveScope, opts?.sourcePlugins ?? []).map((p) => p.name) : []
   );
@@ -2218,12 +2196,12 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
   }
   if (!autoEnable && effectiveScope.delegation && (effectivePack.delegation.backend === "model_map" || effectivePack.delegation.backend === "profile_routes") && !inspection.advancedDelegationActive) {
     issues.push({
-      severity: "warning",
+      severity: "error",
       code: "missing_advanced_delegation",
       plane: "delegation",
       canSkipPlane: "delegation",
       canKeepDefaultDelegation: true,
-      message: `advanced-delegation plugin is not active on ${inspection.target.handle}; core will fail closed on delegate_task unless backend stays "default".`
+      message: `Enable advanced-delegation on ${inspection.target.handle}, use default delegation or skip this section.`
     });
   }
   if (effectiveScope.delegation && effectivePack.delegation.backend === "profile_routes") {
@@ -2231,7 +2209,7 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
     for (const pr of profileRoutes) {
       if (allTargetsOnMachine.length > 0 && !allTargetsOnMachine.includes(pr.name)) {
         issues.push({
-          severity: "warning",
+          severity: "error",
           code: "missing_profile_route",
           plane: "delegation",
           canSkipPlane: "delegation",
@@ -2409,22 +2387,31 @@ async function deleteStoredPack(ctx, name) {
   } catch {
   }
 }
+var pendingSnapshotIndexWrite = Promise.resolve();
 async function saveClientSnapshot(ctx, snap) {
   const sanitized = {
     ...snap,
     sections: stripSecrets(snap.sections)
   };
   await writeJsonFile(ctx, `snapshots/${sanitized.snapshot_id}.json`, sanitized);
-  const index = await readJsonFile(ctx, SNAPSHOTS_INDEX_FILE, []);
-  const next = [sanitized, ...index.filter((s) => s.snapshot_id !== sanitized.snapshot_id)].slice(0, 100);
-  await writeJsonFile(ctx, SNAPSHOTS_INDEX_FILE, next);
+  const updateIndex = pendingSnapshotIndexWrite.then(async () => {
+    const index = await readJsonFile(ctx, SNAPSHOTS_INDEX_FILE, []);
+    const next = [sanitized, ...index.filter((s) => s.snapshot_id !== sanitized.snapshot_id)].slice(0, 100);
+    await writeJsonFile(ctx, SNAPSHOTS_INDEX_FILE, next);
+  });
+  pendingSnapshotIndexWrite = updateIndex.catch(() => {
+  });
+  await updateIndex;
 }
 async function listAllSnapshots(ctx, targets) {
   const localList = await readJsonFile(ctx, SNAPSHOTS_INDEX_FILE, []);
-  const byId = new Map(localList.map((s) => [s.snapshot_id, s]));
-  const reachable = targets.filter((t) => t.reachable).slice(0, 12);
-  await Promise.all(
-    reachable.map(async (target) => {
+  const key = (snap) => JSON.stringify([snap.connection_id, snap.profile, snap.snapshot_id]);
+  const byId = new Map(localList.map((s) => [key(s), s]));
+  const reachable = targets.filter((t) => t.reachable);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(3, reachable.length) }, async () => {
+    while (cursor < reachable.length) {
+      const target = reachable[cursor++];
       try {
         const res = await host.requestProfile(
           resolveRouteArg(target.route),
@@ -2433,19 +2420,14 @@ async function listAllSnapshots(ctx, targets) {
           8e3
         );
         for (const snap of res?.snapshots ?? []) {
-          if (!byId.has(snap.snapshot_id)) {
-            byId.set(snap.snapshot_id, {
-              ...snap,
-              connection_id: target.connectionId,
-              handle: target.handle,
-              tier: "A"
-            });
-          }
+          if (snap.profile !== target.targetProfile || !snap.snapshot_id) continue;
+          const routed = { ...snap, connection_id: target.connectionId, handle: target.handle, tier: "A" };
+          byId.set(key(routed), routed);
         }
       } catch {
       }
-    })
-  );
+    }
+  }));
   return [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 function loadTargetGroups(ctx) {
@@ -2606,15 +2588,195 @@ function buildTierBSectionCommands(pack, effectiveScope, rawBefore) {
   }
   return commands;
 }
-async function execCliSet(route, cmd) {
-  const serialized = typeof cmd.value === "string" ? cmd.value : JSON.stringify(cmd.value);
-  const argv = ["-p", route.targetProfile, "config", "set"];
-  if (cmd.force) argv.push("--force");
-  argv.push(cmd.key, serialized);
-  const res = await host.requestProfile(resolveRouteArg(route), "cli.exec", { argv }, 3e4);
-  if (res?.blocked || res?.code !== 0) {
-    const detail = res?.stderr || res?.error || res?.output || res?.stdout || `cli.exec failed (code=${String(res?.code)})`;
-    throw new Error(`cli.exec config set ${cmd.key} aborted: ${detail}`);
+var TIER_B_PLANES = ["auxiliary", "delegation", "moa", "model", "fallback_providers", "providers"];
+var TIER_B_FOREGROUND = { spawnPriority: "foreground" };
+var SAFE_CONFIG_SEGMENT = /^[A-Za-z0-9_-]+$/;
+function tierBRouteMatches(target) {
+  return target.route.connectionId === target.connectionId && target.route.targetProfile === target.targetProfile;
+}
+function settingsMatch(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => settingsMatch(v, b[i]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(
+      (k) => Object.hasOwn(b, k) && settingsMatch(a[k], b[k])
+    );
+  }
+  return false;
+}
+function protectedConfigKey(key) {
+  const leaf = key.toLowerCase().replaceAll("-", "_");
+  return PRESERVED_SECRET_FIELDS.has(leaf) || /^(?:key|apikey|passwd|authorization|bearer|jwt|headers|key_env|api_key_env)$/.test(leaf) || /_(?:key|token|secret|password)$/.test(leaf);
+}
+function hasProtectedConfig(value) {
+  if (Array.isArray(value)) return value.some(hasProtectedConfig);
+  if (isPlainObject(value)) {
+    return Object.entries(value).some(([key, child]) => protectedConfigKey(key) || hasProtectedConfig(child));
+  }
+  return typeof value === "string" && /\*{3}|\[redacted|⟨redacted|\$\{|^[^\s]{4}\.\.\.[^\s]{4}$|:\/\/[^/\s]+@|[?&](?:[^=&]*key|[^=&]*token|[^=&]*secret|password)=/i.test(value);
+}
+function validTierBPath(key) {
+  const [plane, ...parts] = key.split(".");
+  return TIER_B_PLANES.includes(plane) && parts.every((part) => SAFE_CONFIG_SEGMENT.test(part) && !protectedConfigKey(part) && !["__proto__", "constructor", "prototype"].includes(part));
+}
+function planTierBChanges(key, before, after) {
+  if (settingsMatch(before, after)) return [];
+  const leaf = key.split(".").at(-1) ?? "";
+  if (protectedConfigKey(leaf) && (before === "" || before == null) && (after === "" || after == null)) return [];
+  if (validTierBPath(key) && !hasProtectedConfig(before) && !hasProtectedConfig(after)) {
+    return [{ key, before, after }];
+  }
+  if (validTierBPath(key) && isPlainObject(before) && isPlainObject(after) && settingsMatch(before.provider, after.provider) && settingsMatch(before.base_url, after.base_url)) {
+    const keys = /* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(after)]);
+    if ([...keys].every((part) => SAFE_CONFIG_SEGMENT.test(part))) {
+      return [...keys].flatMap((part) => planTierBChanges(`${key}.${part}`, before[part], after[part]));
+    }
+  }
+  throw new Error(`Tier B cannot safely change ${key} because it contains credentials or redacted values.`);
+}
+function tierBValueAt(config, key) {
+  let value = config;
+  for (const part of key.split(".")) {
+    if (!isPlainObject(value) || !Object.hasOwn(value, part)) return void 0;
+    value = value[part];
+  }
+  return value;
+}
+function tierBAddressIsUnambiguous(config, key) {
+  let value = config;
+  for (const part of key.split(".")) {
+    if (!isPlainObject(value) || Object.keys(value).some((k) => k.startsWith(`${part}.`))) return false;
+    value = Object.hasOwn(value, part) ? value[part] : void 0;
+  }
+  return true;
+}
+async function readTierBRevision(target) {
+  const res = await host.requestProfile(
+    resolveRouteArg(target.route),
+    "config.get",
+    { key: "mtime", profile: target.targetProfile },
+    15e3,
+    TIER_B_FOREGROUND
+  );
+  if (typeof res?.mtime !== "number" || !Number.isFinite(res.mtime) || res.mtime < 0) {
+    throw new Error("Target config revision could not be read.");
+  }
+  return res.mtime;
+}
+async function readTierBState(target, checkProjection = false) {
+  const mtime = await readTierBRevision(target);
+  const route = resolveRouteArg(target.route);
+  const res = await host.requestProfile(
+    route,
+    "config.get",
+    { key: "full", profile: target.targetProfile },
+    25e3,
+    TIER_B_FOREGROUND
+  );
+  const config = res?.config;
+  if (!isPlainObject(config)) throw new Error("Target config could not be read.");
+  if (checkProjection && !TIER_B_PLANES.some((plane) => Object.hasOwn(config, plane))) {
+    const legacy = await host.requestProfile(
+      route,
+      "config.get",
+      { key: "provider", profile: target.targetProfile },
+      15e3,
+      TIER_B_FOREGROUND
+    ).catch(() => null);
+    if (typeof legacy?.provider !== "string") throw new Error("Tier B requires a complete target config read.");
+  }
+  if (await readTierBRevision(target) !== mtime) throw new Error("Target config changed during readback. Refresh and retry.");
+  return { config, mtime };
+}
+function tierBCliArgs(route, key, value) {
+  if (!validTierBPath(key) || hasProtectedConfig(value)) throw new Error(`Unsafe Tier-B config path ${key}.`);
+  const prefix = ["-p", route.targetProfile, "config"];
+  if (value === void 0) return [...prefix, "unset", key];
+  const serialized = typeof value === "string" ? value : JSON.stringify(value);
+  return [...prefix, "set", "--force", ...serialized.startsWith("-") ? ["--"] : [], key, serialized];
+}
+async function applyTierBChanges(target, changes, state, direction) {
+  const commands = changes.map((change) => {
+    const before = direction === "push" ? change.before : change.after;
+    const after = direction === "push" ? change.after : change.before;
+    return { key: change.key, before, after, argv: tierBCliArgs(target.route, change.key, after) };
+  });
+  for (const command of commands) {
+    const plane = command.key.split(".")[0];
+    const fresh = await readTierBState(target, true);
+    if (fresh.mtime !== state.mtime || !settingsMatch(fresh.config[plane], state.config[plane])) {
+      throw new Error(`Target config changed before writing ${command.key}.`);
+    }
+    state = fresh;
+    const current = tierBValueAt(state.config, command.key);
+    if (settingsMatch(current, command.after)) continue;
+    if (!settingsMatch(current, command.before) || !tierBAddressIsUnambiguous(state.config, command.key)) {
+      throw new Error(`Target config changed before writing ${command.key}.`);
+    }
+    let result;
+    try {
+      result = await host.requestProfile(
+        resolveRouteArg(target.route),
+        "cli.exec",
+        { argv: command.argv, timeout: 25 },
+        3e4,
+        TIER_B_FOREGROUND
+      );
+    } catch {
+      throw new Error(`Tier-B CLI write for ${command.key} did not return a result.`);
+    }
+    if (result?.blocked || result?.code !== 0) throw new Error(`Tier-B CLI refused the write for ${command.key}.`);
+    state = await readTierBState(target, true);
+    if (!settingsMatch(tierBValueAt(state.config, command.key), command.after)) {
+      throw new Error(`Readback verification failed for ${command.key}.`);
+    }
+  }
+  if (commands.some((c) => !settingsMatch(tierBValueAt(state.config, c.key), c.after))) {
+    throw new Error(`Config changed before ${direction} verification.`);
+  }
+  return state;
+}
+async function previewTargetChanges(inspection, pack, decision) {
+  const { pack: proposed, effectiveScope } = computeTargetPackView(pack, decision);
+  if (!Object.values(effectiveScope).some(Boolean)) return [];
+  if (inspection.tier === "B") {
+    const diff = buildStructuralDiff(inspection.rawConfig, proposed, effectiveScope);
+    return [...diff.changed, ...diff.added, ...diff.removed];
+  }
+  const target = inspection.target;
+  const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
+  try {
+    const result = await host.requestProfile(resolveRouteArg(target.route), "plugin.fleet-model-matrix.preview_pack", {
+      profile: target.targetProfile,
+      pack: proposed,
+      scope: effectiveScope,
+      merge_mode: proposed.merge_mode
+    }, 15e3, { spawnPriority: "foreground" });
+    if (!result?.ok || !result.diff) {
+      throw new Error(result?.detail || result?.managed_error || result?.issues?.[0]?.message || "Could not preview changes. Refresh the agent and try again.");
+    }
+    if (!Number.isFinite(result.mtime) || result.mtime !== inspection.mtime) {
+      throw new Error("Settings changed since the last scan. Refresh agents before applying.");
+    }
+    const rows = [];
+    for (const kind of ["changed", "added", "removed"]) {
+      for (const row of result.diff[kind]) {
+        rows.push({
+          plane: row.section,
+          path: row.path,
+          kind,
+          before: stripSecrets(row.before),
+          after: stripSecrets(row.after)
+        });
+      }
+    }
+    if (rows.length !== result.diff.total_changes) throw new Error("Incomplete change preview. Refresh agents.");
+    return rows;
+  } finally {
+    release();
   }
 }
 async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
@@ -2626,6 +2788,16 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
     return { targetKey: target.key, handle: target.handle, status: "error", message: inspection.error || "Target offline" };
   }
   const { pack: targetPack, effectiveScope } = computeTargetPackView(pack, decision);
+  const blocker = evaluateTargetPreflight(
+    inspection,
+    pack,
+    inspection.availableProfilesOnMachine,
+    decision,
+    opts
+  ).find((issue) => issue.severity === "error");
+  if (blocker) {
+    return { targetKey: target.key, handle: target.handle, status: "error", message: blocker.message };
+  }
   const enabledPlanes = Object.keys(effectiveScope).filter((p) => effectiveScope[p]);
   if (enabledPlanes.length === 0) {
     return { targetKey: target.key, handle: target.handle, status: "skipped", message: "All planes skipped for this target" };
@@ -2634,7 +2806,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
   const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
   try {
     let enabledPlugins = [];
-    if (opts?.autoEnablePlugins !== false) {
+    if (opts?.autoEnablePlugins === true) {
       const requiredPlugins = detectRequiredPluginsForPack(
         targetPack,
         effectiveScope,
@@ -2653,17 +2825,24 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           { profile: target.targetProfile },
           1e4,
           { spawnPriority: "foreground" }
-        ).catch(() => null);
-        if (typeof refreshed?.mtime === "number") expectedMtime = refreshed.mtime;
+        );
+        if (refreshed?.ok !== true || refreshed.profile !== target.targetProfile || typeof refreshed.mtime !== "number" || !Number.isFinite(refreshed.mtime) || refreshed.managed || enabledPlanes.some(
+          (plane) => !Object.hasOwn(refreshed, plane) || !settingsMatch(stripSecrets(refreshed[plane]), inspection.rawConfig[plane]) || Array.isArray(refreshed.locked_sections) && refreshed.locked_sections.includes(plane)
+        )) {
+          return {
+            targetKey: target.key,
+            handle: target.handle,
+            status: "conflict",
+            tier: "A",
+            message: "Could not confirm the reviewed settings after plugin activation. Refresh agents."
+          };
+        }
+        if (enabledPlugins.includes("advanced-delegation") && refreshed.advanced_delegation_active !== true) {
+          throw new Error("Advanced delegation is not active yet. Reload the agent and try again.");
+        }
+        expectedMtime = refreshed.mtime;
       } else {
-        const refreshed = await host.requestProfile(
-          routeArg,
-          "config.get",
-          { key: "mtime" },
-          1e4,
-          { spawnPriority: "foreground" }
-        ).catch(() => null);
-        if (typeof refreshed?.mtime === "number") expectedMtime = refreshed.mtime;
+        expectedMtime = (await readTierBState(target, true)).mtime;
       }
     }
     const syncedMsg = enabledPlugins.length > 0 ? `Synced (enabled ${enabledPlugins.join(", ")})` : "Synced";
@@ -2684,7 +2863,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           45e3,
           { spawnPriority: "foreground" }
         );
-        if (res?.ok) {
+        if (res?.ok && res.verified === true) {
           return {
             targetKey: target.key,
             handle: target.handle,
@@ -2712,77 +2891,45 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           handle: target.handle,
           status: "error",
           tier: "A",
-          message: res?.detail || "Tier-A apply_pack rejected"
+          message: res?.detail || "The agent did not verify the write. Refresh and compare before retrying."
         };
       } catch (err) {
-        if (!isMethodNotFoundError(err)) {
-          return {
-            targetKey: target.key,
-            handle: target.handle,
-            status: isManagedLockError(err) ? "error" : "error",
-            tier: "A",
-            message: err instanceof Error ? err.message : String(err)
-          };
-        }
-      }
-    }
-    let liveRawForKeyPreservation = inspection.rawConfig;
-    let liveMtime = expectedMtime;
-    if (target.connectionId !== "local" || target.targetProfile === "default") {
-      const mtimeCheck = await host.requestProfile(
-        routeArg,
-        "config.get",
-        { key: "mtime" },
-        15e3,
-        { spawnPriority: "foreground" }
-      ).catch(() => null);
-      liveMtime = typeof mtimeCheck?.mtime === "number" ? mtimeCheck.mtime : expectedMtime;
-      if (expectedMtime > 0 && Math.abs(liveMtime - expectedMtime) > 1e-6) {
         return {
           targetKey: target.key,
           handle: target.handle,
-          status: "conflict",
-          tier: "B",
-          message: "Target config.yaml changed since preview; please retry."
+          status: "error",
+          tier: "A",
+          message: err instanceof Error ? err.message : String(err)
         };
       }
     }
-    try {
-      const liveFull = await host.requestProfile(
-        routeArg,
-        "config.get",
-        { key: "full" },
-        15e3,
-        { spawnPriority: "foreground" }
-      );
-      if (isPlainObject(liveFull?.config)) {
-        liveRawForKeyPreservation = liveFull.config;
-        if (target.connectionId === "local" && target.targetProfile !== "default") {
-          const drifted = enabledPlanes.some(
-            (plane) => JSON.stringify(stripSecrets(liveFull.config?.[plane] ?? null)) !== JSON.stringify(stripSecrets(inspection.rawConfig?.[plane] ?? null))
-          );
-          if (drifted) {
-            return {
-              targetKey: target.key,
-              handle: target.handle,
-              status: "conflict",
-              tier: "B",
-              message: "Target config.yaml changed since preview; please retry."
-            };
-          }
-        }
-      }
-    } catch {
+    if (!tierBRouteMatches(target)) throw new Error("Tier-B route does not match the selected target.");
+    const live = await readTierBState(target, true);
+    const drifted = enabledPlanes.some((plane) => !settingsMatch(
+      stripSecrets(live.config[plane]),
+      stripSecrets(inspection.rawConfig[plane])
+    ));
+    if (live.mtime !== expectedMtime || drifted) {
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: "conflict",
+        tier: "B",
+        message: "Target config changed since preview. Refresh and retry."
+      };
+    }
+    const commands = buildTierBSectionCommands(targetPack, effectiveScope, live.config);
+    const changes = commands.flatMap(({ key, value }) => planTierBChanges(key, live.config[key], value));
+    if (changes.length === 0) {
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: "skipped",
+        tier: "B",
+        message: "Target already matches the selected settings."
+      };
     }
     const snapshotId = `snap_${(/* @__PURE__ */ new Date()).toISOString().replace(/[-:.]/g, "").slice(0, 15)}_${randomUuid().slice(0, 6)}`;
-    const sectionsBefore = {};
-    const hadKeys = [];
-    for (const plane of enabledPlanes) {
-      if (plane in inspection.rawConfig) {
-        hadKeys.push(plane);
-        sectionsBefore[plane] = stripSecrets(inspection.rawConfig[plane]);
-      }
-    }
     const snap = {
       version: 1,
       snapshot_id: snapshotId,
@@ -2793,41 +2940,31 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
       label: `Pre-push: ${targetPack.title || targetPack.name}`,
       pack_name: targetPack.name,
       tier: "B",
-      mtime_before: liveMtime,
-      sections: sectionsBefore,
-      had_keys: hadKeys
+      mtime_before: live.mtime,
+      sections: {},
+      had_keys: [...new Set(changes.map((change) => change.key.split(".")[0]))],
+      tier_b_changes: changes
     };
     await saveClientSnapshot(ctx, snap);
-    const commands = buildTierBSectionCommands(targetPack, effectiveScope, liveRawForKeyPreservation);
-    for (const cmd of commands) {
-      await execCliSet(target.route, cmd);
-    }
-    const [afterFull, afterMtime] = await Promise.all([
-      host.requestProfile(
-        routeArg,
-        "config.get",
-        { key: "full" },
-        3e4,
-        { spawnPriority: "foreground" }
-      ),
-      host.requestProfile(
-        routeArg,
-        "config.get",
-        { key: "mtime" },
-        15e3,
-        { spawnPriority: "foreground" }
-      )
-    ]);
-    let afterCfg = isPlainObject(afterFull?.config) ? afterFull.config : {};
-    if (!("auxiliary" in afterCfg) && !("delegation" in afterCfg) && !("moa" in afterCfg)) {
-      const cliAfter = await fetchCliJsonConfig(target.route);
-      if (cliAfter) afterCfg = { ...afterCfg, ...cliAfter };
-    }
-    const remainingDiff = buildStructuralDiff(afterCfg, targetPack, effectiveScope);
-    const newMtime = typeof afterMtime?.mtime === "number" ? afterMtime.mtime : liveMtime;
-    snap.mtime_after = newMtime;
-    await saveClientSnapshot(ctx, snap);
-    if (remainingDiff.total_changes > 0) {
+    try {
+      const after = await applyTierBChanges(target, changes, live, "push");
+      const remainingDiff = buildStructuralDiff(after.config, targetPack, effectiveScope);
+      if (remainingDiff.total_changes > 0) {
+        throw new Error(`Readback verification found ${remainingDiff.total_changes} remaining difference(s).`);
+      }
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: "verified",
+        tier: "B",
+        verified: true,
+        snapshotId,
+        newMtime: after.mtime,
+        verifiedChanges: 0,
+        enabledPlugins,
+        message: syncedMsg
+      };
+    } catch (err) {
       return {
         targetKey: target.key,
         handle: target.handle,
@@ -2835,23 +2972,9 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
         tier: "B",
         verified: false,
         snapshotId,
-        newMtime,
-        verifiedChanges: remainingDiff.total_changes,
-        message: `Readback verification failed: ${remainingDiff.total_changes} residual difference(s) remain.`
+        message: `${err instanceof Error ? err.message : "Tier-B push failed."} Some changes may have been written. Snapshot ${snapshotId} is available for rollback.`
       };
     }
-    return {
-      targetKey: target.key,
-      handle: target.handle,
-      status: "verified",
-      tier: "B",
-      verified: true,
-      snapshotId,
-      newMtime,
-      verifiedChanges: 0,
-      enabledPlugins,
-      message: syncedMsg
-    };
   } catch (err) {
     return {
       targetKey: target.key,
@@ -2886,7 +3009,19 @@ async function pushPackToFleet(ctx, inspections, pack, decisions, onProgress, op
           cursor += 1;
           const insp = connTargets[idx];
           onProgress({ targetKey: insp.target.key, handle: insp.target.handle, status: "running", tier: insp.tier });
-          const outcome = await pushPackToTarget(ctx, insp, pack, decisions[insp.target.key], opts);
+          const availableProfilesOnMachine = inspections.filter((other) => other.target.connectionId === insp.target.connectionId).map((other) => other.target.targetProfile);
+          const outcome = await pushPackToTarget(
+            ctx,
+            { ...insp, availableProfilesOnMachine },
+            pack,
+            decisions[insp.target.key],
+            opts
+          ).catch((err) => ({
+            targetKey: insp.target.key,
+            handle: insp.target.handle,
+            status: "error",
+            message: err instanceof Error ? err.message : String(err)
+          }));
           results.push(outcome);
           onProgress(outcome);
         }
@@ -2897,56 +3032,57 @@ async function pushPackToFleet(ctx, inspections, pack, decisions, onProgress, op
   return results;
 }
 async function rollbackSnapshot(snapshot, targets) {
-  const target = targets.find(
-    (t) => (snapshot.connection_id ? t.connectionId === snapshot.connection_id : true) && t.targetProfile === snapshot.profile
-  ) ?? targets[0];
-  if (!target) {
-    return { ok: false, message: `Target profile "${snapshot.profile}" not found in connected fleet.` };
+  if (!snapshot.connection_id) {
+    return { ok: false, message: "This snapshot does not identify its original connection." };
   }
-  const routeArg = resolveRouteArg(target.route);
-  const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
+  const matches = targets.filter(
+    (t) => t.connectionId === snapshot.connection_id && t.targetProfile === snapshot.profile
+  );
+  if (matches.length !== 1) {
+    const problem = matches.length === 0 ? "is absent" : "has multiple matching routes";
+    return { ok: false, message: `The original target for profile "${snapshot.profile}" ${problem}.` };
+  }
+  const target = matches[0];
+  if (!target.reachable || !tierBRouteMatches(target)) {
+    return { ok: false, message: "The original snapshot target is unavailable." };
+  }
+  let release = () => {
+  };
+  let restoreStarted = false;
   try {
+    release = await retainRouteSocket(target.route, TIER_B_FOREGROUND);
     if (snapshot.tier === "A") {
-      try {
-        const res = await host.requestProfile(
-          routeArg,
-          "plugin.fleet-model-matrix.rollback_snapshot",
-          { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
-          3e4,
-          { spawnPriority: "foreground" }
-        );
-        if (res?.ok) {
-          return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id}.` };
-        }
-        return { ok: false, message: res?.detail || "Rollback rejected by target backend." };
-      } catch (err) {
-        if (!isMethodNotFoundError(err)) {
-          return { ok: false, message: err instanceof Error ? err.message : String(err) };
-        }
+      const res = await host.requestProfile(
+        resolveRouteArg(target.route),
+        "plugin.fleet-model-matrix.rollback_snapshot",
+        { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
+        3e4,
+        TIER_B_FOREGROUND
+      );
+      if (res?.ok === true && res.verified === true) {
+        return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id}.` };
+      }
+      return { ok: false, message: res?.detail || "Target backend did not verify the rollback." };
+    }
+    const changes = snapshot.tier_b_changes;
+    if (!Array.isArray(changes) || changes.length === 0 || changes.some(
+      (change) => !change || typeof change.key !== "string" || !validTierBPath(change.key) || hasProtectedConfig(change.before) || hasProtectedConfig(change.after) || settingsMatch(change.before, change.after)
+    )) {
+      return { ok: false, message: "This Tier-B snapshot lacks safe before-and-after values for rollback." };
+    }
+    const state = await readTierBState(target, true);
+    for (const change of changes) {
+      const current = tierBValueAt(state.config, change.key);
+      if (!settingsMatch(current, change.before) && !settingsMatch(current, change.after)) {
+        return { ok: false, message: `Cannot restore ${change.key} because it changed after the snapshot.` };
       }
     }
-    for (const sec of snapshot.had_keys) {
-      if (sec in snapshot.sections) {
-        const val = snapshot.sections[sec];
-        if (sec === "auxiliary" && isPlainObject(val)) {
-          for (const [k, v] of Object.entries(val)) {
-            if (isPlainObject(v)) {
-              for (const [leaf, lv] of Object.entries(v)) {
-                if (!PRESERVED_SECRET_FIELDS.has(leaf.toLowerCase())) {
-                  await execCliSet(target.route, { key: `auxiliary.${k}.${leaf}`, value: lv });
-                }
-              }
-            } else {
-              await execCliSet(target.route, { key: `auxiliary.${k}`, value: v });
-            }
-          }
-        } else {
-          await execCliSet(target.route, { key: sec, value: val, force: true });
-        }
-      }
-    }
-    await host.requestProfile(routeArg, "config.get", { key: "full" }, 3e4, { spawnPriority: "foreground" });
-    return { ok: true, message: `Restored ${target.handle} via Tier-B snapshot ${snapshot.snapshot_id}.` };
+    restoreStarted = true;
+    await applyTierBChanges(target, [...changes].reverse(), state, "rollback");
+    return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id} and verified the settings.` };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Rollback failed.";
+    return { ok: false, message: restoreStarted ? `${message} Some changes may have been restored.` : message };
   } finally {
     release();
   }
@@ -3065,13 +3201,14 @@ function ModelSlotPicker({
     };
     return ctrl;
   }, [allowSpeed, isAuto, model, normEffort, onChange, provider, serviceTier]);
-  return /* @__PURE__ */ jsxs("div", { className: "flex min-w-0 max-w-full flex-wrap items-center gap-1.5", children: [
+  return /* @__PURE__ */ jsxs("div", { className: "fmm-picker-row flex min-w-0 max-w-full items-center gap-1.5", children: [
     /* @__PURE__ */ jsxs(DropdownMenu, { onOpenChange: setOpen, open, children: [
       /* @__PURE__ */ jsx(DropdownMenuTrigger, { asChild: true, children: /* @__PURE__ */ jsxs(
         "button",
         {
           "aria-label": label || "Select model",
           className: "fmm-slot-trigger",
+          title: isAuto ? void 0 : `${provider} / ${model}`,
           "data-auto": isAuto ? "true" : "false",
           disabled,
           type: "button",
@@ -3981,9 +4118,9 @@ function DelegationEditor({
                     onValueChange: (v) => updateRoute(idx, { service_tier: v === "none" ? "" : v }),
                     value: opt.service_tier || "none",
                     children: [
-                      /* @__PURE__ */ jsx3(SelectTrigger2, { className: "w-24", size: "sm", children: /* @__PURE__ */ jsx3(SelectValue2, { placeholder: "Tier" }) }),
+                      /* @__PURE__ */ jsx3(SelectTrigger2, { className: "fmm-tier-select", size: "sm", children: /* @__PURE__ */ jsx3(SelectValue2, { placeholder: "Tier" }) }),
                       /* @__PURE__ */ jsxs3(SelectContent2, { children: [
-                        /* @__PURE__ */ jsx3(SelectItem2, { value: "none", children: "Auto tier" }),
+                        /* @__PURE__ */ jsx3(SelectItem2, { value: "none", children: "Auto" }),
                         /* @__PURE__ */ jsx3(SelectItem2, { value: "normal", children: "normal" }),
                         /* @__PURE__ */ jsx3(SelectItem2, { value: "fast", children: "fast" }),
                         /* @__PURE__ */ jsx3(SelectItem2, { value: "ultrafast", children: "ultrafast" })
@@ -5000,6 +5137,37 @@ function defaultDecision(selected) {
     providerRemap: {}
   };
 }
+function renderValue(value) {
+  if (value === void 0 || value === null || value === "") return "Unset";
+  if (typeof value !== "object") return String(value);
+  return JSON.stringify(value, null, 2);
+}
+function ChangeList({ preview, fallback }) {
+  if (!preview) return /* @__PURE__ */ jsx6("div", { className: "fmm-preview-note", children: "Comparing settings\u2026" });
+  if (preview.error) return /* @__PURE__ */ jsx6("div", { role: "alert", className: "fmm-banner-danger", children: preview.error });
+  if (!preview.changes.length) return /* @__PURE__ */ jsx6("div", { className: "fmm-preview-note", children: "No changes" });
+  return /* @__PURE__ */ jsxs6("details", { className: "fmm-change-list", children: [
+    /* @__PURE__ */ jsxs6("summary", { children: [
+      preview.changes.length,
+      " ",
+      preview.changes.length === 1 ? "change" : "changes",
+      fallback ? " \xB7 Estimated from CLI settings" : " \xB7 Compare settings"
+    ] }),
+    /* @__PURE__ */ jsxs6("div", { className: "fmm-comparison fmm-comparison-header", children: [
+      /* @__PURE__ */ jsx6("span", { children: "Setting" }),
+      /* @__PURE__ */ jsx6("span", { children: "Current" }),
+      /* @__PURE__ */ jsx6("span", { children: "Proposed" })
+    ] }),
+    preview.changes.map((item, i) => /* @__PURE__ */ jsxs6("div", { className: "fmm-comparison", children: [
+      /* @__PURE__ */ jsxs6("div", { children: [
+        /* @__PURE__ */ jsx6("strong", { children: item.path }),
+        /* @__PURE__ */ jsx6("small", { children: item.kind })
+      ] }),
+      /* @__PURE__ */ jsx6("pre", { "aria-label": "Current", children: renderValue(item.before) }),
+      /* @__PURE__ */ jsx6("pre", { "aria-label": "Proposed", children: renderValue(item.after) })
+    ] }, item.path + i))
+  ] });
+}
 function PushDrawer({
   ctx,
   open,
@@ -5012,14 +5180,13 @@ function PushDrawer({
   sourceFallbacks,
   sourcePlugins,
   simpleMode,
-  dirty,
   onRefreshFleet,
   onInspectionsUpdated,
   onPushCompleted
 }) {
   const t = usePluginI18n("fleet-model-matrix");
   const [decisions, setDecisions] = useState6({});
-  const [autoEnablePlugins, setAutoEnablePlugins] = useState6(true);
+  const [autoEnablePlugins, setAutoEnablePlugins] = useState6(false);
   const [copyMainModel, setCopyMainModel] = useState6(false);
   const [copyFallbacks, setCopyFallbacks] = useState6(false);
   const [groups, setGroups] = useState6(() => loadTargetGroups(ctx));
@@ -5050,22 +5217,25 @@ function PushDrawer({
     }
     return next;
   }, [simpleMode, copyMainModel, copyFallbacks, pack, sourceMainModel, sourceFallbacks]);
-  const effectiveAutoEnable = simpleMode ? true : autoEnablePlugins;
+  const effectiveAutoEnable = autoEnablePlugins;
   const requiredPlugins = useMemo3(
     () => detectRequiredPluginsForPack(effectivePushPack, effectivePushPack.scope, sourcePlugins),
     [effectivePushPack, sourcePlugins]
   );
   useEffect(() => {
-    if (!open) return;
-    const okCount = inspections.filter((i) => i.ok).length;
-    const next = {};
-    for (const insp of inspections) {
-      const preselected = insp.ok && (dirty || !sourceAgentKey || okCount <= 1 || insp.target.key !== sourceAgentKey);
-      next[insp.target.key] = defaultDecision(preselected);
+    if (open) {
+      setAutoEnablePlugins(false);
+      setDecisions({});
+      setOutcomes({});
     }
-    setDecisions(next);
-    setOutcomes({});
-  }, [open, inspections, sourceAgentKey, dirty]);
+  }, [open]);
+  useEffect(() => {
+    if (!open || loadingFleet || running) return;
+    setDecisions((prev) => {
+      const keep = new Set(inspections.filter((i) => i.ok).map((i) => i.target.key));
+      return Object.keys(prev).some((k) => !keep.has(k)) ? Object.fromEntries(Object.entries(prev).filter(([key]) => keep.has(key))) : prev;
+    });
+  }, [open, loadingFleet, running, inspections]);
   const groupedByMachine = useMemo3(() => {
     const map = /* @__PURE__ */ new Map();
     for (const insp of inspections) {
@@ -5106,7 +5276,49 @@ function PushDrawer({
     }
     return map;
   }, [decisions, inspections, effectivePushPack, profilesByMachine, effectiveAutoEnable, sourcePlugins]);
-  const selectedCount = Object.values(decisions).filter((d) => d.selected).length;
+  const selection = useMemo3(
+    () => inspections.filter((i) => i.ok && decisions[i.target.key]?.selected),
+    [inspections, decisions]
+  );
+  const selectedCount = selection.length;
+  const blocked = selection.some((i) => preflightMap.get(i.target.key)?.some((v) => v.severity === "error"));
+  const request = useMemo3(
+    () => ({ selection, pack: effectivePushPack, decisions }),
+    [selection, effectivePushPack, decisions]
+  );
+  const [comparison, setComparison] = useState6();
+  const previews = comparison?.request === request ? comparison.byKey : {};
+  useEffect(() => {
+    if (!open || !request.selection.length || loadingFleet || running || blocked) return;
+    let cancelled = false;
+    let cursor = 0;
+    const compare = async () => {
+      while (!cancelled && cursor < request.selection.length) {
+        const inspection = request.selection[cursor++];
+        const key = inspection.target.key;
+        let preview;
+        try {
+          preview = { changes: await previewTargetChanges(inspection, request.pack, request.decisions[key]) };
+        } catch (error) {
+          preview = { changes: [], error: error instanceof Error ? error.message : "Could not compare settings." };
+        }
+        if (!cancelled) setComparison((prev) => ({
+          request,
+          byKey: { ...prev?.request === request ? prev.byKey : {}, [key]: preview }
+        }));
+      }
+    };
+    for (let i = 0; i < Math.min(3, request.selection.length); i++) void compare();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, request, loadingFleet, running, blocked]);
+  const ready = !loadingFleet && !blocked && selection.every((i) => {
+    const preview = previews[i.target.key];
+    return preview && !preview.error;
+  });
+  const changed = selection.filter((i) => previews[i.target.key]?.changes.length);
+  const canApply = !running && ready && changed.length > 0;
   const toggleTarget = (key, checked) => {
     setDecisions((prev) => ({
       ...prev,
@@ -5161,6 +5373,8 @@ function PushDrawer({
     });
   };
   const executePush = async () => {
+    if (!canApply) return;
+    const toApply = Object.fromEntries(changed.map((i) => [i.target.key, decisions[i.target.key]]));
     setRunning(true);
     setOutcomes({});
     try {
@@ -5168,7 +5382,7 @@ function PushDrawer({
         ctx,
         inspections,
         effectivePushPack,
-        decisions,
+        toApply,
         (outcome) => {
           setOutcomes((prev) => ({ ...prev, [outcome.targetKey]: outcome }));
         },
@@ -5184,13 +5398,16 @@ function PushDrawer({
         );
         onInspectionsUpdated(fresh);
       }
+      setDecisions({});
       onPushCompleted();
     } finally {
       setRunning(false);
     }
   };
   const outcomeList = Object.values(outcomes);
-  return /* @__PURE__ */ jsx6(Dialog4, { onOpenChange, open, children: /* @__PURE__ */ jsxs6(DialogContent4, { className: "fmm-dialog-wide", children: [
+  return /* @__PURE__ */ jsx6(Dialog4, { onOpenChange: (next) => {
+    if (!running) onOpenChange(next);
+  }, open, children: /* @__PURE__ */ jsxs6(DialogContent4, { className: "fmm-dialog-wide", children: [
     /* @__PURE__ */ jsxs6(DialogHeader4, { children: [
       /* @__PURE__ */ jsx6(DialogTitle4, { children: t("push.title") }),
       /* @__PURE__ */ jsxs6(DialogDescription4, { children: [
@@ -5200,20 +5417,13 @@ function PushDrawer({
       ] })
     ] }),
     /* @__PURE__ */ jsxs6(ScrollArea, { className: "fmm-push-scroll", children: [
-      requiredPlugins.length > 0 ? simpleMode ? /* @__PURE__ */ jsxs6("div", { className: "fmm-banner-info mb-4", children: [
-        /* @__PURE__ */ jsx6(Codicon6, { name: "info", size: "0.9rem" }),
-        /* @__PURE__ */ jsxs6("span", { children: [
-          "Required plugins (",
-          requiredPlugins.map((p) => p.name).join(", "),
-          ") will be installed and enabled automatically on selected agents."
-        ] })
-      ] }) : /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
+      requiredPlugins.length > 0 ? /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group mb-4", children: /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx6("div", { className: "w-full", children: /* @__PURE__ */ jsx6(
         ToggleRow4,
         {
           checked: autoEnablePlugins,
-          description: `Ensures ${requiredPlugins.map((p) => p.name).join(", ")} are installed and enabled on selected agents before applying settings.`,
+          description: `Allow Hermes to install or enable ${requiredPlugins.map((p) => p.name).join(", ")} on selected agents. Restoring model settings will leave plugins installed.`,
           disabled: running,
-          label: "Auto-install & enable required plugins on destination agents",
+          label: "Install and enable required plugins for this push",
           onChange: setAutoEnablePlugins
         }
       ) }) }) }) : null,
@@ -5241,10 +5451,10 @@ function PushDrawer({
       ] }) : null,
       /* @__PURE__ */ jsxs6("div", { className: "fmm-toolbar-strip", children: [
         /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-1.5", children: [
-          sourceAgentKey ? /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("others"), size: "xs", type: "button", variant: "outline", children: "All Other Agents" }) : null,
-          /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("all"), size: "xs", type: "button", variant: "outline", children: "All Agents" }),
+          sourceAgentKey ? /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("others"), size: "xs", type: "button", variant: "outline", children: "All other agents" }) : null,
+          /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("all"), size: "xs", type: "button", variant: "outline", children: "All agents" }),
           /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => selectPreset("none"), size: "xs", type: "button", variant: "ghost", children: "Clear" }),
-          groups.length > 0 ? /* @__PURE__ */ jsxs6(Select5, { onValueChange: applyGroup, children: [
+          groups.length > 0 ? /* @__PURE__ */ jsxs6(Select5, { disabled: running, onValueChange: applyGroup, children: [
             /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-44", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Saved group\u2026" }) }),
             /* @__PURE__ */ jsx6(SelectContent5, { children: groups.map((g) => /* @__PURE__ */ jsxs6(SelectItem5, { value: g.id, children: [
               g.name,
@@ -5277,7 +5487,7 @@ function PushDrawer({
           ] }),
           /* @__PURE__ */ jsxs6(Button6, { disabled: running, onClick: onRefreshFleet, size: "xs", type: "button", variant: "ghost", children: [
             /* @__PURE__ */ jsx6(Codicon6, { name: "refresh", size: "0.8rem" }),
-            /* @__PURE__ */ jsx6("span", { children: "Refresh Agents" })
+            /* @__PURE__ */ jsx6("span", { children: "Refresh agents" })
           ] })
         ] }),
         loadingFleet && inspections.length === 0 ? /* @__PURE__ */ jsx6("div", { className: "py-6", children: /* @__PURE__ */ jsx6(Loader, { label: "Scanning destination agents\u2026" }) }) : null,
@@ -5310,9 +5520,7 @@ function PushDrawer({
             /* @__PURE__ */ jsx6("div", { className: "fmm-flat-group", children: machine.items.map((insp) => {
               const tInfo = insp.target;
               const dec = decisions[tInfo.key] ?? defaultDecision(false);
-              const issues = (preflightMap.get(tInfo.key) ?? []).filter(
-                (i) => i.severity === "error" || i.code === "missing_credentials" || i.code === "missing_advanced_delegation"
-              );
+              const issues = preflightMap.get(tInfo.key) ?? [];
               const outcome = outcomes[tInfo.key];
               const isSource = tInfo.key === sourceAgentKey;
               return /* @__PURE__ */ jsx6("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs6("div", { className: "w-full", children: [
@@ -5321,6 +5529,7 @@ function PushDrawer({
                     /* @__PURE__ */ jsx6(
                       Checkbox,
                       {
+                        "aria-label": `Select ${tInfo.handle}`,
                         checked: dec.selected,
                         disabled: running || !insp.ok,
                         onCheckedChange: (v) => toggleTarget(tInfo.key, v === true)
@@ -5358,10 +5567,25 @@ function PushDrawer({
                     className: issue.severity === "error" ? "fmm-banner-danger" : "fmm-banner-warn",
                     children: [
                       /* @__PURE__ */ jsx6("span", { className: "min-w-0 flex-1", children: issue.message }),
-                      /* @__PURE__ */ jsxs6("div", { className: "flex shrink-0 items-center gap-1.5", children: [
+                      /* @__PURE__ */ jsxs6("div", { className: "flex flex-wrap items-center gap-1.5", children: [
+                        issue.canKeepDefaultDelegation ? /* @__PURE__ */ jsx6(
+                          Button6,
+                          {
+                            disabled: running,
+                            size: "xs",
+                            type: "button",
+                            variant: "outline",
+                            onClick: () => setDecisions((prev) => ({
+                              ...prev,
+                              [tInfo.key]: { ...dec, keepDefaultDelegation: true }
+                            })),
+                            children: "Use default delegation"
+                          }
+                        ) : null,
                         issue.canSkipPlane ? /* @__PURE__ */ jsxs6(
                           Button6,
                           {
+                            disabled: running,
                             onClick: () => setDecisions((prev) => ({
                               ...prev,
                               [tInfo.key]: {
@@ -5381,6 +5605,7 @@ function PushDrawer({
                         issue.code === "missing_credentials" && issue.provider ? /* @__PURE__ */ jsxs6(
                           Select5,
                           {
+                            disabled: running,
                             onValueChange: (newProv) => setDecisions((prev) => ({
                               ...prev,
                               [tInfo.key]: {
@@ -5390,7 +5615,7 @@ function PushDrawer({
                             })),
                             value: dec.providerRemap[issue.provider] ?? "",
                             children: [
-                              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-36", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Remap provider\u2026" }) }),
+                              /* @__PURE__ */ jsx6(SelectTrigger5, { className: "w-48", size: "sm", children: /* @__PURE__ */ jsx6(SelectValue5, { placeholder: "Remap provider\u2026" }) }),
                               /* @__PURE__ */ jsx6(SelectContent5, { children: insp.authenticatedProviders.map((ap) => /* @__PURE__ */ jsxs6(SelectItem5, { value: ap, children: [
                                 "Use ",
                                 ap
@@ -5403,6 +5628,18 @@ function PushDrawer({
                   },
                   idx
                 )) }) : null,
+                dec.selected && !blocked ? /* @__PURE__ */ jsx6(ChangeList, { preview: previews[tInfo.key], fallback: insp.tier === "B" }) : null,
+                dec.selected && (dec.keepDefaultDelegation || Object.keys(dec.skipPlanes).length || Object.keys(dec.providerRemap).length) ? /* @__PURE__ */ jsx6(
+                  Button6,
+                  {
+                    disabled: running,
+                    size: "xs",
+                    variant: "ghost",
+                    type: "button",
+                    onClick: () => setDecisions((prev) => ({ ...prev, [tInfo.key]: defaultDecision(true) })),
+                    children: "Reset overrides"
+                  }
+                ) : null,
                 outcome?.message && outcome.status !== "skipped" ? /* @__PURE__ */ jsx6("div", { className: "mt-1.5 pl-7 text-xs text-muted-foreground", children: outcome.message }) : null
               ] }) }, tInfo.key);
             }) })
@@ -5415,17 +5652,18 @@ function PushDrawer({
       ] }) : null
     ] }),
     /* @__PURE__ */ jsxs6(DialogFooter4, { children: [
+      /* @__PURE__ */ jsx6("span", { className: "fmm-push-summary", role: "status", children: running ? "Applying settings\u2026" : blocked ? "Resolve errors before applying." : !selectedCount ? "Select at least one destination." : !ready ? "Check the preview for each selected agent." : !changed.length ? "All selected agents match." : selectedCount === 1 ? "1 agent will be updated." : `${changed.length} of ${selectedCount} agents will be updated.` }),
       /* @__PURE__ */ jsx6(Button6, { disabled: running, onClick: () => onOpenChange(false), type: "button", variant: "outline", children: "Close" }),
-      /* @__PURE__ */ jsxs6(Button6, { disabled: running || selectedCount === 0, onClick: executePush, type: "button", children: [
+      /* @__PURE__ */ jsxs6(Button6, { disabled: !canApply, onClick: executePush, type: "button", children: [
         /* @__PURE__ */ jsx6(Codicon6, { name: running ? "loading" : "cloud-upload", size: "0.85rem", spinning: running }),
-        /* @__PURE__ */ jsx6("span", { children: running ? t("push.pushing") : `${t("push.runPush")} (${selectedCount})` })
+        /* @__PURE__ */ jsx6("span", { children: running ? t("push.pushing") : changed.length ? `Apply to ${changed.length} agent${changed.length === 1 ? "" : "s"}` : t("push.runPush") })
       ] })
     ] })
   ] }) });
 }
 
 // src-desktop/components/MatrixWorkspace.tsx
-import { jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
+import { Fragment as Fragment3, jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
 var UI_MODE_STORAGE_KEY = "ui_mode";
 var EXACT_SYNC_MERGE = {
   auxiliary: "replace",
@@ -5476,6 +5714,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const [pack, setPack] = useState7(
     () => createBlankPack("live-routing", "Loading Agent\u2026")
   );
+  const [hasSource, setHasSource] = useState7(false);
   const [dirty, setDirty] = useState7(false);
   const [selectedAgentKey, setSelectedAgentKey] = useState7("");
   const [loadingAgent, setLoadingAgent] = useState7(false);
@@ -5550,7 +5789,6 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const loadAgentIntoDisplay = useCallback2(
     async (target, notify = false) => {
       const seq = ++loadSeqRef.current;
-      setSelectedAgentKey(target.key);
       setLoadingAgent(true);
       try {
         const insp = await inspectTarget(target, { foreground: true, quick: true });
@@ -5559,6 +5797,9 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           host2.notifyError(insp.error || `Could not read settings from ${target.handle}`, "Load Failed");
           return;
         }
+        setSelectedAgentKey(target.key);
+        setHasSource(true);
+        setSourcePlugins([]);
         setLiveSourceInspection(insp);
         upsertInspections([insp]);
         const title = target.displayName || target.targetProfile;
@@ -5573,7 +5814,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         if (notify) {
           host2.notify({
             kind: "success",
-            title: "Agent Loaded",
+            title: "Agent loaded",
             message: `Loaded live model routing from ${title} (${target.handle})`
           });
         }
@@ -5603,8 +5844,14 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     void loadAgentIntoDisplay(preferredTarget, false);
   }, [preferredTarget, loadAgentIntoDisplay]);
   const selectSavedProfile = async (summary) => {
+    const seq = ++loadSeqRef.current;
+    initialHydratedRef.current = true;
+    setLoadingAgent(false);
     const loaded = await loadStoredPack(ctx, summary.name);
-    if (loaded) {
+    if (loaded && seq === loadSeqRef.current) {
+      setHasSource(true);
+      setSourcePlugins([]);
+      setLiveSourceInspection(null);
       setPack({ ...loaded, merge_mode: { ...EXACT_SYNC_MERGE, ...loaded.merge_mode } });
       setDirty(false);
       setSelectedAgentKey("");
@@ -5616,12 +5863,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     setDirty(true);
   };
   const openSaveDialog = () => {
-    setSaveTitle(pack.title || "My Routing Profile");
+    setSaveTitle(pack.title || "My routing preset");
     setSaveDesc(pack.description || "");
     setSaveOpen(true);
   };
   const handleConfirmSaveProfile = async () => {
-    const cleanTitle = saveTitle.trim() || "My Routing Profile";
+    const cleanTitle = saveTitle.trim() || "My routing preset";
     const slug = slugifyProfileName(cleanTitle);
     try {
       const toSave = {
@@ -5636,9 +5883,9 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       setStoredActivePackName(ctx, saved.name);
       setSaveOpen(false);
       await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-      host2.notify({ kind: "success", title: "Profile Saved", message: `Saved "${saved.title}"` });
+      host2.notify({ kind: "success", title: "Preset saved", message: `Saved "${saved.title}"` });
     } catch (err) {
-      host2.notifyError(err, "Could not save profile");
+      host2.notifyError(err, "Could not save preset");
     }
   };
   const openRenameDialog = (summary) => {
@@ -5650,13 +5897,13 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     if (!renameTarget) return;
     const cleanTitle = renameTitle.trim();
     if (!cleanTitle) {
-      setRenameError("Enter a profile name.");
+      setRenameError("Enter a preset name.");
       return;
     }
     const nextSlug = slugifyProfileName(cleanTitle);
     const existingList = packsQuery.data ?? [];
     if (nextSlug !== renameTarget.name && existingList.some((p) => p.name === nextSlug)) {
-      setRenameError(`A saved profile named "${cleanTitle}" already exists.`);
+      setRenameError(`A saved preset named "${cleanTitle}" already exists.`);
       return;
     }
     setRenaming(true);
@@ -5664,7 +5911,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     try {
       const loaded = await loadStoredPack(ctx, renameTarget.name);
       if (!loaded) {
-        setRenameError("Could not load saved profile to rename.");
+        setRenameError("Could not load saved preset to rename.");
         return;
       }
       const renamed = await saveStoredPack(ctx, {
@@ -5682,7 +5929,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
       host2.notify({
         kind: "success",
-        title: "Profile Renamed",
+        title: "Preset renamed",
         message: `Renamed "${renameTarget.title}" to "${renamed.title}"`
       });
       setRenameTarget(null);
@@ -5697,6 +5944,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       setImportError(null);
       const parsed = parsePackText(importText);
       const saved = await saveStoredPack(ctx, parsed);
+      ++loadSeqRef.current;
+      initialHydratedRef.current = true;
+      setLoadingAgent(false);
+      setHasSource(true);
+      setSourcePlugins([]);
+      setLiveSourceInspection(null);
       setPack(saved);
       setDirty(false);
       setSelectedAgentKey("");
@@ -5704,7 +5957,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       setImportOpen(false);
       setImportText("");
       await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-      host2.notify({ kind: "success", title: "Profile Imported", message: `Imported "${saved.title}"` });
+      host2.notify({ kind: "success", title: "Preset imported", message: `Imported "${saved.title}"` });
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err));
     }
@@ -5794,14 +6047,14 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
               value: uiMode
             }
           ),
-          /* @__PURE__ */ jsxs7(Button7, { onClick: openSaveDialog, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
+          /* @__PURE__ */ jsxs7(Button7, { disabled: !hasSource || loadingAgent, onClick: openSaveDialog, size: "sm", type: "button", variant: dirty ? "secondary" : "outline", children: [
             /* @__PURE__ */ jsx7(Codicon7, { name: "save", size: "0.85rem" }),
             /* @__PURE__ */ jsx7("span", { children: t("workspace.savePack") })
           ] }),
           /* @__PURE__ */ jsxs7(
             Button7,
             {
-              disabled: errorIssues.length > 0 || loadingAgent,
+              disabled: !hasSource || errorIssues.length > 0 || loadingAgent,
               onClick: () => pushDrawerAtom.set(true),
               size: "sm",
               type: "button",
@@ -5813,9 +6066,9 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             }
           )
         ] }),
-        meta: dirty ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "warn", children: t("workspace.unsavedChanges") }) : loadingAgent ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "muted", children: "Loading\u2026" }) : null,
+        meta: dirty ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "warn", children: t("workspace.unsavedChanges") }) : loadingAgent ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "muted", children: "Loading\u2026" }) : hasSource ? /* @__PURE__ */ jsx7(Badge7, { size: "xs", variant: "muted", children: selectedAgentKey ? "From agent" : "Saved preset" }) : null,
         subtitle: pack.source_hint ? `Loaded from ${pack.source_hint}` : t("plugin.subtitle"),
-        title: pack.title || t("plugin.title")
+        title: hasSource ? pack.title : t("plugin.title")
       }
     ),
     /* @__PURE__ */ jsxs7("div", { className: "fmm-scope-bar", children: [
@@ -5858,7 +6111,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         )
       ] }),
       uiMode === "simple" ? (packsQuery.data?.length ?? 0) > 0 ? /* @__PURE__ */ jsxs7("div", { className: "flex items-center gap-2", children: [
-        /* @__PURE__ */ jsx7("span", { className: "fmm-signal", children: "Saved Profile" }),
+        /* @__PURE__ */ jsx7("span", { className: "fmm-signal", children: "Saved preset" }),
         /* @__PURE__ */ jsxs7(
           Select6,
           {
@@ -5868,7 +6121,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             },
             value: !selectedAgentKey ? pack.name : "",
             children: [
-              /* @__PURE__ */ jsx7(SelectTrigger6, { className: "w-52", size: "sm", children: /* @__PURE__ */ jsx7(SelectValue6, { placeholder: "Load saved profile\u2026" }) }),
+              /* @__PURE__ */ jsx7(SelectTrigger6, { className: "w-52", size: "sm", children: /* @__PURE__ */ jsx7(SelectValue6, { placeholder: "Load saved preset\u2026" }) }),
               /* @__PURE__ */ jsx7(SelectContent6, { children: (packsQuery.data ?? []).map((summary) => /* @__PURE__ */ jsx7(SelectItem6, { value: summary.name, children: summary.title }, summary.name)) })
             ]
           }
@@ -5880,7 +6133,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             /* @__PURE__ */ jsx7(
               Button7,
               {
-                "aria-label": "Rename saved profile",
+                "aria-label": "Rename saved preset",
                 onClick: () => openRenameDialog(activeSaved),
                 size: "icon-xs",
                 type: "button",
@@ -5891,7 +6144,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             /* @__PURE__ */ jsx7(
               Button7,
               {
-                "aria-label": "Delete saved profile",
+                "aria-label": "Delete saved preset",
                 onClick: () => setDeleteTargetName(activeSaved.name),
                 size: "icon-xs",
                 type: "button",
@@ -5911,6 +6164,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           "button",
           {
             className: "fmm-scope-chip",
+            "aria-pressed": Boolean(pack.scope[key]),
             "data-active": pack.scope[key] ? "true" : "false",
             onClick: () => toggleScope(key, true),
             type: "button",
@@ -5930,6 +6184,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           "button",
           {
             className: "fmm-scope-chip",
+            "aria-pressed": Boolean(pack.scope[key]),
             "data-active": pack.scope[key] ? "true" : "false",
             "data-optin": "true",
             onClick: () => toggleScope(key, true),
@@ -5943,6 +6198,28 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         ))
       ] })
     ] }),
+    uiMode === "advanced" && hasSource ? /* @__PURE__ */ jsxs7("div", { className: "fmm-sync-policy", children: [
+      /* @__PURE__ */ jsx7("span", { className: "fmm-signal", children: "Routing mode" }),
+      /* @__PURE__ */ jsxs7(
+        Select6,
+        {
+          value: (/* @__PURE__ */ new Set([pack.merge_mode.auxiliary, pack.merge_mode.delegation, pack.merge_mode.moa])).size > 1 ? "mixed" : pack.merge_mode.auxiliary,
+          onValueChange: (v) => {
+            if (v !== "patch" && v !== "replace") return;
+            updatePack((prev) => ({ ...prev, merge_mode: { ...prev.merge_mode, auxiliary: v, delegation: v, moa: v } }));
+          },
+          children: [
+            /* @__PURE__ */ jsx7(SelectTrigger6, { size: "sm", className: "w-40", children: /* @__PURE__ */ jsx7(SelectValue6, {}) }),
+            /* @__PURE__ */ jsxs7(SelectContent6, { children: [
+              /* @__PURE__ */ jsx7(SelectItem6, { value: "patch", children: "Merge" }),
+              /* @__PURE__ */ jsx7(SelectItem6, { value: "replace", children: "Replace" }),
+              /* @__PURE__ */ jsx7(SelectItem6, { disabled: true, value: "mixed", children: "Mixed" })
+            ] })
+          ]
+        }
+      ),
+      /* @__PURE__ */ jsx7("span", { children: "Merge keeps extra routes and presets. Replace can remove them." })
+    ] }) : null,
     errorIssues.length > 0 ? /* @__PURE__ */ jsx7("div", { className: "px-5 pt-3", children: /* @__PURE__ */ jsx7("div", { className: "fmm-banner-danger", children: /* @__PURE__ */ jsxs7("div", { children: [
       /* @__PURE__ */ jsxs7("strong", { children: [
         errorIssues.length,
@@ -6030,12 +6307,12 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                   },
                   {
                     icon: "edit",
-                    label: "Rename Profile",
+                    label: "Rename preset",
                     onSelect: () => openRenameDialog(summary)
                   },
                   {
                     icon: "trash",
-                    label: "Delete Profile",
+                    label: "Delete preset",
                     tone: "danger",
                     onSelect: () => setDeleteTargetName(summary.name)
                   }
@@ -6072,15 +6349,15 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                 icon: "history",
                 meta: "Restore",
                 onSelect: () => setRestoreTarget(snap),
-                rowKey: snap.snapshot_id,
+                rowKey: JSON.stringify([snap.connection_id, snap.profile, snap.snapshot_id]),
                 title: `${snap.handle || snap.profile} \xB7 ${snap.pack_name}`
               },
-              snap.snapshot_id
+              JSON.stringify([snap.connection_id, snap.profile, snap.snapshot_id])
             ))
           }
         )
       ] }) : null,
-      /* @__PURE__ */ jsxs7(PanelDetail, { children: [
+      /* @__PURE__ */ jsx7(PanelDetail, { children: !hasSource ? /* @__PURE__ */ jsx7("div", { className: "fmm-banner-info", role: "status", children: loadingAgent || targetsQuery.isFetching ? "Reading agent settings\u2026" : "Choose a connected agent or a saved preset to start. Use Advanced to import a preset." }) : /* @__PURE__ */ jsxs7(Fragment3, { children: [
         /* @__PURE__ */ jsx7("div", { className: "fmm-tabs-bar", children: /* @__PURE__ */ jsx7(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs7(TabsList, { children: [
           /* @__PURE__ */ jsx7(TabsTrigger, { value: "primary", children: t("workspace.tabPrimary") }),
           /* @__PURE__ */ jsx7(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
@@ -6151,16 +6428,16 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             }
           ) : null
         ] })
-      ] })
+      ] }) })
     ] }),
     /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: setSaveOpen, open: saveOpen, children: /* @__PURE__ */ jsxs7(DialogContent5, { children: [
       /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
-        /* @__PURE__ */ jsx7(DialogTitle5, { children: "Save Settings Profile" }),
-        /* @__PURE__ */ jsx7(DialogDescription5, { children: "Saves these model routing settings as a reusable, secret-free profile you can load and push anytime." })
+        /* @__PURE__ */ jsx7(DialogTitle5, { children: "Save preset" }),
+        /* @__PURE__ */ jsx7(DialogDescription5, { children: "Save these settings for reuse. Presets exclude credential values." })
       ] }),
       /* @__PURE__ */ jsxs7("div", { className: "space-y-3 py-2", children: [
         /* @__PURE__ */ jsxs7("div", { children: [
-          /* @__PURE__ */ jsx7("div", { className: "fmm-signal mb-1", children: "Profile Name" }),
+          /* @__PURE__ */ jsx7("div", { className: "fmm-signal mb-1", children: "Preset name" }),
           /* @__PURE__ */ jsx7(
             Input6,
             {
@@ -6184,13 +6461,13 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       ] }),
       /* @__PURE__ */ jsxs7(DialogFooter5, { children: [
         /* @__PURE__ */ jsx7(Button7, { onClick: () => setSaveOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx7(Button7, { disabled: !saveTitle.trim(), onClick: handleConfirmSaveProfile, type: "button", children: "Save Profile" })
+        /* @__PURE__ */ jsx7(Button7, { disabled: !saveTitle.trim(), onClick: handleConfirmSaveProfile, type: "button", children: "Save preset" })
       ] })
     ] }) }),
     /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: setImportOpen, open: importOpen, children: /* @__PURE__ */ jsxs7(DialogContent5, { className: "max-w-xl", children: [
       /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
         /* @__PURE__ */ jsx7(DialogTitle5, { children: t("library.importBtn") }),
-        /* @__PURE__ */ jsx7(DialogDescription5, { children: "Paste YAML or JSON profile content. Literal secrets are automatically stripped on import." })
+        /* @__PURE__ */ jsx7(DialogDescription5, { children: "Paste a YAML or JSON preset. Remove any private values before importing." })
       ] }),
       /* @__PURE__ */ jsxs7("div", { className: "space-y-2 py-2", children: [
         /* @__PURE__ */ jsx7(
@@ -6198,7 +6475,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           {
             className: "fmm-mono fmm-textarea-import",
             onChange: (e) => setImportText(e.target.value),
-            placeholder: "Paste settings profile YAML or JSON\u2026",
+            placeholder: "Paste preset YAML or JSON\u2026",
             value: importText
           }
         ),
@@ -6206,13 +6483,13 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       ] }),
       /* @__PURE__ */ jsxs7(DialogFooter5, { children: [
         /* @__PURE__ */ jsx7(Button7, { onClick: () => setImportOpen(false), type: "button", variant: "outline", children: "Cancel" }),
-        /* @__PURE__ */ jsx7(Button7, { disabled: !importText.trim(), onClick: handleImport, type: "button", children: "Import Profile" })
+        /* @__PURE__ */ jsx7(Button7, { disabled: !importText.trim(), onClick: handleImport, type: "button", children: "Import preset" })
       ] })
     ] }) }),
     /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: (open) => !open && setExportPack(null), open: exportPack !== null, children: /* @__PURE__ */ jsxs7(DialogContent5, { className: "fmm-dialog-md", children: [
       /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
         /* @__PURE__ */ jsxs7(DialogTitle5, { children: [
-          "Export Profile \xB7 ",
+          "Export preset \xB7 ",
           exportPack?.title
         ] }),
         /* @__PURE__ */ jsxs7(DialogDescription5, { children: [
@@ -6252,7 +6529,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     ] }) }),
     /* @__PURE__ */ jsx7(Dialog5, { onOpenChange: (open) => !open && !renaming && setRenameTarget(null), open: renameTarget !== null, children: /* @__PURE__ */ jsxs7(DialogContent5, { children: [
       /* @__PURE__ */ jsxs7(DialogHeader5, { children: [
-        /* @__PURE__ */ jsx7(DialogTitle5, { children: "Rename Saved Profile" }),
+        /* @__PURE__ */ jsx7(DialogTitle5, { children: "Rename Saved preset" }),
         /* @__PURE__ */ jsxs7(DialogDescription5, { children: [
           'Updates the name of "',
           renameTarget?.title ?? "",
@@ -6260,7 +6537,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         ] })
       ] }),
       /* @__PURE__ */ jsxs7("div", { className: "space-y-2 py-2", children: [
-        /* @__PURE__ */ jsx7("div", { className: "fmm-signal", children: "New Profile Name" }),
+        /* @__PURE__ */ jsx7("div", { className: "fmm-signal", children: "New preset name" }),
         /* @__PURE__ */ jsx7(
           Input6,
           {
@@ -6290,7 +6567,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
             disabled: !renameTitle.trim() || renaming,
             onClick: () => void handleConfirmRenameProfile(),
             type: "button",
-            children: renaming ? "Renaming\u2026" : "Rename Profile"
+            children: renaming ? "Renaming\u2026" : "Rename preset"
           }
         )
       ] })
@@ -6298,19 +6575,19 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     /* @__PURE__ */ jsx7(
       ConfirmDialog,
       {
-        confirmLabel: "Delete Profile",
-        description: `Remove saved profile "${deleteTargetName ?? ""}"? Live agent configs are not modified.`,
+        confirmLabel: "Delete preset",
+        description: `Remove saved preset "${deleteTargetName ?? ""}"? Live agent configs are not modified.`,
         destructive: true,
         onClose: () => setDeleteTargetName(null),
         onConfirm: async () => {
           if (!deleteTargetName) return;
           await deleteStoredPack(ctx, deleteTargetName);
           await qc.invalidateQueries({ queryKey: ["fmm-packs"] });
-          host2.notify({ kind: "info", title: "Profile Deleted", message: `Deleted "${deleteTargetName}"` });
+          host2.notify({ kind: "info", title: "Preset deleted", message: `Deleted "${deleteTargetName}"` });
           setDeleteTargetName(null);
         },
         open: deleteTargetName !== null,
-        title: "Delete Saved Profile?"
+        title: "Delete saved preset?"
       }
     ),
     /* @__PURE__ */ jsx7(
@@ -6319,7 +6596,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         confirmLabel: "Restore Backup",
         description: restoreTarget ? `Restore ${restoreTarget.handle || restoreTarget.profile} to its backup from ${new Date(
           restoreTarget.created_at
-        ).toLocaleString()}? Existing API keys on the agent are preserved.` : "",
+        ).toLocaleString()}? This replaces the backed-up sections, including any later edits. It does not uninstall plugins.` : "",
         onClose: () => setRestoreTarget(null),
         onConfirm: async () => {
           if (!restoreTarget) return;
@@ -6341,7 +6618,6 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
       PushDrawer,
       {
         ctx,
-        dirty,
         inspections,
         loadingFleet: fleetQuery.isFetching,
         onInspectionsUpdated: upsertInspections,
@@ -6353,7 +6629,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         onRefreshFleet: () => {
           void fleetQuery.refetch();
         },
-        open: pushOpen,
+        open: pushOpen && hasSource && !loadingAgent,
         pack,
         simpleMode: uiMode === "simple",
         sourceAgentKey: selectedAgentKey || void 0,
@@ -6370,26 +6646,26 @@ var MATRIX_BASE_BUNDLES = {
   en: {
     plugin: {
       title: "Fleet Model Matrix",
-      subtitle: "Load any agent\u2019s model routing, tweak if needed, and push it to your fleet",
+      subtitle: "Compare and sync model settings across your Hermes agents.",
       navLabel: "Model Matrix",
       paletteOpen: "Open Fleet Model Matrix",
-      palettePush: "Fleet Model Matrix: Push to Agents",
+      palettePush: "Fleet Model Matrix: Review changes",
       targetSingular: "Profile",
       targetPlural: "Profiles",
       machineSingular: "Gateway",
       machinePlural: "Gateways"
     },
     library: {
-      title: "Saved Profiles",
-      searchPlaceholder: "Filter profiles or backups\u2026",
+      title: "Saved presets",
+      searchPlaceholder: "Filter presets or backups\u2026",
       captureBtn: "Load Agent\u2026",
-      newPackBtn: "New Blank Profile",
+      newPackBtn: "New preset",
       importBtn: "Import YAML / JSON",
       exportBtn: "Export",
-      packsTab: "Profiles",
+      packsTab: "Presets",
       historyTab: "Backups",
-      emptyPacks: "No saved profiles yet",
-      emptyPacksDesc: "Load any agent above, tweak its models, and click Save Profile to keep a reusable preset.",
+      emptyPacks: "No saved presets yet",
+      emptyPacksDesc: "Load any agent above, tweak its models, and choose Save preset to keep a reusable preset.",
       emptySnapshots: "No backups recorded yet",
       emptySnapshotsDesc: "A backup is saved automatically before every push."
     },
@@ -6398,8 +6674,8 @@ var MATRIX_BASE_BUNDLES = {
       mergeLabel: "Sync Mode",
       mergeReplace: "Exact Sync",
       mergePatch: "Merge Only",
-      pushCta: "Push to Agents\u2026",
-      savePack: "Save Profile\u2026",
+      pushCta: "Review changes\u2026",
+      savePack: "Save preset\u2026",
       unsavedChanges: "Edited",
       saved: "Saved",
       tabPrimary: "Main & Fallbacks",
@@ -6407,18 +6683,18 @@ var MATRIX_BASE_BUNDLES = {
       tabDelegation: "Delegation",
       tabMoa: "Mixture of Agents",
       tabDrift: "Fleet",
-      optInWarning: "Opt-in identity planes modify primary identity if enabled",
-      activeSessionNote: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions pick up updated delegation routes on /new or /reset."
+      optInWarning: "Include the main model only if you want to change how an agent replies.",
+      activeSessionNote: "Use /new or /reset to pick up new delegation routes in an existing chat."
     },
     push: {
-      title: "Push Settings to Agents",
-      subtitle: "Choose which agents should receive these model routing settings.",
-      targetsHeading: "Destination Agents",
+      title: "Review changes",
+      subtitle: "Select agents to compare their current settings.",
+      targetsHeading: "Destination agents",
       groupsLabel: "Groups",
-      saveGroupBtn: "Save Group",
+      saveGroupBtn: "Save group",
       preflightHeading: "Readiness",
       diffHeading: "Summary",
-      runPush: "Push to Selected Agents",
+      runPush: "Apply changes",
       pushing: "Syncing\u2026",
       tierABadge: "Direct",
       tierBBadge: "CLI"
@@ -6442,7 +6718,7 @@ var MATRIX_SHELL_WORDING = {
 };
 
 // src-desktop/styles.css
-var styles_default = "/* Fleet Model Matrix \u2014 Semantic-token-only flat layout (DESIGN.md) */\n\n.fmm-root {\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  padding: 12px 24px 16px;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-family: var(--portal-font-body, inherit);\n}\n\n.fmm-panel-body {\n  display: flex;\n  flex: 1 1 0%;\n  min-height: 0;\n  flex-direction: row;\n  gap: 20px;\n  overflow: hidden;\n  padding-top: 12px;\n}\n\n.fmm-rail-col {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n}\n\n.fmm-panel-list {\n  width: 100% !important;\n  min-height: 0;\n  flex: 1 1 auto;\n}\n\n.fmm-dialog-wide {\n  max-width: 56rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-dialog-md {\n  max-width: 42rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-detail-min-w {\n  min-width: 14rem;\n}\n\n.fmm-mono-truncate {\n  min-width: 0;\n  max-width: 16rem;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.fmm-catalog-popover {\n  width: 22rem;\n  padding: 0;\n}\n\n.fmm-push-scroll {\n  max-height: 65vh;\n  padding-right: 8px;\n}\n\n.fmm-textarea-import {\n  min-height: 14rem;\n  font-size: 0.75rem;\n}\n\n.fmm-textarea-export {\n  min-height: 16rem;\n  font-size: 0.75rem;\n}\n\n.fmm-meta-caption {\n  font-size: 0.7rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-meta-micro {\n  font-size: 0.68rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-stage-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 12px 16px;\n  padding: 16px 20px 12px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-display-title {\n  margin: 0;\n  font-family: var(--portal-font-display, inherit);\n  font-size: var(--portal-type-display-lg-size, 1.875rem);\n  font-weight: var(--portal-weight-display, 400);\n  letter-spacing: var(--portal-tracking-display, -0.02em);\n  line-height: 1.15;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-subtitle {\n  margin: 4px 0 0;\n  font-size: var(--portal-type-ui-size, 0.875rem);\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-header-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 10px;\n}\n\n.fmm-scope-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 16px;\n  padding: 10px 20px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-scope-pills {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.fmm-scope-chip {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 28px;\n  padding: 0 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: transparent;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.75rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-scope-chip:hover {\n  transition: none;\n  background: var(--portal-surface-row-hover, var(--ui-row-hover-background));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-active='true'] {\n  background: var(--portal-surface-brand-selected, var(--ui-row-active-background));\n  border-color: var(--portal-text-brand, var(--ui-accent));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-optin='true'] {\n  border-style: dashed;\n}\n\n.fmm-mono {\n  font-family: var(--portal-font-mono, monospace);\n}\n\n.fmm-signal {\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: var(--portal-type-caption-size, 0.75rem);\n  letter-spacing: var(--portal-tracking-caption, 0.06em);\n  text-transform: uppercase;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n}\n\n.fmm-workspace-body {\n  display: flex;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: hidden;\n  padding: 0 16px;\n}\n\n.fmm-rail {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  padding: 14px 14px 16px 4px;\n  border-right: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-rail-actions {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-bottom: 10px;\n}\n\n.fmm-rail-row-sub {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  margin-top: 2px;\n  font-size: 0.6875rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-main-stage {\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n  padding: 12px 4px 16px 20px;\n}\n\n.fmm-tabs-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-bottom: 10px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-tabs-bar [role='tablist'] {\n  flex-wrap: wrap;\n  height: auto;\n  max-width: 100%;\n}\n\n.fmm-tab-content {\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  padding: 18px 2px 32px;\n}\n\n/* Flat section rhythm \u2014 Rows, Not Cards-in-Cards */\n.fmm-section {\n  margin-bottom: 24px;\n}\n\n.fmm-section-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 8px;\n}\n\n.fmm-section-title {\n  margin: 0;\n  font-size: var(--portal-type-section-size, 0.875rem);\n  font-weight: 600;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-flat-group {\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n  padding: 0 14px;\n}\n\n.fmm-flat-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 14px;\n  padding: 11px 0;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-flat-row:last-child {\n  border-bottom: none;\n}\n\n.fmm-flat-row:hover {\n  background: transparent;\n}\n\n.fmm-toolbar-strip {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;\n  margin-bottom: 20px;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-slot-trigger {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n  max-width: 100%;\n  overflow: hidden;\n  min-height: 32px;\n  padding: 4px 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: var(--portal-surface-control, transparent);\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-size: 0.78rem;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-slot-trigger:hover {\n  transition: none;\n  background: var(--portal-surface-control-hover, var(--portal-surface-row-hover));\n}\n\n.fmm-slot-trigger[data-auto='true'] {\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-banner-warn {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-badge-warn-fill, var(--portal-surface-card));\n  color: var(--portal-status-attention, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-danger {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-danger, var(--portal-surface-card));\n  border: 1px solid var(--portal-stroke-danger, var(--ui-stroke-secondary));\n  color: var(--portal-text-danger, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-info {\n  display: flex;\n  align-items: flex-start;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-brand-card, var(--ui-bg-card));\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.78rem;\n}\n\n.fmm-table-wrap {\n  width: 100%;\n  overflow-x: auto;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.8125rem;\n}\n\n.fmm-table th {\n  text-align: left;\n  padding: 10px 12px;\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: 0.7rem;\n  font-weight: 500;\n  text-transform: uppercase;\n  letter-spacing: 0.06em;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table td {\n  padding: 10px 12px;\n  vertical-align: middle;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table tr:last-child td {\n  border-bottom: none;\n}\n\n.fmm-table tr:hover td {\n  background: var(--portal-surface-row-hover, transparent);\n}\n\n.fmm-diff-line {\n  display: grid;\n  grid-template-columns: 70px minmax(160px, 1fr) minmax(120px, 1fr) minmax(120px, 1fr);\n  gap: 8px;\n  padding: 6px 8px;\n  font-family: var(--portal-font-mono, monospace);\n  font-size: 0.72rem;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-diff-line:last-child {\n  border-bottom: none;\n}\n\n.fmm-diff-added {\n  color: var(--ui-green, var(--portal-status-online));\n}\n\n.fmm-diff-removed {\n  color: var(--portal-text-danger, var(--ui-text-primary));\n}\n\n.fmm-diff-changed {\n  color: var(--portal-status-attention, var(--ui-text-primary));\n}\n\n.fmm-flow-connector {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 0 8px 14px;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n  font-size: 0.75rem;\n}\n\n.fmm-flow-line {\n  width: 1px;\n  height: 18px;\n  background: var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n}\n\n/* Responsive layouts: Medium (640-1023px) & Compact (<640px) */\n@media (max-width: 960px) {\n  .fmm-panel-body {\n    flex-direction: column !important;\n    gap: 16px;\n    overflow-y: auto;\n  }\n\n  .fmm-rail-col {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n  }\n\n  .fmm-workspace-body {\n    flex-direction: column;\n    overflow-y: auto;\n  }\n\n  .fmm-rail {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n    border-right: none;\n    border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n    padding: 12px 0;\n  }\n\n  .fmm-main-stage {\n    padding: 12px 0 24px;\n    overflow: visible;\n  }\n}\n\n@media (max-width: 639px) {\n  .fmm-root {\n    padding: 10px 12px 14px;\n  }\n\n  .fmm-stage-header {\n    padding: 12px 14px;\n  }\n\n  .fmm-scope-bar {\n    padding: 8px 14px;\n  }\n\n  .fmm-workspace-body {\n    padding: 0 12px;\n  }\n\n  .fmm-diff-line {\n    grid-template-columns: 1fr;\n    gap: 2px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .fmm-scope-chip,\n  .fmm-slot-trigger {\n    transition: none;\n  }\n}\n";
+var styles_default = "/* Fleet Model Matrix \u2014 Semantic-token-only flat layout (DESIGN.md) */\n\n.fmm-root {\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  padding: 12px 24px 16px;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-family: var(--portal-font-body, inherit);\n}\n\n.fmm-panel-body {\n  display: flex;\n  flex: 1 1 0%;\n  min-height: 0;\n  flex-direction: row;\n  gap: 20px;\n  overflow: hidden;\n  padding-top: 12px;\n}\n\n.fmm-rail-col {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n}\n\n.fmm-panel-list {\n  width: 100% !important;\n  min-height: 0;\n  flex: 1 1 auto;\n}\n\n.fmm-dialog-wide {\n  max-width: 58rem !important;\n  max-height: calc(100dvh - 2rem);\n  width: calc(100vw - 32px);\n}\n\n.fmm-dialog-md {\n  max-width: 42rem !important;\n  width: calc(100vw - 32px);\n}\n\n.fmm-detail-min-w {\n  min-width: 14rem;\n}\n\n.fmm-mono-truncate {\n  min-width: 0;\n  max-width: 16rem;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.fmm-catalog-popover {\n  width: 22rem;\n  padding: 0;\n}\n\n.fmm-push-scroll {\n  max-height: min(65vh, calc(100dvh - 14rem));\n  padding-right: 8px;\n}\n\n.fmm-textarea-import {\n  min-height: 14rem;\n  font-size: 0.75rem;\n}\n\n.fmm-textarea-export {\n  min-height: 16rem;\n  font-size: 0.75rem;\n}\n\n.fmm-meta-caption {\n  font-size: 0.7rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-meta-micro {\n  font-size: 0.68rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-stage-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 12px 16px;\n  padding: 16px 20px 12px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-display-title {\n  margin: 0;\n  font-family: var(--portal-font-display, inherit);\n  font-size: var(--portal-type-display-lg-size, 1.875rem);\n  font-weight: var(--portal-weight-display, 400);\n  letter-spacing: var(--portal-tracking-display, -0.02em);\n  line-height: 1.15;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-subtitle {\n  margin: 4px 0 0;\n  font-size: var(--portal-type-ui-size, 0.875rem);\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-header-controls {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 10px;\n}\n\n.fmm-scope-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 16px;\n  padding: 10px 20px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-scope-pills {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n.fmm-scope-chip {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 28px;\n  padding: 0 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: transparent;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.75rem;\n  font-weight: 500;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-scope-chip:hover {\n  transition: none;\n  background: var(--portal-surface-row-hover, var(--ui-row-hover-background));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-active='true'] {\n  background: var(--portal-surface-brand-selected, var(--ui-row-active-background));\n  border-color: var(--portal-text-brand, var(--ui-accent));\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-scope-chip[data-optin='true'] {\n  border-style: dashed;\n}\n\n.fmm-mono {\n  font-family: var(--portal-font-mono, monospace);\n}\n\n.fmm-signal {\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: var(--portal-type-caption-size, 0.75rem);\n  letter-spacing: var(--portal-tracking-caption, 0.06em);\n  text-transform: uppercase;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n}\n\n.fmm-workspace-body {\n  display: flex;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: hidden;\n  padding: 0 16px;\n}\n\n.fmm-rail {\n  width: 260px;\n  flex: 0 0 260px;\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  padding: 14px 14px 16px 4px;\n  border-right: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-rail-actions {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-bottom: 10px;\n}\n\n.fmm-rail-row-sub {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  margin-top: 2px;\n  font-size: 0.6875rem;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n}\n\n.fmm-main-stage {\n  flex: 1 1 auto;\n  min-width: 0;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n  padding: 12px 4px 16px 20px;\n}\n\n.fmm-tabs-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding-bottom: 10px;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-tabs-bar [role='tablist'] {\n  flex-wrap: wrap;\n  height: auto;\n  max-width: 100%;\n}\n\n.fmm-tab-content {\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  padding: 18px 2px 32px;\n}\n\n/* Flat section rhythm \u2014 Rows, Not Cards-in-Cards */\n.fmm-section {\n  margin-bottom: 24px;\n}\n\n.fmm-section-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 8px;\n}\n\n.fmm-section-title {\n  margin: 0;\n  font-size: var(--portal-type-section-size, 0.875rem);\n  font-weight: 600;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n}\n\n.fmm-flat-group {\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n  padding: 0 14px;\n}\n\n.fmm-flat-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px 14px;\n  padding: 11px 0;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-flat-row:last-child {\n  border-bottom: none;\n}\n\n.fmm-flat-row:hover {\n  background: transparent;\n}\n\n.fmm-toolbar-strip {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;\n  margin-bottom: 20px;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-picker-row > :not(.fmm-slot-trigger) { flex-shrink: 0; }\n.fmm-tier-select { min-width: 7rem; }\n.fmm-slot-trigger {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n  max-width: 100%;\n  overflow: hidden;\n  min-height: 32px;\n  padding: 4px 10px;\n  border-radius: var(--portal-radius-control, 3px);\n  border: 1px solid var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n  background: var(--portal-surface-control, transparent);\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-size: 0.78rem;\n  cursor: pointer;\n  transition: background-color var(--portal-motion-fast, 120ms) var(--portal-ease, ease-out);\n}\n\n.fmm-slot-trigger:hover {\n  transition: none;\n  background: var(--portal-surface-control-hover, var(--portal-surface-row-hover));\n}\n\n.fmm-slot-trigger[data-auto='true'] {\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n\n.fmm-banner-warn {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-badge-warn-fill, var(--portal-surface-card));\n  color: var(--portal-status-attention, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-danger {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-danger, var(--portal-surface-card));\n  border: 1px solid var(--portal-stroke-danger, var(--ui-stroke-secondary));\n  color: var(--portal-text-danger, var(--ui-text-primary));\n  font-size: 0.78rem;\n}\n\n.fmm-banner-info {\n  display: flex;\n  align-items: flex-start;\n  gap: 10px;\n  padding: 10px 12px;\n  border-radius: var(--portal-radius-card, 4px);\n  background: var(--portal-surface-brand-card, var(--ui-bg-card));\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  font-size: 0.78rem;\n}\n\n.fmm-table-wrap {\n  width: 100%;\n  overflow-x: auto;\n  background: var(--ui-bg-card, var(--portal-surface-card));\n  border-radius: var(--portal-radius-card, 4px);\n}\n\n.fmm-table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.8125rem;\n}\n\n.fmm-table th {\n  text-align: left;\n  padding: 10px 12px;\n  font-family: var(--portal-font-signal, var(--portal-font-mono, monospace));\n  font-size: 0.7rem;\n  font-weight: 500;\n  text-transform: uppercase;\n  letter-spacing: 0.06em;\n  color: var(--ui-text-quaternary, var(--portal-text-quaternary));\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table td {\n  padding: 10px 12px;\n  vertical-align: middle;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-table tr:last-child td {\n  border-bottom: none;\n}\n\n.fmm-table tr:hover td {\n  background: var(--portal-surface-row-hover, transparent);\n}\n\n.fmm-diff-line {\n  display: grid;\n  grid-template-columns: 70px minmax(160px, 1fr) minmax(120px, 1fr) minmax(120px, 1fr);\n  gap: 8px;\n  padding: 6px 8px;\n  font-family: var(--portal-font-mono, monospace);\n  font-size: 0.72rem;\n  border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n}\n\n.fmm-diff-line:last-child {\n  border-bottom: none;\n}\n\n.fmm-diff-added {\n  color: var(--ui-green, var(--portal-status-online));\n}\n\n.fmm-diff-removed {\n  color: var(--portal-text-danger, var(--ui-text-primary));\n}\n\n.fmm-diff-changed {\n  color: var(--portal-status-attention, var(--ui-text-primary));\n}\n\n.fmm-flow-connector {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 0 8px 14px;\n  color: var(--ui-text-tertiary, var(--portal-text-tertiary));\n  font-size: 0.75rem;\n}\n\n.fmm-flow-line {\n  width: 1px;\n  height: 18px;\n  background: var(--ui-stroke-secondary, var(--portal-stroke-hairline));\n}\n\n/* Responsive layouts: Medium (640-1023px) & Compact (<640px) */\n@media (max-width: 960px) {\n  .fmm-panel-body {\n    flex-direction: column !important;\n    gap: 16px;\n    overflow-y: auto;\n  }\n\n  .fmm-rail-col {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n  }\n\n  .fmm-workspace-body {\n    flex-direction: column;\n    overflow-y: auto;\n  }\n\n  .fmm-rail {\n    width: 100%;\n    flex: 0 0 auto;\n    max-height: 280px;\n    border-right: none;\n    border-bottom: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n    padding: 12px 0;\n  }\n\n  .fmm-main-stage {\n    padding: 12px 0 24px;\n    overflow: visible;\n  }\n}\n\n@media (max-width: 639px) {\n  .fmm-root {\n    padding: 10px 12px 14px;\n  }\n\n  .fmm-stage-header {\n    padding: 12px 14px;\n  }\n\n  .fmm-scope-bar {\n    padding: 8px 14px;\n  }\n\n  .fmm-workspace-body {\n    padding: 0 12px;\n  }\n\n  .fmm-diff-line {\n    grid-template-columns: 1fr;\n    gap: 2px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .fmm-scope-chip,\n  .fmm-slot-trigger {\n    transition: none;\n  }\n}\n\n/* Comparison stays inside the dialog and uses the current Hermes theme. */\n.fmm-change-list, .fmm-preview-note {\n  margin: 8px 0 0 30px;\n  font-size: 0.8125rem;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n.fmm-change-list summary {\n  cursor: pointer;\n  width: fit-content;\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-weight: 500;\n}\n.fmm-comparison {\n  display: grid;\n  grid-template-columns: 1fr 1fr 1fr;\n  gap: 14px;\n  padding: 10px 4px;\n  border-top: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));\n  overflow-wrap: anywhere;\n}\n.fmm-comparison-header {\n  margin-top: 10px;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n.fmm-comparison small { display: block; margin-top: 3px; }\n.fmm-comparison pre {\n  min-width: 0;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font-family: var(--portal-font-mono, monospace);\n  font-size: 0.75rem;\n  margin: 0;\n}\n.fmm-comparison pre:last-child {\n  color: var(--ui-text-primary, var(--portal-text-primary));\n  font-weight: 500;\n}\n.fmm-push-summary {\n  font-size: 0.8125rem;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n  margin-right: auto;\n  align-self: center;\n}\n.fmm-sync-policy {\n  display: flex;\n  gap: 10px;\n  align-items: center;\n  flex-wrap: wrap;\n  padding: 10px 20px;\n  font-size: 0.8125rem;\n  color: var(--ui-text-secondary, var(--portal-text-secondary));\n}\n.fmm-dialog-wide .fmm-banner-warn, .fmm-dialog-wide .fmm-banner-danger { flex-wrap: wrap; }\n.fmm-dialog-wide .fmm-banner-warn > span, .fmm-dialog-wide .fmm-banner-danger > span {\n  min-width: min(100%, 16rem);\n  overflow-wrap: anywhere;\n}\n.fmm-tabs-bar { overflow-x: auto; }\n@media (max-width: 640px) {\n  .fmm-change-list, .fmm-preview-note { margin-left: 0; }\n  .fmm-comparison { grid-template-columns: minmax(0,1fr); gap: 8px; }\n  .fmm-comparison-header { display: none; }\n  .fmm-comparison pre::before { content: attr(aria-label) '  '; font-family: inherit; font-weight: 600; }\n}\n";
 
 // src-desktop/index.tsx
 import { jsx as jsx8, jsxs as jsxs8 } from "react/jsx-runtime";
@@ -6477,7 +6753,7 @@ function MatrixSettingsPage() {
             /* @__PURE__ */ jsx8(Codicon8, { name: "layers", size: "0.85rem" }),
             /* @__PURE__ */ jsx8("span", { children: "Open Model Matrix" })
           ] }),
-          description: "Load live model routing from any agent, edit Auxiliary, Delegation, and MoA settings, save reusable profiles, and push or roll back across local profiles and connected machines.",
+          description: "Compare model settings across agents, save presets and restore backups.",
           title: "Fleet Model Matrix Workspace"
         }
       ) }) }),
@@ -6496,18 +6772,18 @@ function MatrixSettingsPage() {
               variant: "outline",
               children: [
                 /* @__PURE__ */ jsx8(Codicon8, { name: "cloud-upload", size: "0.85rem" }),
-                /* @__PURE__ */ jsx8("span", { children: "Push to Agents\u2026" })
+                /* @__PURE__ */ jsx8("span", { children: "Review changes\u2026" })
               ]
             }
           ),
-          description: "Choose destination agents, run preflight credential and plugin checks, push settings, and verify readback across your fleet.",
-          title: "Push Settings to Agents"
+          description: "Choose destinations and see what will change before you apply settings.",
+          title: "Compare agents"
         }
       ) }) })
     ] }),
     /* @__PURE__ */ jsxs8("div", { className: "fmm-banner-info", children: [
       /* @__PURE__ */ jsx8(Codicon8, { name: "info", size: "0.9rem" }),
-      /* @__PURE__ */ jsx8("span", { children: "Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset." })
+      /* @__PURE__ */ jsx8("span", { children: "Use /new or /reset to pick up new delegation routes in an existing chat." })
     ] })
   ] });
 }

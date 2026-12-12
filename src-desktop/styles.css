@@ -35,7 +35,8 @@
 }
 
 .fmm-dialog-wide {
-  max-width: 56rem !important;
+  max-width: 58rem !important;
+  max-height: calc(100dvh - 2rem);
   width: calc(100vw - 32px);
 }
 
@@ -62,7 +63,7 @@
 }
 
 .fmm-push-scroll {
-  max-height: 65vh;
+  max-height: min(65vh, calc(100dvh - 14rem));
   padding-right: 8px;
 }
 
@@ -304,6 +305,8 @@
   border-radius: var(--portal-radius-card, 4px);
 }
 
+.fmm-picker-row > :not(.fmm-slot-trigger) { flex-shrink: 0; }
+.fmm-tier-select { min-width: 7rem; }
 .fmm-slot-trigger {
   display: inline-flex;
   align-items: center;
@@ -509,4 +512,69 @@
   .fmm-slot-trigger {
     transition: none;
   }
+}
+
+/* Comparison stays inside the dialog and uses the current Hermes theme. */
+.fmm-change-list, .fmm-preview-note {
+  margin: 8px 0 0 30px;
+  font-size: 0.8125rem;
+  color: var(--ui-text-secondary, var(--portal-text-secondary));
+}
+.fmm-change-list summary {
+  cursor: pointer;
+  width: fit-content;
+  color: var(--ui-text-primary, var(--portal-text-primary));
+  font-weight: 500;
+}
+.fmm-comparison {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 14px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--ui-stroke-tertiary, var(--portal-stroke-divider));
+  overflow-wrap: anywhere;
+}
+.fmm-comparison-header {
+  margin-top: 10px;
+  color: var(--ui-text-secondary, var(--portal-text-secondary));
+}
+.fmm-comparison small { display: block; margin-top: 3px; }
+.fmm-comparison pre {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--portal-font-mono, monospace);
+  font-size: 0.75rem;
+  margin: 0;
+}
+.fmm-comparison pre:last-child {
+  color: var(--ui-text-primary, var(--portal-text-primary));
+  font-weight: 500;
+}
+.fmm-push-summary {
+  font-size: 0.8125rem;
+  color: var(--ui-text-secondary, var(--portal-text-secondary));
+  margin-right: auto;
+  align-self: center;
+}
+.fmm-sync-policy {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  font-size: 0.8125rem;
+  color: var(--ui-text-secondary, var(--portal-text-secondary));
+}
+.fmm-dialog-wide .fmm-banner-warn, .fmm-dialog-wide .fmm-banner-danger { flex-wrap: wrap; }
+.fmm-dialog-wide .fmm-banner-warn > span, .fmm-dialog-wide .fmm-banner-danger > span {
+  min-width: min(100%, 16rem);
+  overflow-wrap: anywhere;
+}
+.fmm-tabs-bar { overflow-x: auto; }
+@media (max-width: 640px) {
+  .fmm-change-list, .fmm-preview-note { margin-left: 0; }
+  .fmm-comparison { grid-template-columns: minmax(0,1fr); gap: 8px; }
+  .fmm-comparison-header { display: none; }
+  .fmm-comparison pre::before { content: attr(aria-label) '  '; font-family: inherit; font-weight: 600; }
 }

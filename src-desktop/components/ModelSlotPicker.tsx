@@ -124,12 +124,13 @@ export function ModelSlotPicker({
   }, [allowSpeed, isAuto, model, normEffort, onChange, provider, serviceTier])
 
   return (
-    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+    <div className="fmm-picker-row flex min-w-0 max-w-full items-center gap-1.5">
       <DropdownMenu onOpenChange={setOpen} open={open}>
         <DropdownMenuTrigger asChild>
           <button
             aria-label={label || 'Select model'}
             className="fmm-slot-trigger"
+            title={isAuto ? undefined : `${provider} / ${model}`}
             data-auto={isAuto ? 'true' : 'false'}
             disabled={disabled}
             type="button"

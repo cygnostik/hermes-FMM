@@ -53,7 +53,7 @@ function MatrixSettingsPage() {
                   <span>Open Model Matrix</span>
                 </Button>
               }
-              description="Load live model routing from any agent, edit Auxiliary, Delegation, and MoA settings, save reusable profiles, and push or roll back across local profiles and connected machines."
+              description="Compare model settings across agents, save presets and restore backups."
               title="Fleet Model Matrix Workspace"
             />
           </div>
@@ -72,11 +72,11 @@ function MatrixSettingsPage() {
                   variant="outline"
                 >
                   <Codicon name="cloud-upload" size="0.85rem" />
-                  <span>Push to Agents…</span>
+                  <span>Review changes…</span>
                 </Button>
               }
-              description="Choose destination agents, run preflight credential and plugin checks, push settings, and verify readback across your fleet."
-              title="Push Settings to Agents"
+              description="Choose destinations and see what will change before you apply settings."
+              title="Compare agents"
             />
           </div>
         </div>
@@ -85,7 +85,7 @@ function MatrixSettingsPage() {
       <div className="fmm-banner-info">
         <Codicon name="info" size="0.9rem" />
         <span>
-          Changes apply immediately to new sessions and auxiliary calls; active chat sessions keep cached delegate_task tool schemas until /new or /reset.
+          Use /new or /reset to pick up new delegation routes in an existing chat.
         </span>
       </div>
     </div>

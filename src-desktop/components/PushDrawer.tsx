@@ -33,10 +33,12 @@ import {
   evaluateTargetPreflight,
   inspectTarget,
   loadTargetGroups,
+  previewTargetChanges,
   pushPackToFleet,
   saveTargetGroups
 } from '../transport'
 import type {
+  DiffItem,
   AgentPluginRow,
   FallbackProviderEntry,
   ModelMatrixPack,
@@ -58,7 +60,6 @@ interface PushDrawerProps {
   sourceFallbacks?: FallbackProviderEntry[]
   sourcePlugins: AgentPluginRow[]
   simpleMode?: boolean
-  dirty: boolean
   onRefreshFleet: () => void
   onInspectionsUpdated?: (fresh: TargetInspection[]) => void
   onPushCompleted: () => void
@@ -73,6 +74,37 @@ function defaultDecision(selected: boolean): PushTargetDecision {
   }
 }
 
+type Preview = { changes: DiffItem[]; error?: string }
+function renderValue(value: unknown) {
+  if (value === undefined || value === null || value === '') return 'Unset'
+  if (typeof value !== 'object') return String(value)
+  return JSON.stringify(value, null, 2)
+}
+
+function ChangeList({ preview, fallback }: { preview?: Preview; fallback: boolean }) {
+  if (!preview) return <div className="fmm-preview-note">Comparing settings…</div>
+  if (preview.error) return <div role="alert" className="fmm-banner-danger">{preview.error}</div>
+  if (!preview.changes.length) return <div className="fmm-preview-note">No changes</div>
+  return (
+    <details className="fmm-change-list">
+      <summary>
+        {preview.changes.length} {preview.changes.length === 1 ? 'change' : 'changes'}
+        {fallback ? ' · Estimated from CLI settings' : ' · Compare settings'}
+      </summary>
+      <div className="fmm-comparison fmm-comparison-header">
+        <span>Setting</span><span>Current</span><span>Proposed</span>
+      </div>
+      {preview.changes.map((item, i) => (
+        <div className="fmm-comparison" key={item.path + i}>
+          <div><strong>{item.path}</strong><small>{item.kind}</small></div>
+          <pre aria-label="Current">{renderValue(item.before)}</pre>
+          <pre aria-label="Proposed">{renderValue(item.after)}</pre>
+        </div>
+      ))}
+    </details>
+  )
+}
+
 export function PushDrawer({
   ctx,
   open,
@@ -85,14 +117,13 @@ export function PushDrawer({
   sourceFallbacks,
   sourcePlugins,
   simpleMode,
-  dirty,
   onRefreshFleet,
   onInspectionsUpdated,
   onPushCompleted
 }: PushDrawerProps) {
   const t = usePluginI18n('fleet-model-matrix')
   const [decisions, setDecisions] = useState<Record<string, PushTargetDecision>>({})
-  const [autoEnablePlugins, setAutoEnablePlugins] = useState(true)
+  const [autoEnablePlugins, setAutoEnablePlugins] = useState(false)
   const [copyMainModel, setCopyMainModel] = useState(false)
   const [copyFallbacks, setCopyFallbacks] = useState(false)
   const [groups, setGroups] = useState<TargetGroup[]>(() => loadTargetGroups(ctx))
@@ -132,7 +163,7 @@ export function PushDrawer({
     return next
   }, [simpleMode, copyMainModel, copyFallbacks, pack, sourceMainModel, sourceFallbacks])
 
-  const effectiveAutoEnable = simpleMode ? true : autoEnablePlugins
+  const effectiveAutoEnable = autoEnablePlugins
 
   const requiredPlugins = useMemo(
     () => detectRequiredPluginsForPack(effectivePushPack, effectivePushPack.scope, sourcePlugins),
@@ -140,17 +171,23 @@ export function PushDrawer({
   )
 
   useEffect(() => {
-    if (!open) return
-    const okCount = inspections.filter(i => i.ok).length
-    const next: Record<string, PushTargetDecision> = {}
-    for (const insp of inspections) {
-      const preselected =
-        insp.ok && (dirty || !sourceAgentKey || okCount <= 1 || insp.target.key !== sourceAgentKey)
-      next[insp.target.key] = defaultDecision(preselected)
+    if (open) {
+      setAutoEnablePlugins(false)
+      setDecisions({})
+      setOutcomes({})
     }
-    setDecisions(next)
-    setOutcomes({})
-  }, [open, inspections, sourceAgentKey, dirty])
+  }, [open])
+
+  // A background refresh must never expand the user's selection or erase the last result.
+  useEffect(() => {
+    if (!open || loadingFleet || running) return
+    setDecisions(prev => {
+      const keep = new Set(inspections.filter(i => i.ok).map(i => i.target.key))
+      return Object.keys(prev).some(k => !keep.has(k))
+        ? Object.fromEntries(Object.entries(prev).filter(([key]) => keep.has(key)))
+        : prev
+    })
+  }, [open, loadingFleet, running, inspections])
 
   const groupedByMachine = useMemo(() => {
     const map = new Map<
@@ -203,7 +240,43 @@ export function PushDrawer({
     return map
   }, [decisions, inspections, effectivePushPack, profilesByMachine, effectiveAutoEnable, sourcePlugins])
 
-  const selectedCount = Object.values(decisions).filter(d => d.selected).length
+  const selection = useMemo(() => inspections.filter(i => i.ok && decisions[i.target.key]?.selected),
+    [inspections, decisions])
+  const selectedCount = selection.length
+  const blocked = selection.some(i => preflightMap.get(i.target.key)?.some(v => v.severity === 'error'))
+  const request = useMemo(() => ({ selection, pack: effectivePushPack, decisions }),
+    [selection, effectivePushPack, decisions])
+  const [comparison, setComparison] = useState<{ request: typeof request; byKey: Record<string, Preview> }>()
+  const previews = comparison?.request === request ? comparison.byKey : {}
+  useEffect(() => {
+    if (!open || !request.selection.length || loadingFleet || running || blocked) return
+    let cancelled = false
+    let cursor = 0
+    // Bound RPC fan-out. Discard stale responses after any change to targets or overrides.
+    const compare = async () => {
+      while (!cancelled && cursor < request.selection.length) {
+        const inspection = request.selection[cursor++]
+        const key = inspection.target.key
+        let preview: Preview
+        try {
+          preview = { changes: await previewTargetChanges(inspection, request.pack, request.decisions[key]) }
+        } catch (error) {
+          preview = { changes: [], error: error instanceof Error ? error.message : 'Could not compare settings.' }
+        }
+        if (!cancelled) setComparison(prev => ({
+          request, byKey: { ...(prev?.request === request ? prev.byKey : {}), [key]: preview }
+        }))
+      }
+    }
+    for (let i = 0; i < Math.min(3, request.selection.length); i++) void compare()
+    return () => { cancelled = true }
+  }, [open, request, loadingFleet, running, blocked])
+  const ready = !loadingFleet && !blocked && selection.every(i => {
+    const preview = previews[i.target.key]
+    return preview && !preview.error
+  })
+  const changed = selection.filter(i => previews[i.target.key]?.changes.length)
+  const canApply = !running && ready && changed.length > 0
 
   const toggleTarget = (key: string, checked: boolean) => {
     setDecisions(prev => ({
@@ -271,6 +344,8 @@ export function PushDrawer({
   }
 
   const executePush = async () => {
+    if (!canApply) return
+    const toApply = Object.fromEntries(changed.map(i => [i.target.key, decisions[i.target.key]]))
     setRunning(true)
     setOutcomes({})
     try {
@@ -278,7 +353,7 @@ export function PushDrawer({
         ctx,
         inspections,
         effectivePushPack,
-        decisions,
+        toApply,
         outcome => {
           setOutcomes(prev => ({ ...prev, [outcome.targetKey]: outcome }))
         },
@@ -296,6 +371,7 @@ export function PushDrawer({
         )
         onInspectionsUpdated(fresh)
       }
+      setDecisions({})
       onPushCompleted()
     } finally {
       setRunning(false)
@@ -305,7 +381,7 @@ export function PushDrawer({
   const outcomeList = Object.values(outcomes)
 
   return (
-    <Dialog onOpenChange={onOpenChange} open={open}>
+    <Dialog onOpenChange={next => { if (!running) onOpenChange(next) }} open={open}>
       <DialogContent className="fmm-dialog-wide">
         <DialogHeader>
           <DialogTitle>{t('push.title')}</DialogTitle>
@@ -317,28 +393,19 @@ export function PushDrawer({
         <ScrollArea className="fmm-push-scroll">
           {/* Required Plugins Auto-Enable */}
           {requiredPlugins.length > 0 ? (
-            simpleMode ? (
-              <div className="fmm-banner-info mb-4">
-                <Codicon name="info" size="0.9rem" />
-                <span>
-                  Required plugins ({requiredPlugins.map(p => p.name).join(', ')}) will be installed and enabled automatically on selected agents.
-                </span>
-              </div>
-            ) : (
               <div className="fmm-flat-group mb-4">
                 <div className="fmm-flat-row">
                   <div className="w-full">
                     <ToggleRow
                       checked={autoEnablePlugins}
-                      description={`Ensures ${requiredPlugins.map(p => p.name).join(', ')} are installed and enabled on selected agents before applying settings.`}
+                      description={`Allow Hermes to install or enable ${requiredPlugins.map(p => p.name).join(', ')} on selected agents. Restoring model settings will leave plugins installed.`}
                       disabled={running}
-                      label="Auto-install & enable required plugins on destination agents"
+                      label="Install and enable required plugins for this push"
                       onChange={setAutoEnablePlugins}
                     />
                   </div>
                 </div>
               </div>
-            )
           ) : null}
 
           {/* Optional Primary Agent Model & Fallbacks Copy (Simple Mode) */}
@@ -385,17 +452,17 @@ export function PushDrawer({
             <div className="flex flex-wrap items-center gap-1.5">
               {sourceAgentKey ? (
                 <Button disabled={running} onClick={() => selectPreset('others')} size="xs" type="button" variant="outline">
-                  All Other Agents
+                  All other agents
                 </Button>
               ) : null}
               <Button disabled={running} onClick={() => selectPreset('all')} size="xs" type="button" variant="outline">
-                All Agents
+                All agents
               </Button>
               <Button disabled={running} onClick={() => selectPreset('none')} size="xs" type="button" variant="ghost">
                 Clear
               </Button>
               {groups.length > 0 ? (
-                <Select onValueChange={applyGroup}>
+                <Select disabled={running} onValueChange={applyGroup}>
                   <SelectTrigger className="w-44" size="sm">
                     <SelectValue placeholder="Saved group…" />
                   </SelectTrigger>
@@ -432,7 +499,7 @@ export function PushDrawer({
               </h3>
               <Button disabled={running} onClick={onRefreshFleet} size="xs" type="button" variant="ghost">
                 <Codicon name="refresh" size="0.8rem" />
-                <span>Refresh Agents</span>
+                <span>Refresh agents</span>
               </Button>
             </div>
 
@@ -472,9 +539,7 @@ export function PushDrawer({
                     {machine.items.map(insp => {
                       const tInfo = insp.target
                       const dec = decisions[tInfo.key] ?? defaultDecision(false)
-                      const issues = (preflightMap.get(tInfo.key) ?? []).filter(
-                        i => i.severity === 'error' || i.code === 'missing_credentials' || i.code === 'missing_advanced_delegation'
-                      )
+                      const issues = preflightMap.get(tInfo.key) ?? []
                       const outcome = outcomes[tInfo.key]
                       const isSource = tInfo.key === sourceAgentKey
 
@@ -484,6 +549,7 @@ export function PushDrawer({
                             <div className="flex flex-wrap items-center justify-between gap-3">
                               <div className="flex min-w-0 items-center gap-2.5">
                                 <Checkbox
+                                  aria-label={`Select ${tInfo.handle}`}
                                   checked={dec.selected}
                                   disabled={running || !insp.ok}
                                   onCheckedChange={v => toggleTarget(tInfo.key, v === true)}
@@ -556,9 +622,15 @@ export function PushDrawer({
                                     key={idx}
                                   >
                                     <span className="min-w-0 flex-1">{issue.message}</span>
-                                    <div className="flex shrink-0 items-center gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {issue.canKeepDefaultDelegation ? (
+                                        <Button disabled={running} size="xs" type="button" variant="outline"
+                                          onClick={() => setDecisions(prev => ({
+                                            ...prev, [tInfo.key]: { ...dec, keepDefaultDelegation: true }
+                                          }))}>Use default delegation</Button>
+                                      ) : null}
                                       {issue.canSkipPlane ? (
-                                        <Button
+                                        <Button disabled={running}
                                           onClick={() =>
                                             setDecisions(prev => ({
                                               ...prev,
@@ -576,7 +648,7 @@ export function PushDrawer({
                                         </Button>
                                       ) : null}
                                       {issue.code === 'missing_credentials' && issue.provider ? (
-                                        <Select
+                                        <Select disabled={running}
                                           onValueChange={newProv =>
                                             setDecisions(prev => ({
                                               ...prev,
@@ -588,7 +660,7 @@ export function PushDrawer({
                                           }
                                           value={dec.providerRemap[issue.provider] ?? ''}
                                         >
-                                          <SelectTrigger className="w-36" size="sm">
+                                          <SelectTrigger className="w-48" size="sm">
                                             <SelectValue placeholder="Remap provider…" />
                                           </SelectTrigger>
                                           <SelectContent>
@@ -606,6 +678,16 @@ export function PushDrawer({
                               </div>
                             ) : null}
 
+                            {dec.selected && !blocked ? (
+                              <ChangeList preview={previews[tInfo.key]} fallback={insp.tier === 'B'} />
+                            ) : null}
+                            {dec.selected && (dec.keepDefaultDelegation || Object.keys(dec.skipPlanes).length ||
+                              Object.keys(dec.providerRemap).length) ? (
+                              <Button disabled={running} size="xs" variant="ghost" type="button"
+                                onClick={() => setDecisions(prev => ({ ...prev, [tInfo.key]: defaultDecision(true) }))}>
+                                Reset overrides
+                              </Button>
+                            ) : null}
                             {/* Outcome Message */}
                             {outcome?.message && outcome.status !== 'skipped' ? (
                               <div className="mt-1.5 pl-7 text-xs text-muted-foreground">
@@ -631,12 +713,20 @@ export function PushDrawer({
         </ScrollArea>
 
         <DialogFooter>
+          <span className="fmm-push-summary" role="status">
+            {running ? 'Applying settings…' : blocked ? 'Resolve errors before applying.'
+              : !selectedCount ? 'Select at least one destination.'
+                : !ready ? 'Check the preview for each selected agent.'
+                  : !changed.length ? 'All selected agents match.'
+                    : selectedCount === 1 ? '1 agent will be updated.'
+                      : `${changed.length} of ${selectedCount} agents will be updated.`}
+          </span>
           <Button disabled={running} onClick={() => onOpenChange(false)} type="button" variant="outline">
             Close
           </Button>
-          <Button disabled={running || selectedCount === 0} onClick={executePush} type="button">
+          <Button disabled={!canApply} onClick={executePush} type="button">
             <Codicon name={running ? 'loading' : 'cloud-upload'} size="0.85rem" spinning={running} />
-            <span>{running ? t('push.pushing') : `${t('push.runPush')} (${selectedCount})`}</span>
+            <span>{running ? t('push.pushing') : changed.length ? `Apply to ${changed.length} agent${changed.length === 1 ? '' : 's'}` : t('push.runPush')}</span>
           </Button>
         </DialogFooter>
       </DialogContent>

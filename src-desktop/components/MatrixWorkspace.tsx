@@ -159,6 +159,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const [pack, setPack] = useState<ModelMatrixPack>(() =>
     createBlankPack('live-routing', 'Loading Agent…')
   )
+  const [hasSource, setHasSource] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [selectedAgentKey, setSelectedAgentKey] = useState('')
   const [loadingAgent, setLoadingAgent] = useState(false)
@@ -169,7 +170,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const dirtyRef = useRef(false)
   dirtyRef.current = dirty
 
-  // Save Profile dialog
+  // Save preset dialog
   const [saveOpen, setSaveOpen] = useState(false)
   const [saveTitle, setSaveTitle] = useState('')
   const [saveDesc, setSaveDesc] = useState('')
@@ -249,7 +250,6 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const loadAgentIntoDisplay = useCallback(
     async (target: FleetTarget, notify = false) => {
       const seq = ++loadSeqRef.current
-      setSelectedAgentKey(target.key)
       setLoadingAgent(true)
       try {
         // Fast foreground config load (~25ms) — never blocked on slow provider/plugin probes
@@ -259,6 +259,9 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           host.notifyError(insp.error || `Could not read settings from ${target.handle}`, 'Load Failed')
           return
         }
+        setSelectedAgentKey(target.key)
+        setHasSource(true)
+        setSourcePlugins([])
         setLiveSourceInspection(insp)
         upsertInspections([insp])
         const title = target.displayName || target.targetProfile
@@ -273,7 +276,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         if (notify) {
           host.notify({
             kind: 'success',
-            title: 'Agent Loaded',
+            title: 'Agent loaded',
             message: `Loaded live model routing from ${title} (${target.handle})`
           })
         }
@@ -309,8 +312,14 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   }, [preferredTarget, loadAgentIntoDisplay])
 
   const selectSavedProfile = async (summary: PackSummary) => {
+    const seq = ++loadSeqRef.current
+    initialHydratedRef.current = true
+    setLoadingAgent(false)
     const loaded = await loadStoredPack(ctx, summary.name)
-    if (loaded) {
+    if (loaded && seq === loadSeqRef.current) {
+      setHasSource(true)
+      setSourcePlugins([])
+      setLiveSourceInspection(null)
       setPack({ ...loaded, merge_mode: { ...EXACT_SYNC_MERGE, ...loaded.merge_mode } })
       setDirty(false)
       setSelectedAgentKey('')
@@ -324,13 +333,13 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   }
 
   const openSaveDialog = () => {
-    setSaveTitle(pack.title || 'My Routing Profile')
+    setSaveTitle(pack.title || 'My routing preset')
     setSaveDesc(pack.description || '')
     setSaveOpen(true)
   }
 
   const handleConfirmSaveProfile = async () => {
-    const cleanTitle = saveTitle.trim() || 'My Routing Profile'
+    const cleanTitle = saveTitle.trim() || 'My routing preset'
     const slug = slugifyProfileName(cleanTitle)
     try {
       const toSave: ModelMatrixPack = {
@@ -345,9 +354,9 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       setStoredActivePackName(ctx, saved.name)
       setSaveOpen(false)
       await qc.invalidateQueries({ queryKey: ['fmm-packs'] })
-      host.notify({ kind: 'success', title: 'Profile Saved', message: `Saved "${saved.title}"` })
+      host.notify({ kind: 'success', title: 'Preset saved', message: `Saved "${saved.title}"` })
     } catch (err) {
-      host.notifyError(err, 'Could not save profile')
+      host.notifyError(err, 'Could not save preset')
     }
   }
 
@@ -361,13 +370,13 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     if (!renameTarget) return
     const cleanTitle = renameTitle.trim()
     if (!cleanTitle) {
-      setRenameError('Enter a profile name.')
+      setRenameError('Enter a preset name.')
       return
     }
     const nextSlug = slugifyProfileName(cleanTitle)
     const existingList = packsQuery.data ?? []
     if (nextSlug !== renameTarget.name && existingList.some(p => p.name === nextSlug)) {
-      setRenameError(`A saved profile named "${cleanTitle}" already exists.`)
+      setRenameError(`A saved preset named "${cleanTitle}" already exists.`)
       return
     }
     setRenaming(true)
@@ -375,7 +384,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     try {
       const loaded = await loadStoredPack(ctx, renameTarget.name)
       if (!loaded) {
-        setRenameError('Could not load saved profile to rename.')
+        setRenameError('Could not load saved preset to rename.')
         return
       }
       const renamed = await saveStoredPack(ctx, {
@@ -393,7 +402,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       await qc.invalidateQueries({ queryKey: ['fmm-packs'] })
       host.notify({
         kind: 'success',
-        title: 'Profile Renamed',
+        title: 'Preset renamed',
         message: `Renamed "${renameTarget.title}" to "${renamed.title}"`
       })
       setRenameTarget(null)
@@ -409,6 +418,12 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       setImportError(null)
       const parsed = parsePackText(importText)
       const saved = await saveStoredPack(ctx, parsed)
+      ++loadSeqRef.current
+      initialHydratedRef.current = true
+      setLoadingAgent(false)
+      setHasSource(true)
+      setSourcePlugins([])
+      setLiveSourceInspection(null)
       setPack(saved)
       setDirty(false)
       setSelectedAgentKey('')
@@ -416,7 +431,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       setImportOpen(false)
       setImportText('')
       await qc.invalidateQueries({ queryKey: ['fmm-packs'] })
-      host.notify({ kind: 'success', title: 'Profile Imported', message: `Imported "${saved.title}"` })
+      host.notify({ kind: 'success', title: 'Preset imported', message: `Imported "${saved.title}"` })
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err))
     }
@@ -540,12 +555,12 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
               sizing="content"
               value={uiMode}
             />
-            <Button onClick={openSaveDialog} size="sm" type="button" variant={dirty ? 'secondary' : 'outline'}>
+            <Button disabled={!hasSource || loadingAgent} onClick={openSaveDialog} size="sm" type="button" variant={dirty ? 'secondary' : 'outline'}>
               <Codicon name="save" size="0.85rem" />
               <span>{t('workspace.savePack')}</span>
             </Button>
             <Button
-              disabled={errorIssues.length > 0 || loadingAgent}
+              disabled={!hasSource || errorIssues.length > 0 || loadingAgent}
               onClick={() => pushDrawerAtom.set(true)}
               size="sm"
               type="button"
@@ -565,6 +580,8 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
             <Badge size="xs" variant="muted">
               Loading…
             </Badge>
+          ) : hasSource ? (
+            <Badge size="xs" variant="muted">{selectedAgentKey ? 'From agent' : 'Saved preset'}</Badge>
           ) : null
         }
         subtitle={
@@ -572,7 +589,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
             ? `Loaded from ${pack.source_hint}`
             : t('plugin.subtitle')
         }
-        title={pack.title || t('plugin.title')}
+        title={hasSource ? pack.title : t('plugin.title')}
       />
 
       {/* Source Agent Selector + Sections Strip */}
@@ -614,7 +631,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         {uiMode === 'simple' ? (
           (packsQuery.data?.length ?? 0) > 0 ? (
             <div className="flex items-center gap-2">
-              <span className="fmm-signal">Saved Profile</span>
+              <span className="fmm-signal">Saved preset</span>
               <Select
                 onValueChange={name => {
                   const summary = (packsQuery.data ?? []).find(p => p.name === name)
@@ -623,7 +640,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 value={!selectedAgentKey ? pack.name : ''}
               >
                 <SelectTrigger className="w-52" size="sm">
-                  <SelectValue placeholder="Load saved profile…" />
+                  <SelectValue placeholder="Load saved preset…" />
                 </SelectTrigger>
                 <SelectContent>
                   {(packsQuery.data ?? []).map(summary => (
@@ -641,7 +658,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 return (
                   <div className="flex items-center gap-1">
                     <Button
-                      aria-label="Rename saved profile"
+                      aria-label="Rename saved preset"
                       onClick={() => openRenameDialog(activeSaved)}
                       size="icon-xs"
                       type="button"
@@ -650,7 +667,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                       <Codicon name="edit" size="0.8rem" />
                     </Button>
                     <Button
-                      aria-label="Delete saved profile"
+                      aria-label="Delete saved preset"
                       onClick={() => setDeleteTargetName(activeSaved.name)}
                       size="icon-xs"
                       type="button"
@@ -675,6 +692,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
             ).map(([key, label]) => (
               <button
                 className="fmm-scope-chip"
+                aria-pressed={Boolean(pack.scope[key])}
                 data-active={pack.scope[key] ? 'true' : 'false'}
                 key={key}
                 onClick={() => toggleScope(key, true)}
@@ -696,6 +714,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
             ).map(([key, label]) => (
               <button
                 className="fmm-scope-chip"
+                aria-pressed={Boolean(pack.scope[key])}
                 data-active={pack.scope[key] ? 'true' : 'false'}
                 data-optin="true"
                 key={key}
@@ -709,6 +728,28 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           </div>
         )}
       </div>
+
+      {uiMode === 'advanced' && hasSource ? (
+        <div className="fmm-sync-policy">
+          <span className="fmm-signal">Routing mode</span>
+          <Select
+            value={new Set([pack.merge_mode.auxiliary, pack.merge_mode.delegation, pack.merge_mode.moa]).size > 1
+              ? 'mixed' : pack.merge_mode.auxiliary}
+            onValueChange={v => {
+              if (v !== 'patch' && v !== 'replace') return
+              updatePack(prev => ({ ...prev, merge_mode: { ...prev.merge_mode, auxiliary: v, delegation: v, moa: v } }))
+            }}
+          >
+            <SelectTrigger size="sm" className="w-40"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="patch">Merge</SelectItem>
+              <SelectItem value="replace">Replace</SelectItem>
+              <SelectItem disabled value="mixed">Mixed</SelectItem>
+            </SelectContent>
+          </Select>
+          <span>Merge keeps extra routes and presets. Replace can remove them.</span>
+        </div>
+      ) : null}
 
       {/* Validation Banner (hard errors only) */}
       {errorIssues.length > 0 ? (
@@ -724,7 +765,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
 
       {/* Master-Detail Body */}
       <PanelBody className="fmm-panel-body">
-        {/* Left Column: Saved Profiles & Backups (Advanced mode only) */}
+        {/* Left Column: Saved presets & Backups (Advanced mode only) */}
         {uiMode === 'advanced' ? (
           <div className="fmm-rail-col">
           <div className="fmm-rail-actions">
@@ -795,12 +836,12 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                         },
                         {
                           icon: 'edit',
-                          label: 'Rename Profile',
+                          label: 'Rename preset',
                           onSelect: () => openRenameDialog(summary)
                         },
                         {
                           icon: 'trash',
-                          label: 'Delete Profile',
+                          label: 'Delete preset',
                           tone: 'danger',
                           onSelect: () => setDeleteTargetName(summary.name)
                         }
@@ -830,10 +871,10 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                 <PanelListRow
                   active={false}
                   icon="history"
-                  key={snap.snapshot_id}
+                  key={JSON.stringify([snap.connection_id, snap.profile, snap.snapshot_id])}
                   meta="Restore"
                   onSelect={() => setRestoreTarget(snap)}
-                  rowKey={snap.snapshot_id}
+                  rowKey={JSON.stringify([snap.connection_id, snap.profile, snap.snapshot_id])}
                   title={`${snap.handle || snap.profile} · ${snap.pack_name}`}
                 />
               ))
@@ -844,6 +885,12 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
 
         {/* Center/Main Stage */}
         <PanelDetail>
+          {!hasSource ? (
+            <div className="fmm-banner-info" role="status">
+              {loadingAgent || targetsQuery.isFetching ? 'Reading agent settings…'
+                : 'Choose a connected agent or a saved preset to start. Use Advanced to import a preset.'}
+            </div>
+          ) : <>
           <div className="fmm-tabs-bar">
             <Tabs onValueChange={v => setActiveTab(v as MainTab)} value={activeTab}>
               <TabsList>
@@ -924,21 +971,22 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
               />
             ) : null}
           </div>
+          </>}
         </PanelDetail>
       </PanelBody>
 
-      {/* Save Settings Profile Dialog */}
+      {/* Save preset Dialog */}
       <Dialog onOpenChange={setSaveOpen} open={saveOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Save Settings Profile</DialogTitle>
+            <DialogTitle>Save preset</DialogTitle>
             <DialogDescription>
-              Saves these model routing settings as a reusable, secret-free profile you can load and push anytime.
+              Save these settings for reuse. Presets exclude credential values.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 py-2">
             <div>
-              <div className="fmm-signal mb-1">Profile Name</div>
+              <div className="fmm-signal mb-1">Preset name</div>
               <Input
                 onChange={e => setSaveTitle(e.target.value)}
                 placeholder="e.g. Kosmos Standard"
@@ -959,7 +1007,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
               Cancel
             </Button>
             <Button disabled={!saveTitle.trim()} onClick={handleConfirmSaveProfile} type="button">
-              Save Profile
+              Save preset
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -971,14 +1019,14 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           <DialogHeader>
             <DialogTitle>{t('library.importBtn')}</DialogTitle>
             <DialogDescription>
-              Paste YAML or JSON profile content. Literal secrets are automatically stripped on import.
+              Paste a YAML or JSON preset. Remove any private values before importing.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 py-2">
             <Textarea
               className="fmm-mono fmm-textarea-import"
               onChange={e => setImportText(e.target.value)}
-              placeholder="Paste settings profile YAML or JSON…"
+              placeholder="Paste preset YAML or JSON…"
               value={importText}
             />
             {importError ? <div className="fmm-banner-danger">{importError}</div> : null}
@@ -988,7 +1036,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
               Cancel
             </Button>
             <Button disabled={!importText.trim()} onClick={handleImport} type="button">
-              Import Profile
+              Import preset
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -998,7 +1046,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       <Dialog onOpenChange={open => !open && setExportPack(null)} open={exportPack !== null}>
         <DialogContent className="fmm-dialog-md">
           <DialogHeader>
-            <DialogTitle>Export Profile · {exportPack?.title}</DialogTitle>
+            <DialogTitle>Export preset · {exportPack?.title}</DialogTitle>
             <DialogDescription>
               Secret-free portable bundle (raw API keys removed; only symbolic ${'{ENV_VAR}'} refs kept).
             </DialogDescription>
@@ -1034,17 +1082,17 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         </DialogContent>
       </Dialog>
 
-      {/* Rename Saved Profile Dialog */}
+      {/* Rename Saved preset Dialog */}
       <Dialog onOpenChange={open => !open && !renaming && setRenameTarget(null)} open={renameTarget !== null}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Rename Saved Profile</DialogTitle>
+            <DialogTitle>Rename Saved preset</DialogTitle>
             <DialogDescription>
               Updates the name of "{renameTarget?.title ?? ''}". Live agent configs are not modified.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 py-2">
-            <div className="fmm-signal">New Profile Name</div>
+            <div className="fmm-signal">New preset name</div>
             <Input
               autoFocus
               disabled={renaming}
@@ -1072,27 +1120,27 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
               onClick={() => void handleConfirmRenameProfile()}
               type="button"
             >
-              {renaming ? 'Renaming…' : 'Rename Profile'}
+              {renaming ? 'Renaming…' : 'Rename preset'}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Delete Profile Confirmation */}
+      {/* Delete preset Confirmation */}
       <ConfirmDialog
-        confirmLabel="Delete Profile"
-        description={`Remove saved profile "${deleteTargetName ?? ''}"? Live agent configs are not modified.`}
+        confirmLabel="Delete preset"
+        description={`Remove saved preset "${deleteTargetName ?? ''}"? Live agent configs are not modified.`}
         destructive
         onClose={() => setDeleteTargetName(null)}
         onConfirm={async () => {
           if (!deleteTargetName) return
           await deleteStoredPack(ctx, deleteTargetName)
           await qc.invalidateQueries({ queryKey: ['fmm-packs'] })
-          host.notify({ kind: 'info', title: 'Profile Deleted', message: `Deleted "${deleteTargetName}"` })
+          host.notify({ kind: 'info', title: 'Preset deleted', message: `Deleted "${deleteTargetName}"` })
           setDeleteTargetName(null)
         }}
         open={deleteTargetName !== null}
-        title="Delete Saved Profile?"
+        title="Delete saved preset?"
       />
 
       {/* Restore Backup Confirmation */}
@@ -1102,7 +1150,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           restoreTarget
             ? `Restore ${restoreTarget.handle || restoreTarget.profile} to its backup from ${new Date(
                 restoreTarget.created_at
-              ).toLocaleString()}? Existing API keys on the agent are preserved.`
+              ).toLocaleString()}? This replaces the backed-up sections, including any later edits. It does not uninstall plugins.`
             : ''
         }
         onClose={() => setRestoreTarget(null)}
@@ -1125,7 +1173,6 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
       {/* Push Settings to Agents Modal */}
       <PushDrawer
         ctx={ctx}
-        dirty={dirty}
         inspections={inspections}
         loadingFleet={fleetQuery.isFetching}
         onInspectionsUpdated={upsertInspections}
@@ -1137,7 +1184,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         onRefreshFleet={() => {
           void fleetQuery.refetch()
         }}
-        open={pushOpen}
+        open={pushOpen && hasSource && !loadingAgent}
         pack={pack}
         simpleMode={uiMode === 'simple'}
         sourceAgentKey={selectedAgentKey || undefined}

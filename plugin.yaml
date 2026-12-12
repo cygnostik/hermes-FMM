@@ -1,6 +1,6 @@
 name: fleet-model-matrix
-version: "1.0.0"
-description: "Manage, diff, push, and roll back Auxiliary, Delegation model_map, and MoA presets across local profiles and connected machines."
+version: "1.1.0"
+description: "Compare and sync model settings across Hermes agents. Preview each change and restore previous settings from backups."
 author: "cygnostik"
 license: "MIT"
 requires_hermes: ">=1.0.0"
@@ -16,7 +16,3 @@ config_schema:
     type: int
     default: 25
     description: "Maximum pre-change rollback snapshots retained per profile."
-  protect_main_model_by_default:
-    type: bool
-    default: true
-    description: "Keep main agent model/provider unchecked by default when pushing fleet routing packs."

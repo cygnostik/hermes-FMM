@@ -262,8 +262,11 @@ class TestStorageAndSnapshots(unittest.TestCase):
         )
         snap_dir = self.base_dir / "snapshots"
         snap_file = snap_dir / f"{s1['snapshot_id']}.json"
-        self.assertEqual(stat.S_IMODE(snap_dir.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(snap_file.stat().st_mode), 0o600)
+        self.assertTrue(snap_dir.is_dir() and snap_file.is_file())
+        # NTFS permissions use ACLs. Windows stat() synthesizes POSIX mode bits.
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(snap_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(snap_file.stat().st_mode), 0o600)
 
         # Untouched section excluded & secrets scrubbed
         self.assertNotIn("agent", s1["sections"])
@@ -299,8 +302,10 @@ class TestStorageAndSnapshots(unittest.TestCase):
                 _sample_pack("nested-pack"), overwrite=True, base_dir=nested_base
             )
             self.assertEqual(saved["name"], "nested-pack")
-            self.assertEqual(stat.S_IMODE(nested_base.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE((nested_base / "packs").stat().st_mode), 0o700)
+            self.assertTrue((nested_base / "packs").is_dir())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(nested_base.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((nested_base / "packs").stat().st_mode), 0o700)
 
             # Calling again when directories already exist must not raise FileExistsError
             self.assertEqual(len(storage.list_packs(base_dir=nested_base)), 1)
@@ -326,7 +331,7 @@ class TestAtomicWriterAndRollback(unittest.TestCase):
             "agent": {"max_turns": 30},
             "auxiliary": {
                 "vision": {
-                    "provider": "openrouter",
+                    "provider": "google-ai-ultra",
                     "model": "old-vision",
                     "api_key": "sk-target-vision-secret",
                     "download_timeout": 45,

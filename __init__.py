@@ -24,7 +24,7 @@ except ImportError:
     _hermes_config = None  # type: ignore[assignment]
 
 PLUGIN_ID = "fleet-model-matrix"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 NON_INTERACTIVE_REFUSAL = (
     "Refusing interactive prompt in non-interactive mode; pass --yes."
 )
@@ -429,6 +429,7 @@ def register(ctx: PluginContext) -> None:
         try:
             res = writer.rollback_from_snapshot(
                 snapshot_id,
+                profile_name=_get_profile_name(ctx),
                 expected_mtime=params.get("expected_mtime"),
                 base_dir=base_dir,
             )
@@ -753,7 +754,7 @@ def register(ctx: PluginContext) -> None:
 
             if cmd == "rollback":
                 if getattr(args, "list", False):
-                    snaps = storage.list_snapshots(base_dir=base_dir)
+                    snaps = storage.list_snapshots(profile=profile_name, base_dir=base_dir)
                     if json_mode:
                         _emit_json({"ok": True, "snapshots": snaps})
                     elif not snaps:
@@ -774,11 +775,11 @@ def register(ctx: PluginContext) -> None:
                 )
                 snap_id = str(getattr(args, "snapshot_id", "") or "").strip()
                 if not snap_id:
-                    snaps = storage.list_snapshots(base_dir=base_dir)
+                    snaps = storage.list_snapshots(profile=profile_name, base_dir=base_dir)
                     if not snaps:
                         raise FileNotFoundError("No rollback snapshots available.")
                     snap_id = str(snaps[0]["snapshot_id"])
-                res = writer.rollback_from_snapshot(snap_id, base_dir=base_dir)
+                res = writer.rollback_from_snapshot(snap_id, profile_name=profile_name, base_dir=base_dir)
                 if json_mode:
                     _emit_json(res)
                 elif res.get("ok"):
@@ -898,11 +899,11 @@ def register(ctx: PluginContext) -> None:
             snap_id = tokens[1].strip() if len(tokens) >= 2 else ""
             try:
                 if not snap_id:
-                    snaps = storage.list_snapshots(base_dir=base_dir)
+                    snaps = storage.list_snapshots(profile=profile_name, base_dir=base_dir)
                     if not snaps:
                         return "No rollback snapshots available."
                     snap_id = str(snaps[0]["snapshot_id"])
-                res = writer.rollback_from_snapshot(snap_id, base_dir=base_dir)
+                res = writer.rollback_from_snapshot(snap_id, profile_name=profile_name, base_dir=base_dir)
             except Exception as exc:
                 return f"Rollback failed: {exc}"
             if not res.get("ok"):

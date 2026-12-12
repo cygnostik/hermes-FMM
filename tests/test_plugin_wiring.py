@@ -61,7 +61,6 @@ class FakePluginContext:
         self.skills: dict[str, dict[str, Any]] = {}
         self.config: dict[str, Any] = {
             "max_snapshots_per_profile": 25,
-            "protect_main_model_by_default": True,
         }
         self.ask_choice_return: Any = None
         self.ask_choice_calls: list[tuple[str, list[str]]] = []
@@ -118,8 +117,8 @@ class TestPluginWiring(unittest.TestCase):
             {
                 "auxiliary": {
                     "vision": {
-                        "provider": "openrouter",
-                        "model": "qwen/qwen2.5-vl",
+                        "provider": "google-ai-ultra",
+                        "model": "gemini-previous",
                         "api_key": "sk-live-secret-key",
                         "download_timeout": 30,
                     }
@@ -442,26 +441,67 @@ class TestPluginWiring(unittest.TestCase):
             )
             self.assertTrue(rb["ok"])
 
+    def test_dashboard_shares_agent_storage_and_reads_legacy_history(self) -> None:
+        self.ctx.rpcs["save_pack"]({"pack": _sample_pack("agent-pack")})
+        legacy_dir = self.data_dir.parent / storage.PLUGIN_ID
+        storage.save_pack(_sample_pack("legacy-pack"), base_dir=legacy_dir)
+        legacy_snapshot = storage.create_snapshot("default", {}, ["auxiliary"], base_dir=legacy_dir)
+
+        with (
+            mock.patch.object(plugin_api, "PluginState", return_value=self.ctx.state),
+            mock.patch.object(plugin_api, "_dashboard_profile_name", return_value="citadel"),
+            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
+            mock.patch.object(writer, "_is_advanced_delegation_active", return_value=True),
+        ):
+            packs = plugin_api.api_list_packs()["packs"]
+            self.assertEqual({pack["name"] for pack in packs}, {"agent-pack", "legacy-pack"})
+            self.assertTrue(plugin_api.api_preview_pack({"pack_name": "legacy-pack"})["ok"])
+            plugin_api.api_save_pack({"pack": _sample_pack("dashboard-pack")})
+            self.assertTrue(self.ctx.rpcs["get_pack"]({"name": "dashboard-pack"})["ok"])
+
+            applied = plugin_api.api_apply_pack({"pack_name": "agent-pack", "profile_name": "default"})
+            self.assertTrue(applied["ok"])
+            shared = self.ctx.rpcs["list_snapshots"]({"profile": "citadel"})["snapshots"]
+            self.assertEqual([snap["snapshot_id"] for snap in shared], [applied["snapshot_id"]])
+            self.assertEqual(
+                {snap["snapshot_id"] for snap in plugin_api.api_list_snapshots()["snapshots"]},
+                {applied["snapshot_id"], legacy_snapshot["snapshot_id"]},
+            )
+
     @unittest.skipUnless(plugin_api.HAS_FASTAPI, "fastapi is not installed in base environment")
     def test_dashboard_fastapi_router_endpoints(self) -> None:
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        assert plugin_api.router is not None
-        app = FastAPI()
-        app.include_router(plugin_api.router, prefix="/api/plugins/fleet-model-matrix")
-        client = TestClient(app)
+        # Both Hermes dashboard loaders execute the file as a top-level module.
+        module_name = "hermes_dashboard_plugin_fleet-model-matrix"
+        spec = importlib.util.spec_from_file_location(
+            module_name, PLUGIN_ROOT / "dashboard" / "plugin_api.py"
+        )
+        assert spec is not None and spec.loader is not None
+        dashboard = importlib.util.module_from_spec(spec)
+        original_path = sys.path.copy()
+        original_core = sys.modules.get("core")
+        with mock.patch.dict(sys.modules, {module_name: dashboard}):
+            spec.loader.exec_module(dashboard)
+            self.assertEqual(sys.path, original_path)
+            self.assertIs(sys.modules.get("core"), original_core)
+            self.assertIsNot(dashboard.writer, writer)
 
-        with (
-            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
-            mock.patch.object(writer, "_is_advanced_delegation_active", return_value=True),
-            mock.patch.object(
-                storage, "get_storage_dir", return_value=self.data_dir
-            ),
-        ):
-            resp = client.get("/api/plugins/fleet-model-matrix/status")
-            self.assertEqual(resp.status_code, 200)
-            self.assertTrue(resp.json()["ok"])
+            app = FastAPI()
+            app.include_router(dashboard.router, prefix="/api/plugins/fleet-model-matrix")
+            with (
+                mock.patch.object(dashboard, "PluginState", return_value=self.ctx.state),
+                mock.patch.object(dashboard.writer, "_hermes_config", self.fake_cfg),
+                mock.patch.object(
+                    dashboard.writer, "_is_advanced_delegation_active", return_value=True
+                ),
+                mock.patch.object(dashboard.storage, "get_storage_dir", return_value=self.data_dir),
+                TestClient(app) as client,
+            ):
+                resp = client.get("/api/plugins/fleet-model-matrix/status")
+                self.assertEqual(resp.status_code, 200)
+                self.assertTrue(resp.json()["ok"])
 
     def test_profile_name_resolved_from_data_dir_without_profile_name_attr(self) -> None:
         """Real Hermes PluginContext has no profile_name attribute; resolve profile from data_dir."""

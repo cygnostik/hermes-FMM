@@ -123,6 +123,22 @@ AUX_GLOBAL_KEYS: tuple[str, ...] = (
     "stream_only_base_urls",
 )
 
+_AUX_TIMEOUT_DEFAULTS = {
+    "approval": 30,
+    "curator": 600,
+    "goal_judge": 60,
+    "group_router": 20,
+    "kanban_decomposer": 180,
+    "mcp": 30,
+    "memory_query_rewrite": 8,
+    "moa_aggregator": 900,
+    "moa_reference": 900,
+    "monitor": 60,
+    "profile_describer": 60,
+    "title_generation": 30,
+    "tts_audio_tags": 30,
+}
+
 RETIRED_AUX_SLOTS: tuple[str, ...] = (
     "web_extract",
     "session_search",
@@ -278,14 +294,18 @@ def is_env_template(value: Any) -> bool:
     return isinstance(value, str) and bool(ENV_TEMPLATE_RE.match(value.strip()))
 
 
+def _is_auth_header(name: str) -> bool:
+    key = name.strip().lower()
+    return key in AUTH_HEADER_NAMES or any(
+        marker in key for marker in ("token", "secret", "auth", "api-key", "api_key")
+    )
+
+
 def _strip_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for k, v in headers.items():
         k_str = str(k)
-        k_low = k_str.strip().lower()
-        if k_low in AUTH_HEADER_NAMES or any(
-            marker in k_low for marker in ("token", "secret", "auth", "api-key", "api_key")
-        ):
+        if _is_auth_header(k_str):
             if is_env_template(v):
                 cleaned[k_str] = v.strip()
             continue
@@ -473,7 +493,7 @@ def _default_aux_slot(slot_name: str) -> dict[str, Any]:
         "model": "",
         "base_url": "",
         "api_key": "",
-        "timeout": 30 if slot_name == "title_generation" else 120,
+        "timeout": _AUX_TIMEOUT_DEFAULTS.get(slot_name, 120),
     }
     if slot_name in ("moa_reference", "moa_aggregator"):
         slot["reasoning_effort"] = False
@@ -517,21 +537,14 @@ def reset_aux_slot_to_auto(
 
 def _normalize_aux_slot(slot_name: str, raw_slot: Mapping[str, Any]) -> dict[str, Any]:
     slot = strip_secrets(dict(raw_slot))
-    prov_raw = slot.get("provider")
-    prov = str(prov_raw).strip() if prov_raw is not None else "auto"
-    if not prov:
-        prov = "auto"
-    slot["provider"] = prov
-    if prov.lower() == "auto":
-        slot["provider"] = "auto"
-        slot["model"] = ""
-        slot["base_url"] = ""
-    else:
-        slot["model"] = str(slot.get("model") or "").strip()
-        if "base_url" in slot and slot["base_url"] is not None:
-            slot["base_url"] = str(slot["base_url"]).strip()
-        elif "base_url" in raw_slot:
-            slot["base_url"] = ""
+    # Sparse slots are field-level patches. Hermes also honors explicit model
+    # and authenticated endpoint overrides on an auto-provider slot.
+    if "provider" in slot:
+        provider = str(slot["provider"] or "").strip()
+        slot["provider"] = "auto" if provider.lower() in ("", "auto") else provider
+    for key in ("model", "base_url"):
+        if key in slot:
+            slot[key] = str(slot[key] or "").strip()
 
     if "api_key" in slot:
         ak = slot["api_key"]

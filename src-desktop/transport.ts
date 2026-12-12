@@ -31,6 +31,7 @@ import {
 import type {
   AgentPluginRow,
   AuxSlotConfig,
+  DiffItem,
   FleetTarget,
   ModelMatrixPack,
   PackScope,
@@ -454,6 +455,9 @@ export async function inspectTarget(
       }
     }
 
+    if (hasPluginRpc && !tierAState) {
+      throw new Error('The agent did not return its routing settings. Refresh before syncing.')
+    }
     if (tierAState) {
       if (typeof tierAState.mtime === 'number') mtime = tierAState.mtime
       const tierASections: Record<string, unknown> = {}
@@ -491,7 +495,7 @@ export async function inspectTarget(
         const cliCfg = await fetchCliJsonConfig(target.route, reqOpts)
         if (cliCfg) {
           safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
-        } else if (fullRes === null) {
+        } else {
           throw new Error(`Could not read config from ${target.handle} (gateway timed out and CLI fallback unavailable).`)
         }
       }
@@ -534,7 +538,7 @@ export async function inspectTarget(
     return {
       target,
       ok: true,
-      tier: hasPluginRpc ? 'A' : 'B',
+      tier: tierAState ? 'A' : 'B',
       mtime,
       rawConfig: safeConfig,
       normalizedAux: normalizeAuxiliary(safeConfig.auxiliary),
@@ -733,70 +737,24 @@ export async function ensureRequiredPluginsOnTarget(
       continue
     }
 
-    if (existing) {
-      let enabledOk = false
-      try {
-        const res = await host.requestProfile<{ ok?: boolean }>(
-          routeArg,
-          'plugins.manage',
-          { action: 'toggle', key: existing.key || existing.name, enable: true },
-          20_000,
-          { spawnPriority: 'foreground' }
-        )
-        enabledOk = res?.ok !== false
-      } catch {
-        enabledOk = false
-      }
-      if (!enabledOk) {
-        const cliRes = await host.requestProfile<{ code?: number; output?: string; blocked?: boolean }>(
-          routeArg,
-          'cli.exec',
-          { argv: ['-p', route.targetProfile, 'plugins', 'enable', '--no-allow-tool-override', req.name] },
-          20_000,
-          { spawnPriority: 'foreground' }
-        )
-        if (cliRes?.blocked || cliRes?.code !== 0) {
-          throw new Error(`Could not enable plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`)
-        }
-      }
-      activated.push(req.name)
-    } else {
-      let installedOk = false
-      try {
-        const installParams: Record<string, unknown> = {
-          action: 'install',
-          enable: true,
-          ...(req.catalogName ? { catalog_name: req.catalogName } : { identifier: req.repo || req.name })
-        }
-        if (req.sha && !req.catalogName) {
-          installParams.ref = req.sha
-        }
-        const res = await host.requestProfile<{ ok?: boolean }>(
-          routeArg,
-          'plugins.manage',
-          installParams,
-          60_000,
-          { spawnPriority: 'foreground' }
-        )
-        installedOk = res?.ok !== false
-      } catch {
-        installedOk = false
-      }
-      if (!installedOk) {
-        const ident = req.catalogName || req.repo || req.name
-        const cliRes = await host.requestProfile<{ code?: number; output?: string; blocked?: boolean }>(
-          routeArg,
-          'cli.exec',
-          { argv: ['-p', route.targetProfile, 'plugins', 'install', '--yes-deps', '--enable', ident] },
-          60_000,
-          { spawnPriority: 'foreground' }
-        )
-        if (cliRes?.blocked || cliRes?.code !== 0) {
-          throw new Error(`Could not install plugin "${req.name}": ${cliRes?.output || `code=${String(cliRes?.code)}`}`)
-        }
-      }
-      activated.push(req.name)
+    // Respect the gateway's capability, consent and activation decisions. A
+    // rejection is final. Never retry an install via a less restrictive CLI.
+    const action = existing ? 'toggle' : 'install'
+    const res = await host.requestProfile<{
+      ok?: boolean; enabled?: boolean; restart_required?: boolean
+    }>(
+      routeArg,
+      'plugins.manage',
+      existing
+        ? { action, key: existing.key || existing.name, enable: true }
+        : { action, enable: true, catalog_name: req.catalogName || req.name },
+      existing ? 20_000 : 60_000,
+      { spawnPriority: 'foreground' }
+    )
+    if (res?.ok !== true || res.enabled === false || res.restart_required === true) {
+      throw new Error('Check ' + req.name + ' in Hermes Market, then refresh agents before applying.')
     }
+    activated.push(req.name)
   }
 
   return activated
@@ -812,9 +770,9 @@ export function evaluateTargetPreflight(
   if (!inspection.ok) {
     return inspection.preflightIssues
   }
-  const issues: PreflightIssue[] = []
+  const issues: PreflightIssue[] = [...inspection.preflightIssues]
   const { pack: effectivePack, effectiveScope } = computeTargetPackView(pack, decision)
-  const autoEnable = opts?.autoEnablePlugins !== false
+  const autoEnable = opts?.autoEnablePlugins === true
   const autoPluginNames = new Set(
     autoEnable
       ? detectRequiredPluginsForPack(effectivePack, effectiveScope, opts?.sourcePlugins ?? []).map(p => p.name)
@@ -865,12 +823,12 @@ export function evaluateTargetPreflight(
     !inspection.advancedDelegationActive
   ) {
     issues.push({
-      severity: 'warning',
+      severity: 'error',
       code: 'missing_advanced_delegation',
       plane: 'delegation',
       canSkipPlane: 'delegation',
       canKeepDefaultDelegation: true,
-      message: `advanced-delegation plugin is not active on ${inspection.target.handle}; core will fail closed on delegate_task unless backend stays "default".`
+      message: `Enable advanced-delegation on ${inspection.target.handle}, use default delegation or skip this section.`
     })
   }
 
@@ -880,7 +838,7 @@ export function evaluateTargetPreflight(
     for (const pr of profileRoutes) {
       if (allTargetsOnMachine.length > 0 && !allTargetsOnMachine.includes(pr.name)) {
         issues.push({
-          severity: 'warning',
+          severity: 'error',
           code: 'missing_profile_route',
           plane: 'delegation',
           canSkipPlane: 'delegation',
@@ -1096,15 +1054,21 @@ export async function deleteStoredPack(ctx: PluginContext, name: string): Promis
   }
 }
 
+let pendingSnapshotIndexWrite: Promise<void> = Promise.resolve()
+
 export async function saveClientSnapshot(ctx: PluginContext, snap: RollbackSnapshot): Promise<void> {
   const sanitized: RollbackSnapshot = {
     ...snap,
     sections: stripSecrets(snap.sections)
   }
   await writeJsonFile(ctx, `snapshots/${sanitized.snapshot_id}.json`, sanitized)
-  const index = await readJsonFile<RollbackSnapshot[]>(ctx, SNAPSHOTS_INDEX_FILE, [])
-  const next = [sanitized, ...index.filter(s => s.snapshot_id !== sanitized.snapshot_id)].slice(0, 100)
-  await writeJsonFile(ctx, SNAPSHOTS_INDEX_FILE, next)
+  const updateIndex = pendingSnapshotIndexWrite.then(async () => {
+    const index = await readJsonFile<RollbackSnapshot[]>(ctx, SNAPSHOTS_INDEX_FILE, [])
+    const next = [sanitized, ...index.filter(s => s.snapshot_id !== sanitized.snapshot_id)].slice(0, 100)
+    await writeJsonFile(ctx, SNAPSHOTS_INDEX_FILE, next)
+  })
+  pendingSnapshotIndexWrite = updateIndex.catch(() => {})
+  await updateIndex
 }
 
 export async function listAllSnapshots(
@@ -1112,12 +1076,14 @@ export async function listAllSnapshots(
   targets: FleetTarget[]
 ): Promise<RollbackSnapshot[]> {
   const localList = await readJsonFile<RollbackSnapshot[]>(ctx, SNAPSHOTS_INDEX_FILE, [])
-  const byId = new Map<string, RollbackSnapshot>(localList.map(s => [s.snapshot_id, s]))
-
-  // Query reachable targets for Tier-A snapshots in bounded batches
-  const reachable = targets.filter(t => t.reachable).slice(0, 12)
-  await Promise.all(
-    reachable.map(async target => {
+  const key = (snap: RollbackSnapshot) => JSON.stringify([snap.connection_id, snap.profile, snap.snapshot_id])
+  const byId = new Map<string, RollbackSnapshot>(localList.map(s => [key(s), s]))
+  const reachable = targets.filter(t => t.reachable)
+  let cursor = 0
+  // Limit concurrent reads, not the number of agents whose backups are visible.
+  await Promise.all(Array.from({ length: Math.min(3, reachable.length) }, async () => {
+    while (cursor < reachable.length) {
+      const target = reachable[cursor++]
       try {
         const res = await host.requestProfile<{ snapshots?: RollbackSnapshot[] }>(
           resolveRouteArg(target.route),
@@ -1126,20 +1092,15 @@ export async function listAllSnapshots(
           8_000
         )
         for (const snap of res?.snapshots ?? []) {
-          if (!byId.has(snap.snapshot_id)) {
-            byId.set(snap.snapshot_id, {
-              ...snap,
-              connection_id: target.connectionId,
-              handle: target.handle,
-              tier: 'A'
-            })
-          }
+          if (snap.profile !== target.targetProfile || !snap.snapshot_id) continue
+          const routed = { ...snap, connection_id: target.connectionId, handle: target.handle, tier: 'A' as const }
+          byId.set(key(routed), routed)
         }
       } catch {
-        // Target may be Tier-B
+        // The target may only support local CLI backups.
       }
-    })
-  )
+    }
+  }))
 
   return [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at))
 }
@@ -1336,28 +1297,212 @@ function buildTierBSectionCommands(
   return commands
 }
 
-async function execCliSet(
-  route: PluginProfileRoute,
-  cmd: { key: string; value: unknown; force?: boolean }
-): Promise<void> {
-  const serialized = typeof cmd.value === 'string' ? cmd.value : JSON.stringify(cmd.value)
-  const argv = ['-p', route.targetProfile, 'config', 'set']
-  if (cmd.force) argv.push('--force')
-  argv.push(cmd.key, serialized)
+const TIER_B_PLANES: PlaneKey[] = ['auxiliary', 'delegation', 'moa', 'model', 'fallback_providers', 'providers']
+const TIER_B_FOREGROUND = { spawnPriority: 'foreground' as const }
+const SAFE_CONFIG_SEGMENT = /^[A-Za-z0-9_-]+$/
+type TierBChange = NonNullable<RollbackSnapshot['tier_b_changes']>[number]
 
-  const res = await host.requestProfile<{
-    blocked?: boolean
-    code?: number
-    output?: string
-    stdout?: string
-    stderr?: string
-    error?: string
-  }>(resolveRouteArg(route), 'cli.exec', { argv }, 30_000)
+function tierBRouteMatches(target: FleetTarget): boolean {
+  return target.route.connectionId === target.connectionId && target.route.targetProfile === target.targetProfile
+}
 
-  if (res?.blocked || res?.code !== 0) {
-    const detail =
-      res?.stderr || res?.error || res?.output || res?.stdout || `cli.exec failed (code=${String(res?.code)})`
-    throw new Error(`cli.exec config set ${cmd.key} aborted: ${detail}`)
+function settingsMatch(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => settingsMatch(v, b[i]))
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keys = Object.keys(a)
+    return keys.length === Object.keys(b).length && keys.every(k =>
+      Object.hasOwn(b, k) && settingsMatch(a[k], b[k])
+    )
+  }
+  return false
+}
+
+function protectedConfigKey(key: string): boolean {
+  const leaf = key.toLowerCase().replaceAll('-', '_')
+  return PRESERVED_SECRET_FIELDS.has(leaf) ||
+    /^(?:key|apikey|passwd|authorization|bearer|jwt|headers|key_env|api_key_env)$/.test(leaf) ||
+    /_(?:key|token|secret|password)$/.test(leaf)
+}
+
+function hasProtectedConfig(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasProtectedConfig)
+  if (isPlainObject(value)) {
+    return Object.entries(value).some(([key, child]) => protectedConfigKey(key) || hasProtectedConfig(child))
+  }
+  return typeof value === 'string' &&
+    /\*{3}|\[redacted|⟨redacted|\$\{|^[^\s]{4}\.\.\.[^\s]{4}$|:\/\/[^/\s]+@|[?&](?:[^=&]*key|[^=&]*token|[^=&]*secret|password)=/i.test(value)
+}
+
+function validTierBPath(key: string): boolean {
+  const [plane, ...parts] = key.split('.')
+  return TIER_B_PLANES.includes(plane as PlaneKey) &&
+    parts.every(part => SAFE_CONFIG_SEGMENT.test(part) &&
+      !protectedConfigKey(part) && !['__proto__', 'constructor', 'prototype'].includes(part))
+}
+
+function planTierBChanges(key: string, before: unknown, after: unknown): TierBChange[] {
+  if (settingsMatch(before, after)) return []
+  const leaf = key.split('.').at(-1) ?? ''
+  if (protectedConfigKey(leaf) && (before === '' || before == null) && (after === '' || after == null)) return []
+  if (validTierBPath(key) && !hasProtectedConfig(before) && !hasProtectedConfig(after)) {
+    return [{ key, before, after }]
+  }
+
+  // Update safe siblings in place, leaving opaque credentials in Hermes. Refuse array
+  // replacements and provider/endpoint changes in blocks that carry credentials.
+  if (validTierBPath(key) && isPlainObject(before) && isPlainObject(after) &&
+    settingsMatch(before.provider, after.provider) && settingsMatch(before.base_url, after.base_url)) {
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)])
+    if ([...keys].every(part => SAFE_CONFIG_SEGMENT.test(part))) {
+      return [...keys].flatMap(part => planTierBChanges(`${key}.${part}`, before[part], after[part]))
+    }
+  }
+  throw new Error(`Tier B cannot safely change ${key} because it contains credentials or redacted values.`)
+}
+
+function tierBValueAt(config: Record<string, unknown>, key: string): unknown {
+  let value: unknown = config
+  for (const part of key.split('.')) {
+    if (!isPlainObject(value) || !Object.hasOwn(value, part)) return undefined
+    value = value[part]
+  }
+  return value
+}
+
+function tierBAddressIsUnambiguous(config: Record<string, unknown>, key: string): boolean {
+  let value: unknown = config
+  for (const part of key.split('.')) {
+    if (!isPlainObject(value) || Object.keys(value).some(k => k.startsWith(`${part}.`))) return false
+    value = Object.hasOwn(value, part) ? value[part] : undefined
+  }
+  return true
+}
+
+async function readTierBRevision(target: FleetTarget): Promise<number> {
+  const res = await host.requestProfile<{ mtime?: number }>(
+    resolveRouteArg(target.route), 'config.get', { key: 'mtime', profile: target.targetProfile }, 15_000, TIER_B_FOREGROUND
+  )
+  if (typeof res?.mtime !== 'number' || !Number.isFinite(res.mtime) || res.mtime < 0) {
+    throw new Error('Target config revision could not be read.')
+  }
+  return res.mtime
+}
+
+async function readTierBState(target: FleetTarget, checkProjection = false): Promise<{
+  config: Record<string, unknown>
+  mtime: number
+}> {
+  const mtime = await readTierBRevision(target)
+  const route = resolveRouteArg(target.route)
+  const res = await host.requestProfile<{ config?: Record<string, unknown> }>(
+    route, 'config.get', { key: 'full', profile: target.targetProfile }, 25_000, TIER_B_FOREGROUND
+  )
+  const config = res?.config
+  if (!isPlainObject(config)) throw new Error('Target config could not be read.')
+  if (checkProjection && !TIER_B_PLANES.some(plane => Object.hasOwn(config, plane))) {
+    // Empty legacy configs and the new presentation-only full projection can look alike.
+    // The legacy provider getter identifies the full-config backend without exporting secrets.
+    const legacy = await host.requestProfile<{ provider?: unknown }>(
+      route, 'config.get', { key: 'provider', profile: target.targetProfile }, 15_000, TIER_B_FOREGROUND
+    ).catch(() => null)
+    if (typeof legacy?.provider !== 'string') throw new Error('Tier B requires a complete target config read.')
+  }
+  if (await readTierBRevision(target) !== mtime) throw new Error('Target config changed during readback. Refresh and retry.')
+  return { config, mtime }
+}
+
+function tierBCliArgs(route: PluginProfileRoute, key: string, value: unknown): string[] {
+  if (!validTierBPath(key) || hasProtectedConfig(value)) throw new Error(`Unsafe Tier-B config path ${key}.`)
+  const prefix = ['-p', route.targetProfile, 'config']
+  if (value === undefined) return [...prefix, 'unset', key]
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value)
+  return [...prefix, 'set', '--force', ...(serialized.startsWith('-') ? ['--'] : []), key, serialized]
+}
+
+async function applyTierBChanges(
+  target: FleetTarget,
+  changes: TierBChange[],
+  state: { config: Record<string, unknown>; mtime: number },
+  direction: 'push' | 'rollback'
+): Promise<{ config: Record<string, unknown>; mtime: number }> {
+  const commands = changes.map(change => {
+    const before = direction === 'push' ? change.before : change.after
+    const after = direction === 'push' ? change.after : change.before
+    return { key: change.key, before, after, argv: tierBCliArgs(target.route, change.key, after) }
+  })
+  for (const command of commands) {
+    const plane = command.key.split('.')[0]
+    const fresh = await readTierBState(target, true)
+    if (fresh.mtime !== state.mtime || !settingsMatch(fresh.config[plane], state.config[plane])) {
+      throw new Error(`Target config changed before writing ${command.key}.`)
+    }
+    state = fresh
+    const current = tierBValueAt(state.config, command.key)
+    if (settingsMatch(current, command.after)) continue
+    if (!settingsMatch(current, command.before) || !tierBAddressIsUnambiguous(state.config, command.key)) {
+      throw new Error(`Target config changed before writing ${command.key}.`)
+    }
+    let result: { blocked?: boolean; code?: number }
+    try {
+      result = await host.requestProfile<typeof result>(
+        resolveRouteArg(target.route), 'cli.exec', { argv: command.argv, timeout: 25 }, 30_000, TIER_B_FOREGROUND
+      )
+    } catch {
+      throw new Error(`Tier-B CLI write for ${command.key} did not return a result.`)
+    }
+    if (result?.blocked || result?.code !== 0) throw new Error(`Tier-B CLI refused the write for ${command.key}.`)
+    state = await readTierBState(target, true)
+    if (!settingsMatch(tierBValueAt(state.config, command.key), command.after)) {
+      throw new Error(`Readback verification failed for ${command.key}.`)
+    }
+  }
+  if (commands.some(c => !settingsMatch(tierBValueAt(state.config, c.key), c.after))) {
+    throw new Error(`Config changed before ${direction} verification.`)
+  }
+  return state
+}
+
+/** Compare only the effective scope, after per-agent skips and provider remapping. */
+export async function previewTargetChanges(
+  inspection: TargetInspection, pack: ModelMatrixPack, decision: PushTargetDecision
+): Promise<DiffItem[]> {
+  const { pack: proposed, effectiveScope } = computeTargetPackView(pack, decision)
+  if (!Object.values(effectiveScope).some(Boolean)) return []
+  if (inspection.tier === 'B') {
+    const diff = buildStructuralDiff(inspection.rawConfig, proposed, effectiveScope)
+    return [...diff.changed, ...diff.added, ...diff.removed]
+  }
+  const target = inspection.target
+  const release = await retainRouteSocket(target.route, { spawnPriority: 'foreground' })
+  try {
+    type Row = { section: PlaneKey; path: string; before?: unknown; after?: unknown }
+    const result = await host.requestProfile<{
+      ok: boolean; detail?: string; managed_error?: string; issues?: {message: string}[]
+      mtime: number; diff?: { added: Row[]; changed: Row[]; removed: Row[]; total_changes: number }
+    }>(resolveRouteArg(target.route), 'plugin.fleet-model-matrix.preview_pack', {
+      profile: target.targetProfile, pack: proposed, scope: effectiveScope, merge_mode: proposed.merge_mode
+    }, 15_000, { spawnPriority: 'foreground' })
+    if (!result?.ok || !result.diff) {
+      throw new Error(result?.detail || result?.managed_error || result?.issues?.[0]?.message ||
+        'Could not preview changes. Refresh the agent and try again.')
+    }
+    if (!Number.isFinite(result.mtime) || result.mtime !== inspection.mtime) {
+      throw new Error('Settings changed since the last scan. Refresh agents before applying.')
+    }
+    const rows: DiffItem[] = []
+    for (const kind of ['changed', 'added', 'removed'] as const) {
+      for (const row of result.diff[kind]) {
+        rows.push({ plane: row.section, path: row.path, kind,
+          before: stripSecrets(row.before), after: stripSecrets(row.after) })
+      }
+    }
+    if (rows.length !== result.diff.total_changes) throw new Error('Incomplete change preview. Refresh agents.')
+    return rows
+  } finally {
+    release()
   }
 }
 
@@ -1377,6 +1522,12 @@ export async function pushPackToTarget(
   }
 
   const { pack: targetPack, effectiveScope } = computeTargetPackView(pack, decision)
+  const blocker = evaluateTargetPreflight(
+    inspection, pack, inspection.availableProfilesOnMachine, decision, opts
+  ).find(issue => issue.severity === 'error')
+  if (blocker) {
+    return { targetKey: target.key, handle: target.handle, status: 'error', message: blocker.message }
+  }
   const enabledPlanes = (Object.keys(effectiveScope) as PlaneKey[]).filter(p => effectiveScope[p])
   if (enabledPlanes.length === 0) {
     return { targetKey: target.key, handle: target.handle, status: 'skipped', message: 'All planes skipped for this target' }
@@ -1387,7 +1538,7 @@ export async function pushPackToTarget(
   try {
     // 0. Automatically install/enable any required plugins on the destination agent before pushing settings
     let enabledPlugins: string[] = []
-    if (opts?.autoEnablePlugins !== false) {
+    if (opts?.autoEnablePlugins === true) {
       const requiredPlugins = detectRequiredPluginsForPack(
         targetPack,
         effectiveScope,
@@ -1398,31 +1549,31 @@ export async function pushPackToTarget(
       }
     }
 
-    // If enabling plugins modified config.yaml on the target, refresh expected mtime before CAS write
+    // Enabling a plugin may change the config revision. Never silently accept a
+    // concurrent edit to reviewed settings while refreshing that revision.
     let expectedMtime = inspection.mtime
     if (enabledPlugins.length > 0) {
       if (inspection.tier === 'A') {
-        const refreshed = await host
-          .requestProfile<{ ok?: boolean; mtime?: number }>(
-            routeArg,
-            'plugin.fleet-model-matrix.inspect_profile',
-            { profile: target.targetProfile },
-            10_000,
-            { spawnPriority: 'foreground' }
-          )
-          .catch(() => null)
-        if (typeof refreshed?.mtime === 'number') expectedMtime = refreshed.mtime
+        const refreshed = await host.requestProfile<Record<string, unknown>>(
+          routeArg, 'plugin.fleet-model-matrix.inspect_profile',
+          { profile: target.targetProfile }, 10_000, { spawnPriority: 'foreground' }
+        )
+        if (refreshed?.ok !== true || refreshed.profile !== target.targetProfile ||
+            typeof refreshed.mtime !== 'number' || !Number.isFinite(refreshed.mtime) ||
+            refreshed.managed || enabledPlanes.some(plane =>
+              !Object.hasOwn(refreshed, plane) ||
+              !settingsMatch(stripSecrets(refreshed[plane]), inspection.rawConfig[plane]) ||
+              (Array.isArray(refreshed.locked_sections) && refreshed.locked_sections.includes(plane))
+            )) {
+          return { targetKey: target.key, handle: target.handle, status: 'conflict', tier: 'A',
+            message: 'Could not confirm the reviewed settings after plugin activation. Refresh agents.' }
+        }
+        if (enabledPlugins.includes('advanced-delegation') && refreshed.advanced_delegation_active !== true) {
+          throw new Error('Advanced delegation is not active yet. Reload the agent and try again.')
+        }
+        expectedMtime = refreshed.mtime
       } else {
-        const refreshed = await host
-          .requestProfile<{ mtime?: number }>(
-            routeArg,
-            'config.get',
-            { key: 'mtime' },
-            10_000,
-            { spawnPriority: 'foreground' }
-          )
-          .catch(() => null)
-        if (typeof refreshed?.mtime === 'number') expectedMtime = refreshed.mtime
+        expectedMtime = (await readTierBState(target, true)).mtime
       }
     }
 
@@ -1456,7 +1607,7 @@ export async function pushPackToTarget(
           { spawnPriority: 'foreground' }
         )
 
-        if (res?.ok) {
+        if (res?.ok && res.verified === true) {
           return {
             targetKey: target.key,
             handle: target.handle,
@@ -1484,90 +1635,47 @@ export async function pushPackToTarget(
           handle: target.handle,
           status: 'error',
           tier: 'A',
-          message: res?.detail || 'Tier-A apply_pack rejected'
+          message: res?.detail || 'The agent did not verify the write. Refresh and compare before retrying.'
         }
       } catch (err) {
-        if (!isMethodNotFoundError(err)) {
-          return {
-            targetKey: target.key,
-            handle: target.handle,
-            status: isManagedLockError(err) ? 'error' : 'error',
-            tier: 'A',
-            message: err instanceof Error ? err.message : String(err)
-          }
-        }
-        // Fall through transparently to Tier B on -32601
-      }
-    }
-
-    // Tier B: 1-shot section writes via cli.exec --force (fast, atomic per section, supports custom plugin slots)
-    let liveRawForKeyPreservation: Record<string, unknown> = inspection.rawConfig
-    let liveMtime = expectedMtime
-
-    if (target.connectionId !== 'local' || target.targetProfile === 'default') {
-      const mtimeCheck = await host
-        .requestProfile<{ mtime?: number }>(
-          routeArg,
-          'config.get',
-          { key: 'mtime' },
-          15_000,
-          { spawnPriority: 'foreground' }
-        )
-        .catch(() => null)
-      liveMtime = typeof mtimeCheck?.mtime === 'number' ? mtimeCheck.mtime : expectedMtime
-      if (expectedMtime > 0 && Math.abs(liveMtime - expectedMtime) > 1e-6) {
         return {
           targetKey: target.key,
           handle: target.handle,
-          status: 'conflict',
-          tier: 'B',
-          message: 'Target config.yaml changed since preview; please retry.'
+          status: 'error',
+          tier: 'A',
+          message: err instanceof Error ? err.message : String(err)
         }
       }
     }
 
-    try {
-      const liveFull = await host.requestProfile<{ config?: Record<string, unknown> }>(
-        routeArg,
-        'config.get',
-        { key: 'full' },
-        15_000,
-        { spawnPriority: 'foreground' }
-      )
-      if (isPlainObject(liveFull?.config)) {
-        liveRawForKeyPreservation = liveFull.config
-        if (target.connectionId === 'local' && target.targetProfile !== 'default') {
-          // Secondary local profiles check per-profile content CAS (avoiding launch-profile mtime coupling)
-          const drifted = enabledPlanes.some(
-            plane =>
-              JSON.stringify(stripSecrets(liveFull.config?.[plane] ?? null)) !==
-              JSON.stringify(stripSecrets(inspection.rawConfig?.[plane] ?? null))
-          )
-          if (drifted) {
-            return {
-              targetKey: target.key,
-              handle: target.handle,
-              status: 'conflict',
-              tier: 'B',
-              message: 'Target config.yaml changed since preview; please retry.'
-            }
-          }
-        }
+    if (!tierBRouteMatches(target)) throw new Error('Tier-B route does not match the selected target.')
+    const live = await readTierBState(target, true)
+    const drifted = enabledPlanes.some(plane => !settingsMatch(
+      stripSecrets(live.config[plane]), stripSecrets(inspection.rawConfig[plane])
+    ))
+    if (live.mtime !== expectedMtime || drifted) {
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: 'conflict',
+        tier: 'B',
+        message: 'Target config changed since preview. Refresh and retry.'
       }
-    } catch {
-      // Fall back to sanitized inspection.rawConfig if unavailable
     }
 
-    // Save client-side secret-redacted rollback snapshot before writing
+    const commands = buildTierBSectionCommands(targetPack, effectiveScope, live.config)
+    const changes = commands.flatMap(({ key, value }) => planTierBChanges(key, live.config[key], value))
+    if (changes.length === 0) {
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: 'skipped',
+        tier: 'B',
+        message: 'Target already matches the selected settings.'
+      }
+    }
+
     const snapshotId = `snap_${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}_${randomUuid().slice(0, 6)}`
-    const sectionsBefore: Record<string, unknown> = {}
-    const hadKeys: string[] = []
-    for (const plane of enabledPlanes) {
-      if (plane in inspection.rawConfig) {
-        hadKeys.push(plane)
-        sectionsBefore[plane] = stripSecrets(inspection.rawConfig[plane])
-      }
-    }
     const snap: RollbackSnapshot = {
       version: 1,
       snapshot_id: snapshotId,
@@ -1578,46 +1686,32 @@ export async function pushPackToTarget(
       label: `Pre-push: ${targetPack.title || targetPack.name}`,
       pack_name: targetPack.name,
       tier: 'B',
-      mtime_before: liveMtime,
-      sections: sectionsBefore,
-      had_keys: hadKeys
+      mtime_before: live.mtime,
+      sections: {},
+      had_keys: [...new Set(changes.map(change => change.key.split('.')[0]))],
+      tier_b_changes: changes
     }
     await saveClientSnapshot(ctx, snap)
 
-    const commands = buildTierBSectionCommands(targetPack, effectiveScope, liveRawForKeyPreservation)
-    for (const cmd of commands) {
-      await execCliSet(target.route, cmd)
-    }
-
-    // Readback verification
-    const [afterFull, afterMtime] = await Promise.all([
-      host.requestProfile<{ config?: Record<string, unknown> }>(
-        routeArg,
-        'config.get',
-        { key: 'full' },
-        30_000,
-        { spawnPriority: 'foreground' }
-      ),
-      host.requestProfile<{ mtime?: number }>(
-        routeArg,
-        'config.get',
-        { key: 'mtime' },
-        15_000,
-        { spawnPriority: 'foreground' }
-      )
-    ])
-
-    let afterCfg = isPlainObject(afterFull?.config) ? afterFull.config : {}
-    if (!('auxiliary' in afterCfg) && !('delegation' in afterCfg) && !('moa' in afterCfg)) {
-      const cliAfter = await fetchCliJsonConfig(target.route)
-      if (cliAfter) afterCfg = { ...afterCfg, ...cliAfter }
-    }
-    const remainingDiff = buildStructuralDiff(afterCfg, targetPack, effectiveScope)
-    const newMtime = typeof afterMtime?.mtime === 'number' ? afterMtime.mtime : liveMtime
-    snap.mtime_after = newMtime
-    await saveClientSnapshot(ctx, snap)
-
-    if (remainingDiff.total_changes > 0) {
+    try {
+      const after = await applyTierBChanges(target, changes, live, 'push')
+      const remainingDiff = buildStructuralDiff(after.config, targetPack, effectiveScope)
+      if (remainingDiff.total_changes > 0) {
+        throw new Error(`Readback verification found ${remainingDiff.total_changes} remaining difference(s).`)
+      }
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: 'verified',
+        tier: 'B',
+        verified: true,
+        snapshotId,
+        newMtime: after.mtime,
+        verifiedChanges: 0,
+        enabledPlugins,
+        message: syncedMsg
+      }
+    } catch (err) {
       return {
         targetKey: target.key,
         handle: target.handle,
@@ -1625,23 +1719,8 @@ export async function pushPackToTarget(
         tier: 'B',
         verified: false,
         snapshotId,
-        newMtime,
-        verifiedChanges: remainingDiff.total_changes,
-        message: `Readback verification failed: ${remainingDiff.total_changes} residual difference(s) remain.`
+        message: `${err instanceof Error ? err.message : 'Tier-B push failed.'} Some changes may have been written. Snapshot ${snapshotId} is available for rollback.`
       }
-    }
-
-    return {
-      targetKey: target.key,
-      handle: target.handle,
-      status: 'verified',
-      tier: 'B',
-      verified: true,
-      snapshotId,
-      newMtime,
-      verifiedChanges: 0,
-      enabledPlugins,
-      message: syncedMsg
     }
   } catch (err) {
     return {
@@ -1688,7 +1767,15 @@ export async function pushPackToFleet(
           cursor += 1
           const insp = connTargets[idx]
           onProgress({ targetKey: insp.target.key, handle: insp.target.handle, status: 'running', tier: insp.tier })
-          const outcome = await pushPackToTarget(ctx, insp, pack, decisions[insp.target.key], opts)
+          const availableProfilesOnMachine = inspections
+            .filter(other => other.target.connectionId === insp.target.connectionId)
+            .map(other => other.target.targetProfile)
+          const outcome = await pushPackToTarget(
+            ctx, { ...insp, availableProfilesOnMachine }, pack, decisions[insp.target.key], opts
+          ).catch((err): PushTargetOutcome => ({
+            targetKey: insp.target.key, handle: insp.target.handle, status: 'error',
+            message: err instanceof Error ? err.message : String(err)
+          }))
           results.push(outcome)
           onProgress(outcome)
         }
@@ -1704,63 +1791,60 @@ export async function rollbackSnapshot(
   snapshot: RollbackSnapshot,
   targets: FleetTarget[]
 ): Promise<{ ok: boolean; message: string }> {
-  const target =
-    targets.find(
-      t =>
-        (snapshot.connection_id ? t.connectionId === snapshot.connection_id : true) &&
-        t.targetProfile === snapshot.profile
-    ) ?? targets[0]
-
-  if (!target) {
-    return { ok: false, message: `Target profile "${snapshot.profile}" not found in connected fleet.` }
+  if (!snapshot.connection_id) {
+    return { ok: false, message: 'This snapshot does not identify its original connection.' }
+  }
+  const matches = targets.filter(t =>
+    t.connectionId === snapshot.connection_id && t.targetProfile === snapshot.profile
+  )
+  if (matches.length !== 1) {
+    const problem = matches.length === 0 ? 'is absent' : 'has multiple matching routes'
+    return { ok: false, message: `The original target for profile "${snapshot.profile}" ${problem}.` }
+  }
+  const target = matches[0]
+  if (!target.reachable || !tierBRouteMatches(target)) {
+    return { ok: false, message: 'The original snapshot target is unavailable.' }
   }
 
-  const routeArg = resolveRouteArg(target.route)
-  const release = await retainRouteSocket(target.route, { spawnPriority: 'foreground' })
+  let release = () => {}
+  let restoreStarted = false
   try {
+    release = await retainRouteSocket(target.route, TIER_B_FOREGROUND)
     if (snapshot.tier === 'A') {
-      try {
-        const res = await host.requestProfile<{ ok?: boolean; detail?: string; verified?: boolean }>(
-          routeArg,
-          'plugin.fleet-model-matrix.rollback_snapshot',
-          { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
-          30_000,
-          { spawnPriority: 'foreground' }
-        )
-        if (res?.ok) {
-          return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id}.` }
-        }
-        return { ok: false, message: res?.detail || 'Rollback rejected by target backend.' }
-      } catch (err) {
-        if (!isMethodNotFoundError(err)) {
-          return { ok: false, message: err instanceof Error ? err.message : String(err) }
-        }
+      const res = await host.requestProfile<{ ok?: boolean; detail?: string; verified?: boolean }>(
+        resolveRouteArg(target.route),
+        'plugin.fleet-model-matrix.rollback_snapshot',
+        { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
+        30_000,
+        TIER_B_FOREGROUND
+      )
+      if (res?.ok === true && res.verified === true) {
+        return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id}.` }
       }
+      return { ok: false, message: res?.detail || 'Target backend did not verify the rollback.' }
     }
 
-    // Tier-B restore via cli.exec
-    for (const sec of snapshot.had_keys) {
-      if (sec in snapshot.sections) {
-        const val = snapshot.sections[sec]
-        if (sec === 'auxiliary' && isPlainObject(val)) {
-          for (const [k, v] of Object.entries(val)) {
-            if (isPlainObject(v)) {
-              for (const [leaf, lv] of Object.entries(v)) {
-                if (!PRESERVED_SECRET_FIELDS.has(leaf.toLowerCase())) {
-                  await execCliSet(target.route, { key: `auxiliary.${k}.${leaf}`, value: lv })
-                }
-              }
-            } else {
-              await execCliSet(target.route, { key: `auxiliary.${k}`, value: v })
-            }
-          }
-        } else {
-          await execCliSet(target.route, { key: sec, value: val, force: true })
-        }
+    const changes = snapshot.tier_b_changes
+    if (!Array.isArray(changes) || changes.length === 0 || changes.some(change =>
+      !change || typeof change.key !== 'string' || !validTierBPath(change.key) ||
+      hasProtectedConfig(change.before) || hasProtectedConfig(change.after) ||
+      settingsMatch(change.before, change.after)
+    )) {
+      return { ok: false, message: 'This Tier-B snapshot lacks safe before-and-after values for rollback.' }
+    }
+    const state = await readTierBState(target, true)
+    for (const change of changes) {
+      const current = tierBValueAt(state.config, change.key)
+      if (!settingsMatch(current, change.before) && !settingsMatch(current, change.after)) {
+        return { ok: false, message: `Cannot restore ${change.key} because it changed after the snapshot.` }
       }
     }
-    await host.requestProfile(routeArg, 'config.get', { key: 'full' }, 30_000, { spawnPriority: 'foreground' })
-    return { ok: true, message: `Restored ${target.handle} via Tier-B snapshot ${snapshot.snapshot_id}.` }
+    restoreStarted = true
+    await applyTierBChanges(target, [...changes].reverse(), state, 'rollback')
+    return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id} and verified the settings.` }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Rollback failed.'
+    return { ok: false, message: restoreStarted ? `${message} Some changes may have been restored.` : message }
   } finally {
     release()
   }
