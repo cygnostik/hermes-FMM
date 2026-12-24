@@ -364,6 +364,20 @@ def _has_omitted_key_paths(before: Any, after: Any) -> bool:
     return False
 
 
+def _with_fallback_overrides(
+    pack: Mapping[str, Any], scope: Mapping[str, bool] | None, merge_mode: Mapping[str, str] | None,
+) -> Mapping[str, Any]:
+    """Check fallback intent before normalization can discard an unscoped list."""
+    if not isinstance(pack, Mapping):
+        return pack  # Let validate_pack report the malformed input.
+    raw_scope, raw_mode = pack.get("scope"), pack.get("merge_mode")
+    if scope is not None and (raw_scope is None or isinstance(raw_scope, Mapping)):
+        pack = {**pack, "scope": {**(raw_scope or {}), "fallback_providers": scope.get("fallback_providers", False)}}
+    if merge_mode and "fallback_providers" in merge_mode and (raw_mode is None or isinstance(raw_mode, Mapping)):
+        pack = {**pack, "merge_mode": {**(raw_mode or {}), "fallback_providers": merge_mode["fallback_providers"]}}
+    return pack
+
+
 def preview_pack_application(
     pack: Mapping[str, Any],
     *,
@@ -372,9 +386,14 @@ def preview_pack_application(
 ) -> dict[str, Any]:
     """Validate *pack*, check write guards & dependencies, and preview diff without writing."""
     cfg_mod = _require_config_module()
+    pack = _with_fallback_overrides(pack, scope, merge_mode)
     issues = validate_pack(pack)
     errors = [i for i in issues if i.severity == "error"]
     warnings = [i for i in issues if i.severity == "warning"]
+    if any(i.path.startswith("fallback_providers") for i in errors):
+        # Never preview a shortened chain after dropping malformed rows.
+        return {"ok": False, "valid": False, "code": "validation_error",
+                "issues": [i.to_dict() for i in issues], "warnings": [w.to_dict() for w in warnings]}
 
     eff_scope = normalize_scope(scope if scope is not None else pack.get("scope"))
     enabled_sections = [sec for sec in SCOPE_KEYS if eff_scope.get(sec, False)]
@@ -475,7 +494,14 @@ def _update_config(
             return after
 
         update(edit)
-    elif replace:
+        return
+
+    # Legacy writes lack the callback's document check. A provider edit can
+    # redirect credentials outside the touched sections even at the same mtime.
+    if (before.get("providers", _MISSING) != after.get("providers", _MISSING)
+            and _read_raw_config(cfg_mod, config_path) != before):
+        raise _ConfigRevisionConflict
+    if replace:
         cfg_mod.atomic_config_replace(config_path, after)
     else:
         cfg_mod.atomic_config_write(config_path, after)
@@ -531,6 +557,7 @@ def apply_pack_atomic(
     """Apply a validated pack atomically with optimistic-mtime CAS, snapshot, and readback."""
     cfg_mod = _require_config_module()
 
+    pack = _with_fallback_overrides(pack, scope, merge_mode)
     issues = validate_pack(pack)
     errors = [i for i in issues if i.severity == "error"]
     if errors:
@@ -700,7 +727,9 @@ def rollback_from_snapshot(
         next_raw = copy.deepcopy(raw_before)
 
         try:
-            restored_sections = preserve_target_secrets_on_sections(raw_before, snap_sections)
+            # Sections absent at capture are removals, not untouched routes.
+            restore_plan = {sec: snap_sections[sec] if sec in had_keys else None for sec in touched_sections}
+            restored_sections = preserve_target_secrets_on_sections(raw_before, restore_plan)
         except RoutingCredentialConflict as exc:
             return _routing_credential_conflict(exc)
         for sec in had_keys:

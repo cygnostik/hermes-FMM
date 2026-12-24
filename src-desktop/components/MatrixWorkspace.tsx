@@ -49,7 +49,8 @@ import {
   sanitizeProviderStubs,
   serializePack,
   stripSecrets,
-  validatePack
+  validatePack,
+  withFallbackScope
 } from '../pack-utils'
 import {
   deleteStoredPack,
@@ -259,11 +260,6 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           host.notifyError(insp.error || `Could not read settings from ${target.handle}`, 'Load Failed')
           return
         }
-        setSelectedAgentKey(target.key)
-        setHasSource(true)
-        setSourcePlugins([])
-        setLiveSourceInspection(insp)
-        upsertInspections([insp])
         const title = target.displayName || target.targetProfile
         const captured = capturePackFromConfig(insp.rawConfig, {
           name: slugifyProfileName(title),
@@ -271,6 +267,11 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           source_hint: target.handle,
           merge_mode: EXACT_SYNC_MERGE
         })
+        setSelectedAgentKey(target.key)
+        setHasSource(true)
+        setSourcePlugins([])
+        setLiveSourceInspection(insp)
+        upsertInspections([insp])
         setPack(captured)
         setDirty(false)
         if (notify) {
@@ -311,11 +312,16 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     void loadAgentIntoDisplay(preferredTarget, false)
   }, [preferredTarget, loadAgentIntoDisplay])
 
+  const readSavedProfile = (name: string, seq?: number) => loadStoredPack(ctx, name).catch(err => {
+    if (seq === undefined || seq === loadSeqRef.current) host.notifyError(err, 'Could not load preset')
+    return null
+  })
+
   const selectSavedProfile = async (summary: PackSummary) => {
     const seq = ++loadSeqRef.current
     initialHydratedRef.current = true
     setLoadingAgent(false)
-    const loaded = await loadStoredPack(ctx, summary.name)
+    const loaded = await readSavedProfile(summary.name, seq)
     if (loaded && seq === loadSeqRef.current) {
       setHasSource(true)
       setSourcePlugins([])
@@ -472,6 +478,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
 
     const enabling = !pack.scope[plane]
     updatePack(prev => {
+      if (plane === 'fallback_providers') return withFallbackScope(prev, enabling, sourceFallbacks)
       const next: ModelMatrixPack = {
         ...prev,
         scope: { ...prev.scope, [plane]: enabling }
@@ -482,11 +489,6 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
           next.model = isPlainObject(raw.model)
             ? (stripSecrets(raw.model) as ModelMatrixPack['model'])
             : { provider: '', default: '', reasoning_effort: '' }
-        }
-        if (plane === 'fallback_providers' && !next.fallback_providers) {
-          next.fallback_providers = Array.isArray(raw.fallback_providers)
-            ? (stripSecrets(raw.fallback_providers) as ModelMatrixPack['fallback_providers'])
-            : []
         }
         if (plane === 'providers' && !next.providers) {
           next.providers = isPlainObject(raw.providers) ? sanitizeProviderStubs(raw.providers) : {}
@@ -531,8 +533,10 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   }, [activeSourceInspection])
 
   const sourceFallbacks = useMemo<FallbackProviderEntry[] | undefined>(() => {
-    const rawFb = activeSourceInspection?.rawConfig?.fallback_providers
-    return Array.isArray(rawFb) ? (stripSecrets(rawFb) as FallbackProviderEntry[]) : undefined
+    if (!activeSourceInspection?.ok) return undefined
+    const rawFb = activeSourceInspection.rawConfig.fallback_providers ?? []
+    if (!Array.isArray(rawFb) || rawFb.some(row => !isPlainObject(row) || typeof row.model !== 'string')) return undefined
+    return stripSecrets(rawFb)
   }, [activeSourceInspection])
 
   const sourceProviders = useMemo<Record<string, ProviderStubConfig> | undefined>(() => {
@@ -830,7 +834,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
                           icon: 'export',
                           label: 'Export YAML / JSON',
                           onSelect: async () => {
-                            const loaded = await loadStoredPack(ctx, summary.name)
+                            const loaded = await readSavedProfile(summary.name)
                             if (loaded) setExportPack(loaded)
                           }
                         },

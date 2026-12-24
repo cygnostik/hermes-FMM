@@ -19,6 +19,9 @@ Use this skill when inspecting, comparing, updating, or rolling back the three H
 - **`advanced-delegation` prerequisite:** Before switching `delegation.backend` to `model_map` or `profile_routes`, check `inspect_profile` (`advanced_delegation_active`) or `preview_pack` warnings; Hermes core fails closed if `advanced-delegation` is not active.
 - **Session schema note:** Config writes take effect immediately for new sessions and auxiliary calls. Already-running chat sessions keep their cached `delegate_task` tool schemas until `/new` or `/reset`.
 
+- **Verify the complete route:** Each concrete model needs an explicit provider (`model.default` + `model.provider` for the primary; `model` + `provider` on nested routes). Check `base_url` and `api_mode` too. A model name is not proof of a provider. On a provider change, clear stale overrides or use the selected provider’s verified settings. Never copy a credential or point an existing key at a different destination.
+- **Recheck older presets:** Earlier versions could retain the previous connection after a provider switch. Compare the reopened preset with the saved source, then check the proposed route and the agent’s readback after applying to one target. Stop on a missing provider, incompatible endpoint, credential conflict, or different revision. An upgrade alone does not repair existing settings.
+
 ## CLI Workflow (`hermes fleet-model-matrix`)
 
 ### 1. Capture or Inspect Packs

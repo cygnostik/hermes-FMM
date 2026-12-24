@@ -13,6 +13,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useCallback, useMemo, useRef, useState } from 'react'
 
+import { explicitRoute, type ModelSelection } from '../model-route'
 import { clampThinkingEffort, validateThinkingEffort } from '../pack-utils'
 import type { ReasoningEffortValue, ServiceTierValue } from '../types'
 
@@ -27,12 +28,7 @@ interface ModelSlotPickerProps {
   ownerConnectionId?: string
   profile?: string
   disabled?: boolean
-  onChange: (next: {
-    provider: string
-    model: string
-    reasoning_effort?: ReasoningEffortValue
-    service_tier?: ServiceTierValue
-  }) => void
+  onChange: (next: ModelSelection) => void
   onResetAuto?: () => void
   label?: string
 }
@@ -55,7 +51,8 @@ export function ModelSlotPicker({
   const pickSeq = useRef(0)
 
   const normEffort: ReasoningEffortValue = reasoningEffort === false ? 'none' : reasoningEffort || ''
-  const isAuto = !provider || provider === 'auto' || (!model && allowAuto)
+  const isAuto = !explicitRoute(provider, model)
+  const canReset = allowAuto && (model || (provider && provider !== 'auto'))
 
   const closeMenu = useCallback(() => setOpen(false), [])
 
@@ -65,6 +62,23 @@ export function ModelSlotPicker({
   }, [isAuto, model, normEffort, provider])
 
   const controller = useMemo<ModelMenuController>(() => {
+    const commit = (
+      row: { provider: string; model: string },
+      options: Parameters<ModelMenuController['setOptions']>[0] = {},
+      token?: number
+    ) => {
+      if (disabled || (token !== undefined && token !== pickSeq.current)) return
+      const route = explicitRoute(row?.provider, row?.model)
+      if (!route) return
+      // Manual and options changes supersede any pending catalog completion.
+      if (token === undefined) pickSeq.current += 1
+      const tier = options.serviceTier ?? (options.fast === undefined ? undefined : options.fast ? 'fast' : 'normal')
+      onChange({
+        ...route,
+        reasoning_effort: clampThinkingEffort(route.provider, route.model, options.effort ?? normEffort),
+        ...(allowSpeed && tier !== undefined ? { service_tier: tier as ServiceTierValue } : {})
+      })
+    }
     const ctrl: ModelMenuController = {
       allowSpeed,
       beginSelect: () => {
@@ -78,50 +92,22 @@ export function ModelSlotPicker({
         fast: serviceTier === 'fast' || serviceTier === 'ultrafast',
         serviceTier: serviceTier || undefined
       },
-      presetFor: () => ({
+      presetFor: (p, m) => p === provider && m === model ? {
         effort: normEffort || undefined,
         fast: serviceTier === 'fast' || serviceTier === 'ultrafast',
         serviceTier: serviceTier || undefined
-      }),
-      select: (selectedModel: string, selectedProvider: string) => {
-        const clamped = clampThinkingEffort(selectedProvider, selectedModel, normEffort)
-        onChange({
-          provider: selectedProvider,
-          model: selectedModel,
-          reasoning_effort: clamped,
-          service_tier: serviceTier
-        })
-      },
-      applyPreset: (preset, row) => {
-        const nextEffort = (preset.effort as ReasoningEffortValue | undefined) ?? normEffort
-        const clamped = clampThinkingEffort(row.provider, row.model, nextEffort)
-        onChange({
-          provider: row.provider,
-          model: row.model,
-          reasoning_effort: clamped,
-          service_tier: (preset.serviceTier as ServiceTierValue | undefined) ?? (preset.fast ? 'fast' : serviceTier)
-        })
-      },
+      } : {},
+      select: (model, provider, token) => commit({ provider, model }, {}, token),
+      applyPreset: (preset, row, token) => commit(row, preset, token),
       setOptions: (patch, row) => {
-        const nextEffort = (patch.effort as ReasoningEffortValue | undefined) ?? normEffort
-        const nextTier: ServiceTierValue =
-          patch.serviceTier !== undefined
-            ? (patch.serviceTier as ServiceTierValue)
-            : patch.fast !== undefined
-              ? patch.fast
-                ? 'fast'
-                : 'normal'
-              : serviceTier
-        onChange({
-          provider: row.provider || provider,
-          model: row.model || model,
-          reasoning_effort: nextEffort,
-          service_tier: nextTier
-        })
+        // An active effort-only edit may omit BOTH fields. Never fill in a
+        // missing half of a new selection from the previously active row.
+        const currentOnly = row?.isActive && !row.provider && !row.model
+        commit(currentOnly ? { provider, model } : row, patch)
       }
     }
     return ctrl
-  }, [allowSpeed, isAuto, model, normEffort, onChange, provider, serviceTier])
+  }, [allowSpeed, disabled, isAuto, model, normEffort, onChange, provider, serviceTier])
 
   return (
     <div className="fmm-picker-row flex min-w-0 max-w-full items-center gap-1.5">
@@ -168,12 +154,15 @@ export function ModelSlotPicker({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {allowAuto && !isAuto && onResetAuto ? (
+      {canReset && onResetAuto ? (
         <Tip label="Reset to Auto (preserves timeout & operational flags)">
           <Button
             aria-label="Reset to Auto"
             disabled={disabled}
-            onClick={onResetAuto}
+            onClick={() => {
+              pickSeq.current += 1
+              onResetAuto()
+            }}
             size="icon-xs"
             type="button"
             variant="ghost"
@@ -186,10 +175,7 @@ export function ModelSlotPicker({
       {thinkingIssues.length > 0 ? (
         <Tip label={thinkingIssues[0].message}>
           <Button
-            onClick={() => {
-              const clamped = clampThinkingEffort(provider, model, normEffort)
-              onChange({ provider, model, reasoning_effort: clamped, service_tier: serviceTier })
-            }}
+            onClick={() => controller.setOptions({ effort: normEffort }, { provider, model, isActive: true })}
             size="xs"
             type="button"
             variant="destructiveOutline"

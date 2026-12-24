@@ -1,3 +1,7 @@
+import {
+  bindRoute, editWire, endpointIdentity, explicitRoute, hasForeignWire, isWireAlias, providerStubWire,
+  resetRoute, safeStubMode, type RouteKind
+} from './model-route'
 import type {
   AuxSlotConfig,
   AuxiliaryConfig,
@@ -118,13 +122,21 @@ const SECRET_KEYS = new Set([
   'access_token',
   'refresh_token',
   'auth_token',
-  'agent_key'
-])
+  'agent_key',
+  'authorization',
+  'credentials',
+  'cookie',
+  'bearer',
+  'passwd',
+  'jwt'
+].map(key => key.replaceAll('_', '')))
 
 const ALLOWED_PROVIDER_STUB_KEYS = new Set([
   'api',
+  'url',
   'base_url',
   'api_mode',
+  'transport',
   'models',
   'discover_models',
   'key_env',
@@ -146,17 +158,66 @@ export function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
-export function stripSecrets<T>(input: T): T {
+// Detached inspection rows with native catalog metadata also enter through
+// the single-argument API. Only recognize them at the boundary, never while
+// walking nested objects. An isolated `api` value alone is always private.
+function catalogStub(row: unknown): boolean {
+  return isPlainObject(row) && !('model' in row || 'default' in row || 'provider' in row) &&
+    (Array.isArray(row.models) || isPlainObject(row.models) || typeof row.discover_models === 'boolean')
+}
+
+// For a detached plane or providers.<slug> diff row without catalog metadata,
+// pass 'providers' or 'stub' explicitly. Never classify a URL by its contents.
+export function stripSecrets<T>(input: T, context?: 'providers' | 'stub'): T {
+  if (!context && isPlainObject(input)) {
+    if (catalogStub(input)) context = 'stub'
+    else if (Object.entries(input).every(([key, value]) =>
+      !Object.hasOwn(defaultScope(), key) && !SECRET_KEYS.has(key.toLowerCase().replace(/[^a-z0-9]/g, '')) &&
+      !isWireAlias(key) && catalogStub(value))) context = 'providers'
+  }
+  return scrub(input, context)
+}
+
+function scrub<T>(input: T, context?: 'providers' | 'stub'): T {
   if (Array.isArray(input)) {
-    return input.map(item => stripSecrets(item)) as unknown as T
+    return input.map(item => scrub(item)) as unknown as T
   }
   if (!isPlainObject(input)) {
     return input
   }
+  if (context === 'providers') {
+    return Object.fromEntries(Object.entries(input).map(([slug, stub]) => [slug, scrub(stub, 'stub')])) as T
+  }
   const out: Record<string, unknown> = {}
+  const route = context === 'stub' || 'provider' in input || 'model' in input || 'default' in input ||
+    'api' in input || 'base_url' in input || 'api_mode' in input
   for (const [k, v] of Object.entries(input)) {
-    const lower = k.toLowerCase()
-    if (SECRET_KEYS.has(lower)) {
+    const field = k.toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (field === 'keyenv' || field === 'apikeyenv') {
+      // A mask is neither an environment name nor a request to clear one.
+      if (typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) out[k] = v
+      continue
+    }
+    if (context === 'stub' && (k === 'api' || k === 'url' || k === 'base_url')) {
+      out[k] = v === '' || endpointIdentity(v) ? v : '[redacted endpoint]'
+      continue
+    }
+    if (context === 'stub' && (k === 'api_mode' || k === 'transport')) {
+      out[k] = v === '' || safeStubMode(v) ? v : '[redacted transport]'
+      continue
+    }
+    if ((field === 'transport' || field === 'api') && v != null && v !== '') {
+      // Retain a non-portable marker for validation and explicit repair only.
+      out[k] = '[redacted transport]'
+      continue
+    }
+    if ((k === 'base_url' || isWireAlias(k)) && v != null && v !== '' && !endpointIdentity(v)) {
+      out[k] = '[redacted endpoint]'
+      continue
+    }
+    const authHeader = /(?:auth|authorization|key|bearer|token|credential)headers?$/.test(field)
+    if (SECRET_KEYS.has(field) || authHeader || /^(auth|oauth|passphrase)$/.test(field) ||
+        (route && /^key$|(?:apikey|accesskey|token|password|secret|credential|authorization|auth)$/.test(field))) {
       if (typeof v === 'string' && ENV_VAR_TEMPLATE_RE.test(v.trim())) {
         out[k] = v.trim()
       } else {
@@ -164,20 +225,19 @@ export function stripSecrets<T>(input: T): T {
       }
       continue
     }
-    if (lower === 'headers' && isPlainObject(v)) {
+    if (/headers?$/.test(field)) {
       const cleanHeaders: Record<string, unknown> = {}
-      for (const [hk, hv] of Object.entries(v)) {
-        const hkLower = hk.toLowerCase()
-        if (hkLower.includes('auth') || hkLower.includes('key') || hkLower.includes('token') || hkLower.includes('secret')) {
+      for (const [hk, hv] of Object.entries(isPlainObject(v) ? v : {})) {
+        if (/auth|key|token|secret|cookie|bearer|credential|password/i.test(hk)) {
           cleanHeaders[hk] = typeof hv === 'string' && ENV_VAR_TEMPLATE_RE.test(hv.trim()) ? hv.trim() : ''
         } else {
-          cleanHeaders[hk] = hv
+          cleanHeaders[hk] = scrub(hv)
         }
       }
       out[k] = cleanHeaders
       continue
     }
-    out[k] = stripSecrets(v)
+    out[k] = scrub(v, k === 'providers' && isPlainObject(v) ? 'providers' : undefined)
   }
   return out as T
 }
@@ -342,15 +402,9 @@ export function defaultAuxSlot(slotKey: string): AuxSlotConfig {
 }
 
 export function resetAuxSlotToAuto(slotKey: string, current: AuxSlotConfig): AuxSlotConfig {
-  const next = deepClone(current)
-  next.provider = 'auto'
-  next.model = ''
-  next.base_url = ''
-  next.api_key = ''
+  const next = resetRoute('auxiliary', current)
   if (slotKey === 'moa_reference' || slotKey === 'moa_aggregator') {
     delete next.reasoning_effort
-  } else if ('reasoning_effort' in next) {
-    next.reasoning_effort = ''
   }
   return next
 }
@@ -438,16 +492,24 @@ export function getAuxPluginSlots(aux: AuxiliaryConfig): string[] {
   )
 }
 
+// Keep endpoint overrides for routes whose normalizers otherwise project only
+// the model and effort. Do not start copying credential or header fields.
+function routeOverrides(raw: object) {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== 'string') continue
+    if (key === 'base_url' || key === 'api_mode' || isWireAlias(key)) out[key] = value.trim()
+  }
+  return out
+}
+
 function normalizeModelMapOption(raw: unknown): ModelMapRouteOption | null {
   if (!isPlainObject(raw)) return null
   const opt = deepClone(stripSecrets(raw)) as Record<string, unknown>
   const name = typeof opt.name === 'string' ? opt.name.trim() : ''
   const model = typeof opt.model === 'string' ? opt.model.trim() : ''
-  let provider = typeof opt.provider === 'string' ? opt.provider.trim() : ''
-  const daybreak = Boolean(opt.daybreak)
-  if (daybreak) {
-    provider = 'openai-codex'
-  }
+  const provider = typeof opt.provider === 'string' ? opt.provider.trim() : ''
+  const daybreak = opt.daybreak === true
   const normalized: ModelMapRouteOption = {
     ...opt,
     name,
@@ -468,6 +530,7 @@ function normalizeModelMapOption(raw: unknown): ModelMapRouteOption | null {
     normalized.fallback_providers = opt.fallback_providers
       .filter(isPlainObject)
       .map(fb => ({
+        ...routeOverrides(fb),
         provider: typeof fb.provider === 'string' ? fb.provider : '',
         model: typeof fb.model === 'string' ? fb.model : '',
         base_url: typeof fb.base_url === 'string' ? fb.base_url : '',
@@ -527,23 +590,9 @@ export function normalizeDelegation(raw: unknown): DelegationConfig {
         .filter(pr => pr.name !== '')
     : []
 
-  let provider = typeof src.provider === 'string' ? src.provider.trim() : ''
-  if (provider === 'auto') provider = ''
-
   const out: DelegationConfig = {
+    ...routeOverrides(src),
     backend: typeof src.backend === 'string' && src.backend.trim() ? src.backend.trim() : 'default',
-    model: typeof src.model === 'string' ? src.model : '',
-    provider,
-    base_url: typeof src.base_url === 'string' ? src.base_url : '',
-    api_mode: (typeof src.api_mode === 'string' ? src.api_mode : '') as DelegationConfig['api_mode'],
-    reasoning_effort: (src.reasoning_effort === false
-      ? 'none'
-      : typeof src.reasoning_effort === 'string'
-        ? src.reasoning_effort
-        : '') as ReasoningEffortValue,
-    fallback_providers: Array.isArray(src.fallback_providers)
-      ? (stripSecrets(src.fallback_providers) as DelegationConfig['fallback_providers'])
-      : null,
     max_concurrent_children: typeof src.max_concurrent_children === 'number' ? src.max_concurrent_children : undefined,
     max_iterations: typeof src.max_iterations === 'number' ? src.max_iterations : undefined,
     max_spawn_depth: typeof src.max_spawn_depth === 'number' ? src.max_spawn_depth : undefined,
@@ -563,6 +612,20 @@ export function normalizeDelegation(raw: unknown): DelegationConfig {
         profiles
       }
     }
+  }
+  // A missing selection is not Auto. In particular, editing a named route or
+  // an effort must not generate a reset for the destination's default route.
+  if ('provider' in src) {
+    const provider = typeof src.provider === 'string' ? src.provider.trim() : ''
+    out.provider = provider.toLowerCase() === 'auto' ? '' : provider
+  }
+  if ('model' in src) out.model = typeof src.model === 'string' ? src.model.trim() : ''
+  if ('reasoning_effort' in src) {
+    out.reasoning_effort = (src.reasoning_effort === false ? 'none' :
+      typeof src.reasoning_effort === 'string' ? src.reasoning_effort : '') as ReasoningEffortValue
+  }
+  if ('fallback_providers' in src) {
+    out.fallback_providers = Array.isArray(src.fallback_providers) ? src.fallback_providers : null
   }
   return out
 }
@@ -611,6 +674,7 @@ export function normalizeMoa(raw: unknown): MoaConfig {
       if (!isPlainObject(v)) continue
       const refs = Array.isArray(v.reference_models)
         ? v.reference_models.filter(isPlainObject).map(r => ({
+            ...routeOverrides(r),
             provider: typeof r.provider === 'string' ? r.provider.trim() : '',
             model: typeof r.model === 'string' ? r.model.trim() : '',
             reasoning_effort: (r.reasoning_effort === false
@@ -642,6 +706,7 @@ export function normalizeMoa(raw: unknown): MoaConfig {
         enabled: v.enabled !== false,
         reference_models: refs,
         aggregator: {
+          ...routeOverrides(rawAgg),
           provider: typeof rawAgg.provider === 'string' ? rawAgg.provider.trim() : '',
           model: typeof rawAgg.model === 'string' ? rawAgg.model.trim() : '',
           reasoning_effort: (rawAgg.reasoning_effort === false
@@ -672,19 +737,21 @@ export function normalizeMoa(raw: unknown): MoaConfig {
     // Construct default from top-level flattened fields if present
     const refs = Array.isArray(src.reference_models)
       ? src.reference_models.filter(isPlainObject).map(r => ({
+          ...routeOverrides(r),
           provider: typeof r.provider === 'string' ? r.provider.trim() : '',
           model: typeof r.model === 'string' ? r.model.trim() : '',
           reasoning_effort: (typeof r.reasoning_effort === 'string' ? r.reasoning_effort : '') as ReasoningEffortValue,
           enabled: r.enabled !== false
         }))
       : defaultMoaPreset().reference_models
-    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : {}
+    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : defaultMoaPreset().aggregator
     presets.default = {
       enabled: src.enabled !== false,
       reference_models: refs,
       aggregator: {
-        provider: typeof rawAgg.provider === 'string' && rawAgg.provider ? rawAgg.provider : 'google-ai-ultra',
-        model: typeof rawAgg.model === 'string' && rawAgg.model ? rawAgg.model : 'gemini-4-carbon',
+        ...routeOverrides(rawAgg),
+        provider: typeof rawAgg.provider === 'string' ? rawAgg.provider.trim() : '',
+        model: typeof rawAgg.model === 'string' ? rawAgg.model.trim() : '',
         reasoning_effort: (typeof rawAgg.reasoning_effort === 'string' ? rawAgg.reasoning_effort : 'high') as ReasoningEffortValue
       },
       reference_temperature:
@@ -724,15 +791,108 @@ export function sanitizeProviderStubs(raw: unknown): ModelMatrixPack['providers'
   const out: NonNullable<ModelMatrixPack['providers']> = {}
   for (const [slug, val] of Object.entries(raw)) {
     if (!isPlainObject(val)) continue
-    const stub: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(val)) {
-      if (ALLOWED_PROVIDER_STUB_KEYS.has(k)) {
-        stub[k] = stripSecrets(v)
-      }
-    }
-    out[slug] = stub
+    const stub = Object.fromEntries(Object.entries(val).filter(([k]) => ALLOWED_PROVIDER_STUB_KEYS.has(k)))
+    // Do not let projection erase an unsupported wire alias and silently pick
+    // a different destination. Keep the stub repairable but block its use.
+    if (!providerStubWire(slug, val) && providerStubWire(slug, stub)) stub.base_url = '[redacted endpoint]'
+    out[slug] = stripSecrets(stub, 'stub')
   }
   return out
+}
+
+// Inspect selected collections before the editor normalizers can filter rows,
+// supply a default preset, or turn a malformed replacement into an empty one.
+// Preview and push can also receive raw packs, after per-target scope skips.
+function routeCollectionIssues(
+  src: Partial<Record<PlaneKey, unknown>>, scope: PackScope, mode: Partial<PackMergeMode> = {}
+): ValidationIssue[] {
+  type Row = Record<string, unknown>
+  const issues: ValidationIssue[] = []
+  const invalid = (path: string, reason: string, code = 'invalid_route_collection') => {
+    issues.push({ severity: 'error', path, code, message: `${path} ${reason}` })
+  }
+  const mapping = (value: unknown, path: string): Row => {
+    if (isPlainObject(value)) return value
+    invalid(path, 'must be a mapping.')
+    return {}
+  }
+  const rows = (value: unknown, path: string, visit?: (row: Row, path: string) => void) => {
+    if (!Array.isArray(value)) {
+      if (path === 'fallback_providers') {
+        invalid(path, 'must be a list. Use [] to clear it in Replace mode.', 'invalid_fallback_providers')
+      } else invalid(path, 'must be a list.')
+      return
+    }
+    for (const [i, row] of value.entries()) {
+      if (!isPlainObject(row)) {
+        invalid(`${path}[${i}]`, 'must be a mapping.', path === 'fallback_providers' ? 'invalid_fallback_entry' : undefined)
+      } else visit?.(row, `${path}[${i}]`)
+    }
+  }
+  const chains = (route: Row, path: string) => {
+    for (const key of ['fallback_chain', 'fallback_providers']) {
+      if (route[key] != null) rows(route[key], `${path}.${key}`)
+    }
+  }
+  const named = (row: Row, path: string) => {
+    if (typeof row.name !== 'string' || !row.name.trim()) invalid(`${path}.name`, 'is required.')
+  }
+
+  // An omitted patch is a no-op. Replace (the default) requires explicit intent.
+  if (scope.fallback_providers && (mode.fallback_providers !== 'patch' || Object.hasOwn(src, 'fallback_providers'))) {
+    rows(src.fallback_providers, 'fallback_providers', chains)
+  }
+  if (scope.providers && (src.providers !== undefined || mode.providers === 'replace')) {
+    for (const [slug, stub] of Object.entries(mapping(src.providers, 'providers'))) mapping(stub, `providers.${slug}`)
+  }
+  if (scope.auxiliary && src.auxiliary !== undefined) {
+    const aux = mapping(src.auxiliary, 'auxiliary')
+    const urls = aux.stream_only_base_urls
+    if (urls !== undefined && (!Array.isArray(urls) || urls.some(url => typeof url !== 'string'))) {
+      invalid('auxiliary.stream_only_base_urls', 'must be a list of strings.', 'invalid_stream_only_base_urls')
+    }
+    for (const [key, slot] of Object.entries(aux)) {
+      if (AUX_GLOBAL_KEYS.has(key) || RETIRED_AUX_SLOTS.has(key)) continue
+      const path = `auxiliary.${key}`
+      if (!SLOT_KEY_RE.test(key)) invalid(path, 'is not a valid slot.')
+      chains(mapping(slot, path), path)
+    }
+  }
+  if (scope.delegation && src.delegation !== undefined) {
+    const delegation = mapping(src.delegation, 'delegation')
+    chains(delegation, 'delegation')
+    const backends = delegation.backends === undefined ? {} : mapping(delegation.backends, 'delegation.backends')
+    const options = (block: Row, path: string) => {
+      if (block.options !== undefined) rows(block.options, `${path}.options`, chains)
+    }
+    if (backends.model_map !== undefined) {
+      const path = 'delegation.backends.model_map'
+      const mm = mapping(backends.model_map, path)
+      options(mm, path)
+      if (mm.presets !== undefined) rows(mm.presets, `${path}.presets`, (preset, p) => {
+        named(preset, p)
+        options(preset, p)
+      })
+    }
+    if (backends.profile_routes !== undefined) {
+      const path = 'delegation.backends.profile_routes'
+      const pr = mapping(backends.profile_routes, path)
+      if (pr.profiles !== undefined) rows(pr.profiles, `${path}.profiles`, named)
+    }
+  }
+  if (scope.moa && src.moa !== undefined) {
+    const moa = mapping(src.moa, 'moa')
+    if (moa.reference_models !== undefined) rows(moa.reference_models, 'moa.reference_models')
+    if (moa.presets !== undefined) {
+      const presets = mapping(moa.presets, 'moa.presets')
+      if (!Object.keys(presets).length) invalid('moa.presets', 'must contain a named preset.', 'empty_moa_presets')
+      for (const [name, value] of Object.entries(presets)) {
+        const path = `moa.presets.${name}`
+        rows(mapping(value, path).reference_models, `${path}.reference_models`)
+      }
+    }
+  }
+  return issues
 }
 
 export function normalizePack(raw: unknown): ModelMatrixPack {
@@ -750,8 +910,12 @@ export function normalizePack(raw: unknown): ModelMatrixPack {
     providers: Boolean(rawScope.providers ?? false)
   }
 
-  const pickMerge = (k: PlaneKey, fallback: MergeMode): MergeMode =>
-    rawMerge[k] === 'replace' || rawMerge[k] === 'patch' ? (rawMerge[k] as MergeMode) : fallback
+  const pickMerge = (k: PlaneKey, fallback: MergeMode): MergeMode => {
+    // Match core.schema.normalize_merge_mode: a padded Patch must not become Replace.
+    const value = rawMerge[k]
+    const mode = typeof value === 'string' ? value.trim().toLowerCase() : ''
+    return mode === 'replace' || mode === 'patch' ? mode : fallback
+  }
 
   const merge_mode: PackMergeMode = {
     auxiliary: pickMerge('auxiliary', 'patch'),
@@ -761,6 +925,9 @@ export function normalizePack(raw: unknown): ModelMatrixPack {
     fallback_providers: pickMerge('fallback_providers', 'replace'),
     providers: pickMerge('providers', 'patch')
   }
+
+  const [invalid] = routeCollectionIssues(src, scope, merge_mode)
+  if (invalid) throw new Error(invalid.message)
 
   const rawName = typeof src.name === 'string' && PACK_NAME_RE.test(src.name.trim()) ? src.name.trim() : 'new-pack'
 
@@ -782,13 +949,11 @@ export function normalizePack(raw: unknown): ModelMatrixPack {
   if (scope.model && isPlainObject(src.model)) {
     pack.model = stripSecrets(src.model) as ModelMatrixPack['model']
   }
-  if (scope.fallback_providers) {
-    pack.fallback_providers = Array.isArray(src.fallback_providers)
-      ? (stripSecrets(src.fallback_providers) as ModelMatrixPack['fallback_providers'])
-      : []
+  if (scope.fallback_providers && Array.isArray(src.fallback_providers)) {
+    pack.fallback_providers = src.fallback_providers as ModelMatrixPack['fallback_providers']
   }
-  if (scope.providers) {
-    pack.providers = isPlainObject(src.providers) ? sanitizeProviderStubs(src.providers) : {}
+  if (scope.providers && isPlainObject(src.providers)) {
+    pack.providers = sanitizeProviderStubs(src.providers)
   }
 
   return pack
@@ -806,6 +971,18 @@ export function createBlankPack(name = 'fleet-pack', title = 'New Model Matrix P
     delegation: { backend: 'default', backends: { model_map: { default: '', active_preset: '', options: [], presets: [] }, profile_routes: { default: '', profiles: [] } } },
     moa: {}
   })
+}
+
+// Only a new opt-in can copy a live source. Never backfill an already selected
+// plane: missing means either an omitted patch or an invalid replacement.
+export function withFallbackScope(
+  pack: ModelMatrixPack, enabled: boolean, source?: ModelMatrixPack['fallback_providers']
+): ModelMatrixPack {
+  const next = { ...pack, scope: { ...pack.scope, fallback_providers: enabled } }
+  if (enabled && !pack.scope.fallback_providers && pack.fallback_providers === undefined && Array.isArray(source)) {
+    next.fallback_providers = stripSecrets(source)
+  }
+  return next
 }
 
 export function capturePackFromConfig(
@@ -844,8 +1021,9 @@ export function capturePackFromConfig(
     delegation: config.delegation,
     moa: config.moa,
     model: scope.model ? config.model : undefined,
-    fallback_providers: scope.fallback_providers ? config.fallback_providers : undefined,
-    providers: scope.providers ? config.providers : undefined
+    // Only a source capture knows that an absent setting means no configured fallbacks.
+    fallback_providers: scope.fallback_providers ? config.fallback_providers ?? [] : undefined,
+    providers: scope.providers ? config.providers ?? {} : undefined
   })
 }
 
@@ -869,8 +1047,75 @@ export function summarizePack(pack: ModelMatrixPack): PackSummary {
   }
 }
 
+// One inventory for preflight, per-target remaps and validation. Only visit
+// actual routes, never similarly named fields in provider stubs or extra_body.
+function visitRoutes(
+  pack: ModelMatrixPack, scope: PackScope,
+  visit: (kind: RouteKind, route: Record<string, unknown>, path: string, active: boolean) => void
+) {
+  const entry = (kind: RouteKind, route: unknown, path: string, active = true) => {
+    if (!isPlainObject(route)) return
+    visit(kind, route, path, active)
+    for (const chain of ['fallback_chain', 'fallback_providers']) {
+      const fallbacks = route[chain]
+      if (Array.isArray(fallbacks)) fallbacks.forEach((fb, i) => {
+        if (isPlainObject(fb)) visit('fallback', fb, `${path}.${chain}[${i}]`, active)
+      })
+    }
+  }
+  if (scope.model) entry('model', pack.model, 'model')
+  if (scope.fallback_providers && Array.isArray(pack.fallback_providers)) {
+    pack.fallback_providers.forEach((fb, i) => entry('fallback', fb, `fallback_providers[${i}]`))
+  }
+  if (scope.auxiliary) {
+    for (const [key, slot] of Object.entries(pack.auxiliary)) {
+      if (!AUX_GLOBAL_KEYS.has(key)) entry('auxiliary', slot, `auxiliary.${key}`)
+    }
+  }
+  if (scope.delegation) {
+    entry('delegation', pack.delegation, 'delegation', pack.delegation.backend === 'default')
+    const mm = pack.delegation.backends?.model_map
+    const options = (rows: ModelMapRouteOption[] | undefined, path: string) => {
+      if (Array.isArray(rows)) rows.forEach((opt, i) => entry('option', opt, `${path}.options[${i}]`))
+    }
+    options(mm?.options, 'delegation.backends.model_map')
+    if (Array.isArray(mm?.presets)) mm.presets.forEach((p, i) => options(p.options, `delegation.backends.model_map.presets[${i}]`))
+  }
+  if (scope.moa) {
+    for (const [name, preset] of Object.entries(pack.moa.presets ?? {})) {
+      if (!isPlainObject(preset)) continue
+      const path = `moa.presets.${name}`
+      if (Array.isArray(preset.reference_models)) preset.reference_models.forEach((ref, i) =>
+        entry('moa', ref, `${path}.reference_models[${i}]`, preset.enabled !== false && ref?.enabled !== false))
+      entry('moa', preset.aggregator, `${path}.aggregator`, preset.enabled !== false)
+    }
+  }
+}
+
 export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
-  const issues: ValidationIssue[] = []
+  const issues = routeCollectionIssues(pack, pack.scope, pack.merge_mode)
+  if (issues.length) return issues
+  if (pack.scope.providers) {
+    for (const [slug, stub] of Object.entries(pack.providers ?? {})) {
+      if (!isPlainObject(stub) || !providerStubWire(slug, stub)) {
+        issues.push({ severity: 'error', path: `providers.${slug}`, code: 'invalid_provider_stub',
+          message: 'Use one valid HTTP(S) provider endpoint without credentials, query or fragment, and a compatible API mode.' })
+      }
+    }
+  }
+  visitRoutes(pack, pack.scope, (kind, route, path) => {
+    const key = kind === 'model' ? 'default' : 'model'
+    const pair = explicitRoute(route.provider, route[key])
+    const sparse = kind === 'model' || kind === 'auxiliary' || kind === 'delegation'
+    const tuning = sparse && !(key in route) && !('provider' in route)
+    const reset = (kind === 'auxiliary' || kind === 'delegation') &&
+      (route.provider === 'auto' || route.provider === '') && !route[key]
+    if (!pair && !((reset || tuning) && !route.base_url && !route.api_mode)) {
+      issues.push({ severity: 'error', path, code: 'incomplete_route', message: `Select both provider and model for ${path}.` })
+    } else if (hasForeignWire(kind, pair?.provider ?? 'auto', route)) {
+      issues.push({ severity: 'error', path, code: 'incompatible_route', message: `Reselect the model for ${path} to clear incompatible endpoint settings.` })
+    }
+  })
   if (!PACK_NAME_RE.test(pack.name) || pack.name.includes('..')) {
     issues.push({
       severity: 'error',
@@ -949,8 +1194,8 @@ export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
           if (!opt.model.trim()) {
             issues.push({ severity: 'error', path: `${p}.model`, code: 'missing_route_model', message: `Route "${opt.name || i}" requires a model.` })
           }
-          if (!opt.provider.trim() && !String(opt.base_url ?? '').trim()) {
-            issues.push({ severity: 'error', path: `${p}.provider`, code: 'missing_route_provider', message: `Route "${opt.name || i}" requires a provider or base_url.` })
+          if (!opt.provider.trim()) {
+            issues.push({ severity: 'error', path: `${p}.provider`, code: 'missing_route_provider', message: `Route "${opt.name || i}" requires an explicit provider.` })
           }
           issues.push(...validateThinkingEffort(opt.provider, opt.model, opt.reasoning_effort, `${p}.reasoning_effort`))
         }
@@ -1058,48 +1303,29 @@ export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
     }
   }
 
-  if (pack.scope.fallback_providers && pack.fallback_providers !== undefined) {
-    if (!Array.isArray(pack.fallback_providers)) {
-      issues.push({
-        severity: 'error',
-        path: 'fallback_providers',
-        code: 'invalid_fallback_providers',
-        message: 'fallback_providers must be a list.'
-      })
-    } else {
-      pack.fallback_providers.forEach((fb, idx) => {
-        const fpath = `fallback_providers[${idx}]`
-        if (!isPlainObject(fb)) {
-          issues.push({
-            severity: 'error',
-            path: fpath,
-            code: 'invalid_fallback_entry',
-            message: `Fallback #${idx + 1} must be an object.`
-          })
-          return
-        }
-        const model = String(fb.model ?? '').trim()
-        const provider = String(fb.provider ?? '').trim()
-        const baseUrl = String(fb.base_url ?? '').trim()
-        if (!model) {
-          issues.push({
-            severity: 'error',
-            path: `${fpath}.model`,
-            code: 'missing_fallback_model',
-            message: `Fallback #${idx + 1} requires a model.`
-          })
-        }
-        if (!provider && !baseUrl) {
-          issues.push({
-            severity: 'error',
-            path: `${fpath}.provider`,
-            code: 'missing_fallback_provider',
-            message: `Fallback #${idx + 1} requires a provider or base_url.`
-          })
-        }
-        issues.push(...validateThinkingEffort(provider, model, fb.reasoning_effort, `${fpath}.reasoning_effort`))
-      })
-    }
+  if (pack.scope.fallback_providers) {
+    pack.fallback_providers?.forEach((fb, idx) => {
+      const fpath = `fallback_providers[${idx}]`
+      const model = String(fb.model ?? '').trim()
+      const provider = String(fb.provider ?? '').trim()
+      if (!model) {
+        issues.push({
+          severity: 'error',
+          path: `${fpath}.model`,
+          code: 'missing_fallback_model',
+          message: `Fallback #${idx + 1} requires a model.`
+        })
+      }
+      if (!provider) {
+        issues.push({
+          severity: 'error',
+          path: `${fpath}.provider`,
+          code: 'missing_fallback_provider',
+          message: `Fallback #${idx + 1} requires an explicit provider.`
+        })
+      }
+      issues.push(...validateThinkingEffort(provider, model, fb.reasoning_effort, `${fpath}.reasoning_effort`))
+    })
   }
 
   return issues
@@ -1134,42 +1360,65 @@ function stableEquals(a: unknown, b: unknown): boolean {
   return false
 }
 
-function redactDisplayValue(value: unknown): unknown {
-  return stripSecrets(value)
+// Compare the effective endpoint, not its spelling. This projection is never
+// used to write a stub: on disk an unchanged native `api` must remain `api`.
+function providerStubsForDiff(raw: unknown, patchBase?: Record<string, Record<string, unknown>>) {
+  const result = { ...patchBase }
+  for (const [slug, stub] of Object.entries(sanitizeProviderStubs(raw) ?? {})) {
+    const wire = providerStubWire(slug, stub)
+    if (!wire) {
+      result[slug] = stub
+      continue
+    }
+    const prior = patchBase?.[slug]
+    const { api, url, base_url, api_mode, transport, ...rest } = stub
+    const endpoint = api === undefined && url === undefined && base_url === undefined ? prior?.base_url : wire.base_url
+    const moved = (endpoint || '') !== (prior?.base_url || '')
+    const mode = !moved && api_mode === undefined && transport === undefined ? prior?.api_mode : wire.api_mode
+    // Sparse patches preserve local settings only on the same destination.
+    const same = !moved && (mode || '') === (prior?.api_mode || '')
+    result[slug] = {
+      ...(same ? prior : {}), ...rest,
+      ...(endpoint ? { base_url: endpoint } : {}), ...(mode ? { api_mode: mode } : {})
+    }
+  }
+  return result
 }
 
 export function computeTargetPackView(
   pack: ModelMatrixPack,
   opts?: { skipPlanes?: Partial<Record<PlaneKey, boolean>>; keepDefaultDelegation?: boolean; providerRemap?: Record<string, string> }
 ): { pack: ModelMatrixPack; effectiveScope: PackScope } {
-  const cloned = deepClone(pack)
-  const effectiveScope: PackScope = { ...cloned.scope }
+  // Raw inspections can enter here before normalization. Scrub the whole
+  // pack so masks and model credentials never reach a target-specific view.
+  const cloned = stripSecrets(pack)
+  // Preflight and serialization both read the pack's own scope. Keep it in
+  // lockstep with the view and omit opt-in bindings the target won't receive.
+  const effectiveScope = cloned.scope
   if (opts?.skipPlanes) {
     for (const [k, v] of Object.entries(opts.skipPlanes)) {
       if (v) effectiveScope[k as PlaneKey] = false
     }
   }
+  if (!effectiveScope.model) delete cloned.model
+  if (!effectiveScope.fallback_providers) delete cloned.fallback_providers
+  if (!effectiveScope.providers) delete cloned.providers
   if (opts?.keepDefaultDelegation && effectiveScope.delegation) {
     cloned.delegation.backend = 'default'
   }
   const remap = opts?.providerRemap
   if (remap && Object.keys(remap).length > 0) {
-    const remapProvider = (p: string | undefined) => (p && remap[p] ? remap[p] : p ?? '')
-    for (const [k, val] of Object.entries(cloned.auxiliary)) {
-      if (!AUX_GLOBAL_KEYS.has(k) && isPlainObject(val) && typeof val.provider === 'string') {
-        val.provider = remapProvider(val.provider)
+    visitRoutes(cloned, effectiveScope, (kind, route) => {
+      if (typeof route.provider !== 'string' || !Object.hasOwn(remap, route.provider)) return
+      const pick = explicitRoute(remap[route.provider], kind === 'model' ? route.default : route.model)
+      if (!pick) return
+      if (route.reasoning_effort !== undefined) {
+        pick.reasoning_effort = clampThinkingEffort(pick.provider, pick.model, route.reasoning_effort)
       }
-    }
-    if (cloned.delegation.provider) cloned.delegation.provider = remapProvider(cloned.delegation.provider)
-    for (const opt of cloned.delegation.backends?.model_map?.options ?? []) {
-      opt.provider = remapProvider(opt.provider)
-    }
-    for (const preset of Object.values(cloned.moa.presets)) {
-      for (const ref of preset.reference_models) {
-        ref.provider = remapProvider(ref.provider)
-      }
-      preset.aggregator.provider = remapProvider(preset.aggregator.provider)
-    }
+      const next = bindRoute(kind, route, pick)
+      for (const key of Object.keys(route)) delete route[key]
+      Object.assign(route, next)
+    })
   }
   return { pack: cloned, effectiveScope }
 }
@@ -1182,8 +1431,9 @@ function canonicalAuxSlotForDiff(slotKey: string, raw: unknown): Record<string, 
   const out: Record<string, unknown> = { provider: prov }
   const model = typeof s.model === 'string' ? s.model.trim() : ''
   if (model) out.model = model
-  const baseUrl = typeof s.base_url === 'string' ? s.base_url.trim() : ''
-  if (baseUrl) out.base_url = baseUrl
+  for (const [key, value] of Object.entries(routeOverrides(s))) {
+    if (value) out[key] = value
+  }
   if (typeof s.api_key === 'string' && ENV_VAR_TEMPLATE_RE.test(s.api_key.trim())) {
     out.api_key = s.api_key.trim()
   }
@@ -1210,9 +1460,6 @@ function canonicalAuxSlotForDiff(slotKey: string, raw: unknown): Record<string, 
     if (s.model_upgrade_enabled === false) out.model_upgrade_enabled = false
     if (s.prefer_fast_model === true) out.prefer_fast_model = true
     if (typeof s.language === 'string' && s.language.trim()) out.language = s.language.trim()
-  }
-  if (typeof s.api_mode === 'string' && s.api_mode.trim()) {
-    out.api_mode = s.api_mode.trim()
   }
   const keyEnv = [s.key_env, s.api_key_env].find(value => typeof value === 'string' && value.trim())
   if (typeof keyEnv === 'string') out.key_env = keyEnv.trim()
@@ -1247,10 +1494,8 @@ function canonicalDelegationOptionForDiff(raw: unknown): Record<string, unknown>
       continue
     }
     if (k === 'provider') {
-      let p = typeof v === 'string' ? v.trim() : ''
-      if (daybreak) p = 'openai-codex'
-      else if (p.toLowerCase() === 'auto') p = ''
-      if (p) out.provider = p
+      const p = typeof v === 'string' ? v.trim() : ''
+      if (p && p.toLowerCase() !== 'auto') out.provider = p
       continue
     }
     if (k === 'base_url' || k === 'api_mode' || k === 'reasoning_effort' || k === 'service_tier') {
@@ -1390,8 +1635,9 @@ export function buildStructuralDiff(
   let unchanged = 0
 
   const compareSlot = (plane: PlaneKey, path: string, before: unknown, after: unknown) => {
-    const bClean = before === undefined ? undefined : redactDisplayValue(before)
-    const aClean = after === undefined ? undefined : redactDisplayValue(after)
+    const context = plane === 'providers' ? 'providers' : undefined
+    const bClean = stripSecrets(before, context)
+    const aClean = stripSecrets(after, context)
     if (bClean === undefined && aClean === undefined) {
       unchanged += 1
     } else if (bClean === undefined && aClean !== undefined) {
@@ -1452,9 +1698,14 @@ export function buildStructuralDiff(
         continue
       }
       const bCanon = canonicalAuxSlotForDiff(slot, current)
-      const next = isPlainObject(incoming) ? { ...(patch && isPlainObject(current) ? current : {}), ...incoming } : undefined
-      if (next && (next.api_key === undefined || next.api_key === null || next.api_key === '') && isPlainObject(current)) {
-        next.api_key = current.api_key
+      const prior = isPlainObject(current) ? current as AuxSlotConfig : undefined
+      const pick = isPlainObject(incoming) ? explicitRoute(incoming.provider, incoming.model) : undefined
+      const reset = isPlainObject(incoming) && incoming.provider === 'auto' && incoming.model === ''
+      const bound = prior && (reset ? resetAuxSlotToAuto(slot, prior) : pick ? bindRoute('auxiliary', prior, pick) : prior)
+      const base = bound && isPlainObject(incoming) ? editWire('auxiliary', bound, incoming) : bound
+      const next = isPlainObject(incoming) ? { ...(patch ? base : {}), ...incoming } : undefined
+      if (next && !next.api_key && prior && base?.api_key && next.base_url === prior.base_url) {
+        next.api_key = prior.api_key
       }
       const aCanon = canonicalAuxSlotForDiff(slot, next)
       if (bCanon === undefined && aCanon === undefined) {
@@ -1479,8 +1730,15 @@ export function buildStructuralDiff(
     const curDel = normalizeDelegation(currentConfig.delegation)
     compareSlot('delegation', 'delegation.backend', curDel.backend, pack.delegation.backend)
     if (pack.delegation.backend === 'default' || curDel.backend === 'default') {
-      compareSlot('delegation', 'delegation.provider', curDel.provider || undefined, pack.delegation.provider || undefined)
-      compareSlot('delegation', 'delegation.model', curDel.model || undefined, pack.delegation.model || undefined)
+      const incoming = pack.delegation
+      const pick = explicitRoute(incoming.provider, incoming.model)
+      const reset = incoming.provider === '' || incoming.provider === 'auto'
+      const bound = reset ? resetRoute('delegation', curDel) : pick ? bindRoute('delegation', curDel, pick) : curDel
+      const next: DelegationConfig = { ...editWire('delegation', bound, incoming), ...incoming }
+      const wire = { ...routeOverrides(curDel), ...routeOverrides(next) }
+      for (const key of ['provider', 'model', 'reasoning_effort', 'fallback_providers', ...Object.keys(wire)]) {
+        compareSlot('delegation', `delegation.${key}`, curDel[key] || undefined, next[key] || undefined)
+      }
     }
     for (const boundKey of [
       'max_concurrent_children',
@@ -1589,13 +1847,25 @@ export function buildStructuralDiff(
       }
       return Object.keys(out).length > 0 ? out : undefined
     }
-    compareSlot('model', 'model', cleanModel(currentConfig.model), cleanModel(pack.model))
+    const before = cleanModel(currentConfig.model)
+    const pick = explicitRoute(pack.model.provider, pack.model.default)
+    let next = pack.model
+    if (before && !('provider' in next) && !('default' in next)) {
+      // Effort-only edits never replace the selection, even in replace mode.
+      next = { ...before, ...next }
+    } else if (before && pick && pack.merge_mode.model === 'patch') {
+      const bound = bindRoute('model', before, pick)
+      next = { ...editWire('model', bound, next), ...next }
+    }
+    compareSlot('model', 'model', before, cleanModel(next))
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
     compareSlot('fallback_providers', 'fallback_providers', stripSecrets(currentConfig.fallback_providers), stripSecrets(pack.fallback_providers))
   }
   if (effectiveScope.providers && pack.providers) {
-    compareSlot('providers', 'providers', sanitizeProviderStubs(currentConfig.providers), sanitizeProviderStubs(pack.providers))
+    const before = providerStubsForDiff(currentConfig.providers)
+    const after = providerStubsForDiff(pack.providers, pack.merge_mode.providers === 'patch' ? before : undefined)
+    compareSlot('providers', 'providers', before, after)
   }
 
   const by_plane: StructuralDiff['by_plane'] = {
@@ -1622,35 +1892,10 @@ export function buildStructuralDiff(
 
 export function collectPackProviders(pack: ModelMatrixPack, scope: PackScope = pack.scope): string[] {
   const providers = new Set<string>()
-  const add = (p: unknown) => {
-    if (typeof p === 'string') {
-      const s = p.trim()
-      if (s && s !== 'auto' && s !== 'moa') providers.add(s)
-    }
-  }
-  if (scope.auxiliary) {
-    for (const [k, v] of Object.entries(pack.auxiliary)) {
-      if (!AUX_GLOBAL_KEYS.has(k) && isPlainObject(v)) {
-        add(v.provider)
-      }
-    }
-  }
-  if (scope.delegation) {
-    if (pack.delegation.backend === 'default') add(pack.delegation.provider)
-    for (const opt of pack.delegation.backends?.model_map?.options ?? []) {
-      add(opt.provider)
-    }
-  }
-  if (scope.moa) {
-    for (const preset of Object.values(pack.moa.presets)) {
-      if (!preset.enabled) continue
-      for (const ref of preset.reference_models) {
-        if (ref.enabled !== false) add(ref.provider)
-      }
-      add(preset.aggregator.provider)
-    }
-  }
-  if (scope.model && pack.model) add(pack.model.provider)
+  visitRoutes(pack, scope, (_, route, _path, active) => {
+    const provider = typeof route.provider === 'string' ? route.provider.trim() : ''
+    if (active && provider && provider !== 'auto' && provider !== 'moa') providers.add(provider)
+  })
   return [...providers]
 }
 

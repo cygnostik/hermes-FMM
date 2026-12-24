@@ -14,6 +14,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 
+import { bindRoute, editWire, isWireAlias, providerStubWire, safeStubMode } from '../model-route'
 import { deepClone, sanitizeProviderStubs, stripSecrets } from '../pack-utils'
 import type {
   ApiModeValue,
@@ -45,6 +46,30 @@ const API_MODE_OPTIONS: ReadonlyArray<{ value: ApiModeValue | '__default__'; lab
   { value: 'codex_responses', label: 'codex_responses' }
 ]
 
+const STUB_ALIASES = { base_url: ['api', 'url', 'base_url'], api_mode: ['api_mode', 'transport'] }
+type StubField = keyof typeof STUB_ALIASES
+
+// Native priority determines the displayed spelling, not the normalized URL
+// used for comparisons. Edit all populated mirrors, including on clear.
+function stubAliases(stub: ProviderStubConfig, field: StubField): string[] {
+  const keys = STUB_ALIASES[field]
+  const active = keys.filter(key => stub[key] !== undefined && stub[key] !== '')
+  return active.length ? active : [keys.find(key => Object.hasOwn(stub, key)) ?? field]
+}
+
+function editStubWire(slug: string, stub: ProviderStubConfig, field: StubField, value: string): ProviderStubConfig {
+  const next = { ...stub }
+  for (const key of stubAliases(stub, field)) next[key] = value
+  const before = providerStubWire(slug, stub)
+  const after = providerStubWire(slug, next)
+  if (before && after && before.base_url === after.base_url && before.api_mode === after.api_mode) return next
+
+  // Never redirect keys, headers or TLS policy. Keep the other field intact,
+  // even if invalid: editing a mode cannot silently repair an unsafe URL.
+  return Object.fromEntries(Object.entries(next).filter(([key]) =>
+    isWireAlias(key) || ['base_url', 'api_mode', 'models', 'discover_models', 'name', 'default_model'].includes(key)))
+}
+
 export function PrimaryModelEditor({
   pack,
   sourceMainModel,
@@ -72,22 +97,9 @@ export function PrimaryModelEditor({
     pack.providers ??
     (sourceProviders ? (sanitizeProviderStubs(sourceProviders) ?? {}) : {})
 
-  const handleModelChange = (next: {
-    provider: string
-    model: string
-    reasoning_effort?: ModelSectionConfig['reasoning_effort']
-  }) => {
-    onUpdateModel({
-      ...effectiveModel,
-      provider: next.provider,
-      default: next.model,
-      reasoning_effort: next.reasoning_effort ?? effectiveModel.reasoning_effort
-    })
-  }
-
-  const updateFallbackAt = (idx: number, patch: Partial<FallbackProviderEntry>) => {
-    const next = deepClone(effectiveFallbacks)
-    next[idx] = { ...next[idx], ...patch }
+  const updateFallbackAt = (idx: number, route: FallbackProviderEntry) => {
+    const next = [...effectiveFallbacks]
+    next[idx] = route
     onUpdateFallbacks(next)
   }
 
@@ -117,10 +129,10 @@ export function PrimaryModelEditor({
     onUpdateFallbacks(next)
   }
 
-  const updateProviderStub = (slug: string, patch: Partial<ProviderStubConfig>) => {
-    const next = deepClone(effectiveProviders)
-    next[slug] = { ...(next[slug] ?? {}), ...patch }
-    onUpdateProviders(next)
+  const updateProviderStub = (slug: string, field: StubField | 'key_env', value: string) => {
+    const stub = effectiveProviders[slug]
+    const next = field === 'key_env' ? { ...stub, key_env: value } : editStubWire(slug, stub, field, value)
+    onUpdateProviders({ ...effectiveProviders, [slug]: next })
   }
 
   const removeProviderStub = (slug: string) => {
@@ -143,7 +155,14 @@ export function PrimaryModelEditor({
     setNewProviderSlug('')
   }
 
-  const providerEntries = Object.entries(effectiveProviders)
+  const providerEntries = Object.entries(effectiveProviders).map(([slug, stub]) => {
+    const url = stub[stubAliases(stub, 'base_url')[0]]
+    const mode = stub[stubAliases(stub, 'api_mode')[0]]
+    return {
+      slug, stub, url: typeof url === 'string' ? url : '',
+      mode: mode === undefined || mode === '' ? '__default__' : safeStubMode(mode) ? mode : '__invalid__'
+    }
+  })
 
   return (
     <div className="space-y-6">
@@ -174,7 +193,7 @@ export function PrimaryModelEditor({
                   <ModelSlotPicker
                     allowAuto={false}
                     model={effectiveModel.default || ''}
-                    onChange={handleModelChange}
+                    onChange={picked => onUpdateModel(bindRoute('model', effectiveModel, picked))}
                     ownerConnectionId={ownerConnectionId}
                     profile={profile}
                     provider={effectiveModel.provider || ''}
@@ -246,13 +265,7 @@ export function PrimaryModelEditor({
                       <ModelSlotPicker
                         allowAuto={false}
                         model={fb.model || ''}
-                        onChange={next =>
-                          updateFallbackAt(idx, {
-                            provider: next.provider,
-                            model: next.model,
-                            reasoning_effort: next.reasoning_effort ?? fb.reasoning_effort
-                          })
-                        }
+                        onChange={picked => updateFallbackAt(idx, bindRoute('fallback', fb, picked))}
                         ownerConnectionId={ownerConnectionId}
                         profile={profile}
                         provider={fb.provider || ''}
@@ -296,7 +309,7 @@ export function PrimaryModelEditor({
                       <span className="fmm-signal">Base URL</span>
                       <Input
                         className="fmm-mono h-7 flex-1 text-xs"
-                        onChange={e => updateFallbackAt(idx, { base_url: e.target.value })}
+                        onChange={e => updateFallbackAt(idx, editWire('fallback', fb, { base_url: e.target.value }))}
                         placeholder="Optional custom endpoint URL (leave blank for provider default)"
                         value={fb.base_url || ''}
                       />
@@ -340,7 +353,7 @@ export function PrimaryModelEditor({
                 </div>
               </div>
             ) : (
-              providerEntries.map(([slug, stub]) => (
+              providerEntries.map(({ slug, stub, url, mode }) => (
                 <div className="fmm-flat-row" key={slug}>
                   <div className="w-full space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -365,28 +378,29 @@ export function PrimaryModelEditor({
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       <Input
                         className="fmm-mono h-7 text-xs"
-                        onChange={e => updateProviderStub(slug, { base_url: e.target.value })}
+                        onChange={e => updateProviderStub(slug, 'base_url', e.target.value)}
                         placeholder="Base URL (e.g. https://.../v1)"
-                        value={stub.base_url || ''}
+                        value={url}
                       />
                       <Input
                         className="fmm-mono h-7 text-xs"
-                        onChange={e => updateProviderStub(slug, { key_env: e.target.value })}
+                        onChange={e => updateProviderStub(slug, 'key_env', e.target.value)}
                         placeholder="API key env var (e.g. MY_API_KEY)"
                         value={stub.key_env || ''}
                       />
                       <Select
-                        onValueChange={v =>
-                          updateProviderStub(slug, {
-                            api_mode: v === '__default__' ? '' : (v as ApiModeValue)
-                          })
-                        }
-                        value={stub.api_mode || '__default__'}
+                        onValueChange={v => updateProviderStub(slug, 'api_mode', v === '__default__' ? '' : v)}
+                        value={mode}
                       >
                         <SelectTrigger className="h-7 text-xs" size="sm">
                           <SelectValue placeholder="API mode" />
                         </SelectTrigger>
                         <SelectContent>
+                          {!API_MODE_OPTIONS.some(opt => opt.value === mode) && (
+                            <SelectItem disabled={mode === '__invalid__'} value={mode}>
+                              {mode === '__invalid__' ? 'Invalid API mode' : mode}
+                            </SelectItem>
+                          )}
                           {API_MODE_OPTIONS.map(opt => (
                             <SelectItem key={opt.value} value={opt.value}>
                               {opt.label}

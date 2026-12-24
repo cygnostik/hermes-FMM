@@ -16,6 +16,14 @@ hermes plugins install cygnostik/hermes-FMM --enable
 
 In Hermes Desktop or the web app, open **Hermes Market → Installed**, enable **Fleet Model Matrix** if needed, then open **Model Matrix** in the sidebar. For direct comparisons, verified writes and backups, install and enable the plugin on each destination profile too. Restart the gateway if Hermes asks.
 
+## Check an existing preset after changing providers
+
+Earlier versions could show the new provider and model but keep the old endpoint or API mode. Updating the plugin does not rewrite saved presets or settings already applied.
+
+Before using an affected agent, check its current settings as well as the preset. Select the model under the intended provider again, save the preset, and reopen it. Compare the **provider and model together** on one destination. Check that the endpoint and API mode belong to that provider or use its defaults. If you use a custom gateway, verify its address yourself. Never move an existing credential to a different endpoint to clear a warning.
+
+Apply to one agent first, then reload its settings and verify the route before continuing. If a preset is rejected, correct it or create a new one from known-good settings. Don't force it through an older plugin.
+
 ## Make your first change
 
 1. **Choose a source.** Select a connected agent or a saved preset. Editing here changes a draft.
@@ -47,7 +55,7 @@ The screenshots show the plugin in a test shell with sample agents and settings.
 ## Permissions and recovery
 
 - Fleet Model Matrix reads model settings and plugin availability from connected agents through Hermes. It writes selected sections on the destinations you choose. It runs on demand, with no background sync.
-- **Install and enable required plugins** starts off. Turning it on for a push allows Hermes to enable existing plugins or download catalog plugins on those destinations. Hermes can require additional consent. If activation fails, resolve it in Hermes Market before retrying.
+- **Install and enable required plugins** starts off. Turning it on for a push allows Hermes to enable existing plugins or download catalog plugins on those destinations. Hermes can require additional consent. If activation fails, resolve it in Hermes Market before retrying. For model-provider plugins, Matrix checks the requested provider ID on the destination. An enabled plugin is not proof that the provider registered or that you are signed in. If Hermes can’t confirm registration, update Matrix on both ends and check the provider on that agent before retrying.
 - Presets, exports and backups filter recognized credential fields. References such as `${ENV_VAR}` can remain. Configure credentials on each destination. If a provider or endpoint change would reuse an existing key, resolve the credential conflict there before retrying. Review custom headers, URLs and free-text notes before sharing a preset.
 - The Python plugin stores presets and backups in profile-specific plugin data. It retains 25 backups per profile by default. Changes are verified per agent. A failure on one agent does not undo successful changes on others.
 - Some older gateways support a limited CLI fallback. Its preview is an estimate, and individual settings may be written separately. It requires complete, profile-specific settings. If Hermes only provides a partial view, install the Python plugin on the destination. Desktop keeps fallback backups locally and refuses to restore legacy backups without enough information to verify them.
@@ -72,6 +80,15 @@ hermes fleet-model-matrix rollback <snapshot_id>
 ```
 
 Use `--mode replace` for a full replacement of the selected routing sections. In chat, `/fleet-model-matrix status` shows the active settings and `/fleet-model-matrix presets` lists saved packs.
+
+## Tested versions
+
+We retested **Fleet Model Matrix 1.1.2** on macOS (Apple silicon) on December 23, 2026.
+
+- **[Hermes Agent 1.1.0](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.0)** with Python 3.14.9: a clean local install and an upgrade from **Fleet Model Matrix 1.1.0** both passed. Saved presets survived the upgrade. We verified preview, dry-run, apply, backup creation and settings after restart. Incomplete or conflicting routes were rejected without changing settings.
+- **Hermes Agent development build `1.0.8+2111.gdaa5815.dirty`**: we checked provider switching, including two providers with the same model ID. In a separate Desktop test, we saved and reopened presets to check the provider, model, custom address and API mode.
+
+These tests used isolated profiles and sample settings. They did not send requests to live model providers.
 
 ## Development
 

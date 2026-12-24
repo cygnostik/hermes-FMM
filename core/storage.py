@@ -299,7 +299,8 @@ def import_pack(
     if not isinstance(loaded, Mapping):
         raise ValueError("Imported pack must parse to a mapping object.")
 
-    candidate = strip_secrets(dict(loaded))
+    # Validate before scrubbing so malformed bindings cannot become safe-looking blanks.
+    candidate = dict(loaded)
     if name is not None and name.strip():
         candidate["name"] = name.strip()
         if not candidate.get("title"):
@@ -364,7 +365,8 @@ def create_snapshot(
     for sec in touched:
         if sec in raw_config:
             had_keys.append(sec)
-            captured_sections[sec] = strip_secrets(copy.deepcopy(raw_config[sec]))
+            # Keep field context: providers.<slug>.api is an endpoint; model.api is not.
+            captured_sections[sec] = strip_secrets({sec: raw_config[sec]})[sec]
 
     snapshot = {
         "version": 1,

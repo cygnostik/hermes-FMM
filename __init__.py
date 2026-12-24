@@ -24,7 +24,7 @@ except ImportError:
     _hermes_config = None  # type: ignore[assignment]
 
 PLUGIN_ID = "fleet-model-matrix"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.2"
 NON_INTERACTIVE_REFUSAL = (
     "Refusing interactive prompt in non-interactive mode; pass --yes."
 )
@@ -117,6 +117,114 @@ def _check_requested_profile(ctx: Any, params: Mapping[str, Any]) -> dict[str, A
                 }
             )
     return None
+
+
+def _live_provider_requirements(ctx: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+    """Prove only the requested model-provider registrations in this RPC's home."""
+    from contextlib import ExitStack
+
+    unavailable = {"ok": False, "code": "live_requirements_unverified"}
+    try:
+        owner = ctx.profile_name
+        manager = getattr(ctx, "_manager", None)
+        home = getattr(manager, "home_path", None)
+        if (not isinstance(owner, str) or not owner or params.get("profile") != owner
+                or not isinstance(home, Path) or not home.is_absolute()
+                or (home.name if home.parent.name == "profiles" else "default") != owner
+                or _hermes_config is None or _hermes_config.get_hermes_home().resolve() != home):
+            return {"ok": False, "code": "profile_mismatch"}
+
+        requested = params["live_requirements"]
+        if not isinstance(requested, list) or not 1 <= len(requested) <= 64:
+            return unavailable
+        names, keys, provider_ids = set(), set(), set()
+        evidence = []
+        for item in requested:
+            if not isinstance(item, dict) or set(item) != {"name", "key", "providers"}:
+                return unavailable
+            name, key, ids = item["name"], item["key"], item["providers"]
+            if (not all(isinstance(s, str) and s.strip() and s == s.strip() for s in (name, key))
+                    or name in names or key in keys or not isinstance(ids, list) or not 1 <= len(ids) <= 64):
+                return unavailable
+            names.add(name)
+            keys.add(key)
+            for provider in ids:
+                if (not isinstance(provider, str) or not 1 <= len(provider) <= 128
+                        or not provider.isprintable() or provider != provider.strip()
+                        or "/" in provider or "\\" in provider or provider in provider_ids):
+                    return unavailable
+                provider_ids.add(provider)
+            evidence.append({"name": name, "key": key, "enabled": True, "error": "", "commands": 0,
+                             "providers": list(ids)})
+
+        # Hermes 1.0.8+2111: even provider_source / plugin_load_error can rescan
+        # and import plugins. Never create a layer, wait on discovery or load code.
+        registry = vars(sys.modules["providers"])
+        with ExitStack() as locks:
+            if not manager._discovery_lock.acquire(blocking=False):
+                return unavailable
+            locks.callback(manager._discovery_lock.release)
+            if (manager.scope_key != str(home) or manager._discovered is not True
+                    or manager._sweep_finished is not True):
+                return unavailable
+            # Enabled model-provider rows are placeholders, not proof of ownership.
+            rows = manager.list_plugins()
+            for item in evidence:
+                matches = [p for p in rows if p["name"] == item["name"] or p["key"] == item["key"]]
+                if len(matches) != 1:
+                    return unavailable
+                row = matches[0]
+                if (row["name"] != item["name"] or row["key"] != item["key"]
+                        or row["kind"] != "model-provider" or row["enabled"] is not True
+                        or row.get("deferred") or row.get("load_failed") or row.get("restart_required")
+                        or ("loaded" in row and row["loaded"] is not True)
+                        or ("status" in row and row["status"] not in ("enabled", "active"))
+                        or row["error"] not in (None, "") or type(row["commands"]) is not int
+                        or row["commands"] != 0 or ctx.has_plugin(row["key"]) is not True):
+                    return unavailable
+
+            # Take the publication lock second, as in a forced manager sweep.
+            lock = registry["_HOME_LAYERS_LOCK"]
+            if not lock.acquire(blocking=False):
+                return unavailable
+            locks.callback(lock.release)
+            if (registry["_discovered"] is not True or registry["_discovering"] is not False
+                    or getattr(registry["_SCANNING_HOME"], "depth", 0)):
+                return unavailable
+            generation = registry["_REGISTRY_GENERATION"]
+            layer = registry["_HOME_LAYERS"][str(home)]
+            plugins = home / "plugins"
+            for item in evidence:
+                loaded = manager._plugins[item["key"]]
+                manifest = loaded.manifest
+                package = Path(manifest.path)
+                if (loaded.enabled is not True or loaded.error not in (None, "") or loaded.load_failed
+                        or loaded.deferred or loaded.missing_dependencies or manifest.kind != "model-provider"
+                        or manifest.source != "user" or manifest.name != item["name"]
+                        or (manifest.key or manifest.name) != item["key"]
+                        or package.parent not in (plugins, plugins / "model-providers")
+                        or package.name == ".." or package.name in layer.errors):
+                    return unavailable
+                for provider in item["providers"]:
+                    # Match host precedence without accepting a shared/custom
+                    # fallback or crediting an alias to another package.
+                    alias = layer.aliases.get(provider)
+                    canonical = alias or registry["_ALIASES"].get(provider, provider)
+                    base = layer.owner[canonical]
+                    publication = layer.publications[base]
+                    profile = layer.registry[canonical]
+                    if (not base or base in layer.incomplete or not layer.trees.get(base)
+                            or layer.packages[base] != package or package.name in publication.errors
+                            or profile is None or publication.registry.get(canonical) is not profile):
+                        return unavailable
+                    if canonical != provider and (alias != canonical or publication.aliases.get(provider) != canonical):
+                        return unavailable
+            if generation != registry["_REGISTRY_GENERATION"]:
+                return unavailable
+        return {"ok": True, "plugin": PLUGIN_ID, "profile": owner, "live_requirements": evidence}
+    except Exception:
+        # Unsupported hosts and incomplete registry snapshots carry no evidence.
+        return unavailable
 
 
 def _get_max_snapshots(ctx: Any) -> int:
@@ -260,6 +368,8 @@ def register(ctx: PluginContext) -> None:
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        if isinstance(params, Mapping) and "live_requirements" in params:
+            return _live_provider_requirements(ctx, params)
         mismatch = _check_requested_profile(ctx, params)
         if mismatch is not None:
             return mismatch

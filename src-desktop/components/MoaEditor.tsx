@@ -21,6 +21,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 
+import { bindRoute } from '../model-route'
 import { deepClone, defaultMoaPreset } from '../pack-utils'
 import type { MoaConfig, MoaPreset, MoaReferenceModel } from '../types'
 import { ModelSlotPicker } from './ModelSlotPicker'
@@ -96,9 +97,9 @@ export function MoaEditor({
     updatePreset({ reference_models: nextRefs })
   }
 
-  const updateAdvisor = (idx: number, patch: Partial<MoaReferenceModel>) => {
-    const nextRefs = deepClone(currentPreset.reference_models)
-    nextRefs[idx] = { ...nextRefs[idx], ...patch }
+  const updateAdvisor = (idx: number, route: MoaReferenceModel) => {
+    const nextRefs = [...currentPreset.reference_models]
+    nextRefs[idx] = route
     updatePreset({ reference_models: nextRefs })
   }
 
@@ -330,7 +331,7 @@ export function MoaEditor({
                       aria-label={`Enable advisor ${idx + 1}`}
                       checked={ref.enabled !== false}
                       disabled={disabled}
-                      onCheckedChange={checked => updateAdvisor(idx, { enabled: checked })}
+                      onCheckedChange={checked => updateAdvisor(idx, { ...ref, enabled: checked })}
                     />
                     <div>
                       <div className="text-sm font-medium">Advisor #{idx + 1}</div>
@@ -351,13 +352,7 @@ export function MoaEditor({
                       allowAuto={false}
                       disabled={disabled}
                       model={ref.model}
-                      onChange={picked =>
-                        updateAdvisor(idx, {
-                          provider: picked.provider,
-                          model: picked.model,
-                          reasoning_effort: picked.reasoning_effort ?? ''
-                        })
-                      }
+                      onChange={picked => updateAdvisor(idx, bindRoute('moa', ref, picked))}
                       ownerConnectionId={ownerConnectionId}
                       profile={profile}
                       provider={ref.provider}
@@ -399,15 +394,7 @@ export function MoaEditor({
                     allowAuto={false}
                     disabled={disabled}
                     model={currentPreset.aggregator.model}
-                    onChange={picked =>
-                      updatePreset({
-                        aggregator: {
-                          provider: picked.provider,
-                          model: picked.model,
-                          reasoning_effort: picked.reasoning_effort ?? ''
-                        }
-                      })
-                    }
+                    onChange={picked => updatePreset({ aggregator: bindRoute('moa', currentPreset.aggregator, picked) })}
                     ownerConnectionId={ownerConnectionId}
                     profile={profile}
                     provider={currentPreset.aggregator.provider}

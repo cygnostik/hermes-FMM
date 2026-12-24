@@ -291,6 +291,7 @@ export interface PushTargetDecision {
 export interface AgentPluginRow {
   name: string
   key?: string
+  kind?: string
   status?: string
   source?: string
   catalog_name?: string
@@ -302,6 +303,8 @@ export interface AgentPluginRow {
 export interface RequiredPluginSpec {
   name: string
   key?: string
+  /** Exact route IDs to verify on the destination, only for model plugins. */
+  providers?: string[]
   catalogName?: string
   repo?: string
   sha?: string

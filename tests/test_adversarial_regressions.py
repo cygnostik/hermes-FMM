@@ -552,10 +552,23 @@ class TestAdversarialRegressions(unittest.TestCase):
   }
   const calls: string[] = []
   let cliSetCount = 0
+  const provider = 'claude-subscription-directsdk-experimental'
+  const requirement = { name: provider, key: provider, providers: [provider] }
+  const expectedProof = { route: target.route, params: { profile: 'drone', live_requirements: [requirement] } }
+  const proofRequests: unknown[] = []
+  let proofAvailable = false
 
-  host.requestProfile = async (_r: any, method: string, params: any) => {
+  host.requestProfile = async (route: any, method: string, params: any) => {
     calls.push(method + ':' + (params?.action || params?.key || (params?.argv ? params.argv.join(' ') : '')))
     if (method === 'plugin.fleet-model-matrix.ping') {
+      // Ordinary discovery must still select Tier B. Only the explicit registration probe can succeed.
+      if (params?.live_requirements !== undefined) {
+        proofRequests.push(structuredClone({ route, params }))
+        if (proofAvailable) return {
+          ok: true, plugin: 'fleet-model-matrix', profile: 'drone',
+          live_requirements: [{ ...requirement, enabled: true, commands: 0, error: '' }]
+        }
+      }
       const err: any = new Error('Method not found'); err.code = -32601; throw err
     }
     if (method === 'config.get' && params?.key === 'mtime') return { mtime: 10 }
@@ -590,6 +603,24 @@ class TestAdversarialRegressions(unittest.TestCase):
   }
 
   const insp = await inspectTarget(target, { foreground: true })
+  assert.equal(insp.tier, 'B')
+  // Isolate the already-enabled MoA provider: missing proof must not trigger any writes.
+  const before = structuredClone(destState)
+  const refused = await pushPackToTarget(
+    makeCtx(), insp, pack,
+    { selected: true, skipPlanes: { auxiliary: true, delegation: true }, keepDefaultDelegation: false, providerRemap: {} },
+    { autoEnablePlugins: true, sourcePlugins }
+  )
+  assert.deepEqual(proofRequests, [expectedProof])
+  assert.equal(refused.status, 'error')
+  assert.match(refused.message, /provider registration/i)
+  assert.equal(cliSetCount, 0)
+  const writes = ['plugins.manage:install', 'plugins.manage:toggle', 'config.set:', 'plugin.fleet-model-matrix.apply_pack:']
+  assert.deepEqual(calls.filter(c => writes.some(prefix => c.startsWith(prefix))), [])
+  assert.deepEqual(destState, before)
+
+  proofAvailable = true
+  proofRequests.length = 0
   const outcome = await pushPackToTarget(
     makeCtx(),
     insp,
@@ -598,7 +629,9 @@ class TestAdversarialRegressions(unittest.TestCase):
     { autoEnablePlugins: true, sourcePlugins }
   )
 
+  assert.deepEqual(proofRequests, [expectedProof])
   assert.equal(outcome.status, 'verified', outcome.message)
+  assert.equal(outcome.tier, 'B')
   assert.deepEqual((outcome.enabledPlugins || []).sort(), ['advanced-delegation', 'alchemy-task'])
   assert.ok(cliSetCount >= 3, 'Tier-B should update the selected routing sections')
   assert.equal(destState.auxiliary.vision.api_key, 'sk-preserve-me', 'Target api_key must be preserved')

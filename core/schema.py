@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
+from .routes import STUB_WIRE_KEYS, field_id, is_wire_alias, iter_routes, safe_stub_field, selection_error
+
 try:
     from hermes_constants import VALID_REASONING_EFFORTS as _HERMES_VALID_REASONING_EFFORTS
 except ImportError:
@@ -197,9 +199,7 @@ AUTH_HEADER_NAMES: frozenset[str] = frozenset(
 
 PROVIDER_STUB_KEYS: frozenset[str] = frozenset(
     {
-        "api",
-        "base_url",
-        "api_mode",
+        *STUB_WIRE_KEYS,
         "models",
         "discover_models",
         "key_env",
@@ -294,11 +294,33 @@ def is_env_template(value: Any) -> bool:
     return isinstance(value, str) and bool(ENV_TEMPLATE_RE.match(value.strip()))
 
 
+_SECRET_FIELDS = {field_id(name) for name in SECRET_KEY_NAMES | AUTH_HEADER_NAMES}
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+
 def _is_auth_header(name: str) -> bool:
-    key = name.strip().lower()
-    return key in AUTH_HEADER_NAMES or any(
-        marker in key for marker in ("token", "secret", "auth", "api-key", "api_key")
+    key = field_id(name)
+    return key in _SECRET_FIELDS or key.endswith("key") or any(
+        marker in key for marker in ("token", "secret", "auth", "apikey", "cookie", "bearer", "credential")
     )
+
+
+def _credential_kind(name: str) -> str:
+    """Use the same alias rules to redact and to protect destination bindings."""
+    key = field_id(name)
+    if key in ("keyenv", "apikeyenv"):
+        return "pointer"
+    if key in ("api", "transport"):
+        return "transport"
+    if (key in _SECRET_FIELDS or key in ("key", "passwd", "jwt", "passphrase", "bearer", "credentials")
+            or name.lower().endswith(("_key", "-key"))
+            or key.startswith(("auth", "oauth", "bearer"))
+            or key.endswith(("apikey", "privatekey", "agentkey", "accesskey", "token", "password", "secret",
+                             "credential", "authorization", "auth", "header"))):
+        return "secret"
+    if key.endswith("headers"):
+        return "headers"
+    return ""
 
 
 def _strip_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
@@ -309,33 +331,66 @@ def _strip_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
             if is_env_template(v):
                 cleaned[k_str] = v.strip()
             continue
-        cleaned[k_str] = strip_secrets(v)
+        cleaned[k_str] = _scrub(v)
     return cleaned
 
 
 def strip_secrets(obj: Any) -> Any:
-    """Deep-copy *obj* and blank raw secret literals while keeping ``${ENV_VAR}`` and ``key_env``."""
+    """Scrub documents and detached provider projections without trusting model.api."""
+    # Inspection also scrubs the providers map by itself. Only infer a detached
+    # projection at the entry point, never on arbitrary nested dictionaries.
+    if isinstance(obj, Mapping) and not any(k in obj for k in SCOPE_KEYS):
+        if ("models" in obj or "discover_models" in obj) and not ("default" in obj or "provider" in obj):
+            return _scrub(obj, context="stub")
+        if obj and all(isinstance(v, Mapping) and not _credential_kind(str(k))
+                       and not any(field in v for field in ("provider", "model", "default"))
+                       for k, v in obj.items()) and any(k in v for v in obj.values() for k in STUB_WIRE_KEYS):
+            return _scrub(obj, context="providers")
+    return _scrub(obj, context="document")
+
+
+def _scrub(obj: Any, *, context: str = "") -> Any:
     if isinstance(obj, Mapping):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             k_str = str(k)
-            k_low = k_str.strip().lower()
-            if k_low == "key_env":
-                out[k_str] = copy.deepcopy(v)
-            elif k_low == "headers" and isinstance(v, Mapping):
+            if context == "providers" and isinstance(v, Mapping):
+                out[k_str] = _scrub(v, context="stub")
+                continue
+            if context == "stub" and k_str in STUB_WIRE_KEYS:
+                # Do not turn invalid aliases into usable blanks on legacy load.
+                out[k_str] = v if safe_stub_field(k_str, v) else "[invalid provider wire]"
+                continue
+            kind = _credential_kind(k_str)
+            if kind == "pointer":
+                out[k_str] = v if isinstance(v, str) and _ENV_NAME.fullmatch(v) else (
+                    "" if v in (None, "") else "[invalid reference]"
+                )
+            elif kind == "headers" and isinstance(v, Mapping):
                 out[k_str] = _strip_headers(v)
-            elif k_low in SECRET_KEY_NAMES:
+            elif kind == "transport":
+                # Keep an invalid marker, not a usable blank: get_pack and the
+                # CLI file loader scrub older packs before they are validated.
+                if v not in (None, ""):
+                    out[k_str] = "[local transport]"
+            elif kind:
                 if isinstance(v, str) and is_env_template(v):
                     out[k_str] = v.strip()
                 else:
                     out[k_str] = ""
+            elif ((k_str == "base_url" or is_wire_alias(k_str)) and isinstance(v, str)
+                  and any(c in v for c in "@?#")):
+                out[k_str] = "[invalid endpoint]"  # Still fails validation on re-load.
             else:
-                out[k_str] = strip_secrets(v)
+                child = ""
+                if context == "document" and k_str == "sections":
+                    child = "sections"  # Snapshot envelope.
+                elif context in ("document", "sections") and k_str == "providers":
+                    child = "providers"
+                out[k_str] = _scrub(v, context=child)
         return out
-    if isinstance(obj, list):
-        return [strip_secrets(item) for item in obj]
-    if isinstance(obj, tuple):
-        return [strip_secrets(item) for item in obj]
+    if isinstance(obj, (list, tuple)):
+        return [_scrub(item) for item in obj]
     return copy.deepcopy(obj)
 
 
@@ -521,15 +576,16 @@ def reset_aux_slot_to_auto(
     """Reset routing fields to Auto while preserving operational keys for *slot_name*."""
     base = _default_aux_slot(slot_name)
     if isinstance(slot, Mapping):
-        for k, v in slot.items():
-            if k in ("provider", "model", "base_url"):
+        for k, v in strip_secrets(slot).items():
+            if k in ("provider", "model", "base_url", "api_mode") or is_wire_alias(k):
                 continue
-            base[str(k)] = strip_secrets(v) if k != "api_key" else (
-                v.strip() if is_env_template(v) else ""
-            )
+            if k == "api_key" or not _credential_kind(k):
+                base[k] = v
     base["provider"] = "auto"
     base["model"] = ""
     base["base_url"] = ""
+    if isinstance(slot, Mapping) and "api_mode" in slot:
+        base["api_mode"] = ""
     if "api_key" not in base:
         base["api_key"] = ""
     return base
@@ -796,7 +852,7 @@ def validate_auxiliary(raw: Any) -> list[ValidationIssue]:
                     ValidationIssue(
                         severity="error",
                         path="auxiliary.review.api_mode",
-                        message=f"review.api_mode '{am}' must be one of {REVIEW_API_MODES}.",
+                        message=f"review.api_mode must be one of {REVIEW_API_MODES}.",
                         code="invalid_review_api_mode",
                     )
                 )
@@ -1152,12 +1208,14 @@ def normalize_delegation(raw: Any) -> dict[str, Any]:
     src = strip_secrets(dict(raw)) if isinstance(raw, Mapping) else {}
     out: dict[str, Any] = {}
 
-    backend = str(src.get("backend") or "default").strip() or "default"
-    out["backend"] = backend
-    out["model"] = str(src.get("model") or "").strip()
-
-    prov = str(src.get("provider") or "").strip()
-    out["provider"] = "" if prov.lower() == "auto" else prov
+    # Omission is not an instruction to reset a destination's backend or route.
+    if "backend" in src:
+        out["backend"] = str(src.get("backend") or "default").strip() or "default"
+    if "model" in src:
+        out["model"] = str(src.get("model") or "").strip()
+    if "provider" in src:
+        prov = str(src.get("provider") or "").strip()
+        out["provider"] = "" if prov.lower() == "auto" else prov
 
     for str_key in ("base_url", "api_mode", "api_key"):
         if str_key in src:
@@ -1240,7 +1298,7 @@ def normalize_delegation(raw: Any) -> dict[str, Any]:
                             )
                 mm["presets"] = norm_presets
                 mm["active_preset"] = str(b_val.get("active_preset") or "").strip()
-                backends_out["model_map"] = mm
+                backends_out["model_map"] = {k: v for k, v in mm.items() if k in b_val}
             elif b_key == "profile_routes" and isinstance(b_val, Mapping):
                 pr_out: dict[str, Any] = {
                     "default": str(b_val.get("default") or "").strip(),
@@ -2031,6 +2089,20 @@ def normalize_merge_mode(merge_mode: Mapping[str, Any] | None) -> dict[str, str]
     return out
 
 
+def validate_fallback_shape(pack: Mapping[str, Any], mode: str) -> list[ValidationIssue]:
+    """Only an explicit list can replace the chain; an omitted patch is a no-op."""
+    if mode == "patch" and "fallback_providers" not in pack:
+        return []
+    entries = pack.get("fallback_providers")
+    if not isinstance(entries, list):
+        return [ValidationIssue("error", "fallback_providers",
+                                "fallback_providers must be a list. Use [] to clear it in Replace mode.",
+                                "invalid_fallback_providers")]
+    return [ValidationIssue("error", f"fallback_providers[{idx}]",
+                            "fallback_providers entry must be a mapping.", "invalid_fallback_entry")
+            for idx, entry in enumerate(entries) if not isinstance(entry, Mapping)]
+
+
 def normalize_pack(raw: Any) -> dict[str, Any]:
     """Normalize and strip all secrets from a Model Matrix Pack."""
     src = strip_secrets(dict(raw)) if isinstance(raw, Mapping) else {}
@@ -2051,9 +2123,9 @@ def normalize_pack(raw: Any) -> dict[str, Any]:
         "merge_mode": merge_mode,
     }
 
-    if scope["auxiliary"] or "auxiliary" in src:
+    if "auxiliary" in src:
         pack["auxiliary"] = normalize_auxiliary(src.get("auxiliary", {}))
-    if scope["delegation"] or "delegation" in src:
+    if "delegation" in src:
         pack["delegation"] = normalize_delegation(src.get("delegation", {}))
     raw_moa_in = src.get("moa")
     has_moa_content = isinstance(raw_moa_in, Mapping) and (
@@ -2061,7 +2133,7 @@ def normalize_pack(raw: Any) -> dict[str, Any]:
         or "reference_models" in raw_moa_in
         or "aggregator" in raw_moa_in
     )
-    if scope["moa"] or has_moa_content:
+    if (scope["moa"] and "moa" in src) or has_moa_content:
         pack["moa"] = normalize_moa(raw_moa_in or {})
 
     if scope["model"] and isinstance(src.get("model"), Mapping):
@@ -2133,6 +2205,20 @@ def validate_pack(raw: Any) -> list[ValidationIssue]:
         )
 
     issues.extend(validate_pack_name(raw.get("name")))
+
+    # Inspect raw fields first: normalizers can fill in defaults, canonicalize
+    # aliases or rebuild flattened MoA slots from their selected preset.
+    for path, route in iter_routes(raw):
+        problem = selection_error(path, route)
+        if problem:
+            field, message = problem
+            issues.append(ValidationIssue("error", ".".join((*path, field)), message, "invalid_route_binding"))
+        for key, value in route.items():
+            kind = _credential_kind(str(key))
+            if kind == "pointer" and value not in (None, "") and not (
+                isinstance(value, str) and _ENV_NAME.fullmatch(value)
+            ):
+                issues.append(ValidationIssue("error", ".".join(path), "Invalid credential reference.", "invalid_key_env"))
 
     raw_scope = raw.get("scope")
     if raw_scope is not None and not isinstance(raw_scope, Mapping):
@@ -2207,30 +2293,14 @@ def validate_pack(raw: Any) -> list[ValidationIssue]:
                     )
                 )
 
-    if scope["fallback_providers"] and "fallback_providers" in raw and raw["fallback_providers"] is not None:
-        fps = raw["fallback_providers"]
-        if not isinstance(fps, list):
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    path="fallback_providers",
-                    message="fallback_providers must be a list.",
-                    code="invalid_fallback_providers",
-                )
-            )
-        else:
+    if scope["fallback_providers"]:
+        issues.extend(validate_fallback_shape(raw, normalize_merge_mode(raw_mode)["fallback_providers"]))
+        fps = raw.get("fallback_providers")
+        if isinstance(fps, list):
             _validate_finite_numbers(fps, "fallback_providers", issues)
             for idx, fb in enumerate(fps):
                 fpath = f"fallback_providers[{idx}]"
                 if not isinstance(fb, Mapping):
-                    issues.append(
-                        ValidationIssue(
-                            severity="error",
-                            path=fpath,
-                            message="fallback_providers entry must be a mapping.",
-                            code="invalid_fallback_entry",
-                        )
-                    )
                     continue
                 if not str(fb.get("model") or "").strip():
                     issues.append(

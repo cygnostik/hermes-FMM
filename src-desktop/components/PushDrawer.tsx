@@ -27,7 +27,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useEffect, useMemo, useState } from 'react'
 
-import { stripSecrets } from '../pack-utils'
+import { stripSecrets, withFallbackScope } from '../pack-utils'
 import {
   detectRequiredPluginsForPack,
   evaluateTargetPreflight,
@@ -139,26 +139,12 @@ export function PushDrawer({
 
   const effectivePushPack = useMemo<ModelMatrixPack>(() => {
     if (!simpleMode) return pack
-    const nextScope = {
-      ...pack.scope,
-      model: copyMainModel,
-      fallback_providers: copyFallbacks
-    }
-    const next: ModelMatrixPack = {
-      ...pack,
-      scope: nextScope
-    }
+    const next = withFallbackScope(pack, copyFallbacks, sourceFallbacks)
+    next.scope.model = copyMainModel
     if (copyMainModel) {
       next.model =
         pack.model ??
         (sourceMainModel ? (stripSecrets(sourceMainModel) as ModelMatrixPack['model']) : undefined)
-    }
-    if (copyFallbacks) {
-      next.fallback_providers =
-        pack.fallback_providers ??
-        (Array.isArray(sourceFallbacks)
-          ? (stripSecrets(sourceFallbacks) as ModelMatrixPack['fallback_providers'])
-          : [])
     }
     return next
   }, [simpleMode, copyMainModel, copyFallbacks, pack, sourceMainModel, sourceFallbacks])

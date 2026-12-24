@@ -21,6 +21,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useMemo, useState } from 'react'
 
+import { bindRoute, editWire, type ModelSelection } from '../model-route'
 import {
   AUX_CATEGORIES,
   AUX_SLOT_LABELS,
@@ -54,7 +55,7 @@ export function AuxiliaryEditor({
 }: AuxiliaryEditorProps) {
   const [expandedSlot, setExpandedSlot] = useState<string | null>(null)
   const [bulkMode, setBulkMode] = useState<'unpinned' | 'side_jobs' | null>(null)
-  const [bulkPick, setBulkPick] = useState<{ provider: string; model: string }>({
+  const [bulkPick, setBulkPick] = useState<ModelSelection>({
     provider: 'auto',
     model: ''
   })
@@ -90,6 +91,12 @@ export function AuxiliaryEditor({
     onChange({ ...auxiliary, [slotKey]: nextSlot })
   }
 
+  const pickSlot = (key: string, slot: AuxSlotConfig, picked: ModelSelection) => {
+    const next = bindRoute('auxiliary', slot, picked)
+    if (key === 'moa_reference' || key === 'moa_aggregator') delete next.reasoning_effort
+    return next
+  }
+
   const applyBulkAssign = () => {
     if (!bulkMode || !bulkPick.provider || bulkPick.provider === 'auto' || !bulkPick.model) {
       setBulkMode(null)
@@ -102,11 +109,7 @@ export function AuxiliaryEditor({
       if (bulkMode === 'unpinned' && cur.provider && cur.provider !== 'auto' && cur.model) {
         continue
       }
-      next[key] = {
-        ...cur,
-        provider: bulkPick.provider,
-        model: bulkPick.model
-      }
+      next[key] = pickSlot(key, cur, bulkPick)
     }
     onChange(next)
     setBulkMode(null)
@@ -152,14 +155,7 @@ export function AuxiliaryEditor({
                   disabled={disabled}
                   label={`${meta.label} model`}
                   model={slot.model || ''}
-                  onChange={picked =>
-                    updateSlot(slotKey, {
-                      ...slot,
-                      provider: picked.provider,
-                      model: picked.model,
-                      ...(isMoaFallbackSlot ? {} : { reasoning_effort: picked.reasoning_effort ?? '' })
-                    })
-                  }
+                  onChange={picked => updateSlot(slotKey, pickSlot(slotKey, slot, picked))}
                   onResetAuto={() => updateSlot(slotKey, resetAuxSlotToAuto(slotKey, slot))}
                   ownerConnectionId={ownerConnectionId}
                   profile={profile}
@@ -205,7 +201,7 @@ export function AuxiliaryEditor({
                 <div className="fmm-signal mb-1">Base URL Override</div>
                 <Input
                   disabled={disabled}
-                  onChange={e => updateSlot(slotKey, { ...slot, base_url: e.target.value })}
+                  onChange={e => updateSlot(slotKey, editWire('auxiliary', slot, { base_url: e.target.value }))}
                   placeholder="Optional custom endpoint URL"
                   value={slot.base_url ?? ''}
                 />
@@ -234,7 +230,7 @@ export function AuxiliaryEditor({
                   <Select
                     disabled={disabled}
                     onValueChange={val =>
-                      updateSlot(slotKey, { ...slot, api_mode: (val === '__default__' ? '' : val) as ApiModeValue })
+                      updateSlot(slotKey, editWire('auxiliary', slot, { api_mode: (val === '__default__' ? '' : val) as ApiModeValue }))
                     }
                     value={slot.api_mode || '__default__'}
                   >
@@ -580,10 +576,11 @@ export function AuxiliaryEditor({
             <ModelSlotPicker
               allowAuto={false}
               model={bulkPick.model}
-              onChange={p => setBulkPick({ provider: p.provider, model: p.model })}
+              onChange={setBulkPick}
               ownerConnectionId={ownerConnectionId}
               profile={profile}
               provider={bulkPick.provider}
+              reasoningEffort={bulkPick.reasoning_effort}
             />
           </div>
           <DialogFooter>

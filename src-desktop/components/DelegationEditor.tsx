@@ -20,6 +20,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 
+import { bindRoute, resetRoute } from '../model-route'
 import { deepClone } from '../pack-utils'
 import type {
   DelegationConfig,
@@ -110,19 +111,15 @@ export function DelegationEditor({
     })
   }
 
-  const updateRoute = (idx: number, patch: Partial<ModelMapRouteOption>) => {
-    const nextOpts = deepClone(modelMap.options)
+  const updateRoute = (idx: number, route: ModelMapRouteOption) => {
+    const nextOpts = [...modelMap.options]
     const prevName = nextOpts[idx].name
-    const merged: ModelMapRouteOption = { ...nextOpts[idx], ...patch }
-    if (merged.daybreak) {
-      merged.provider = 'openai-codex'
-    }
-    nextOpts[idx] = merged
+    nextOpts[idx] = route
     let nextDefault = modelMap.default
-    if (patch.name && prevName === modelMap.default) {
-      nextDefault = patch.name
+    if (route.name && prevName === modelMap.default) {
+      nextDefault = route.name
     }
-    updateModelMap({ ...modelMap, options: nextOpts, default: nextDefault })
+    updateModelMap({ ...modelMap, options: nextOpts, default: nextDefault, active_preset: '' })
   }
 
   const removeRoute = (idx: number) => {
@@ -220,15 +217,8 @@ export function DelegationEditor({
                       allowAuto
                       disabled={disabled}
                       model={delegation.model || ''}
-                      onChange={picked =>
-                        onChange({
-                          ...delegation,
-                          provider: picked.provider === 'auto' ? '' : picked.provider,
-                          model: picked.model,
-                          reasoning_effort: picked.reasoning_effort ?? ''
-                        })
-                      }
-                      onResetAuto={() => onChange({ ...delegation, provider: '', model: '', reasoning_effort: '' })}
+                      onChange={picked => onChange(bindRoute('delegation', delegation, picked))}
+                      onResetAuto={() => onChange(resetRoute('delegation', delegation))}
                       ownerConnectionId={ownerConnectionId}
                       profile={profile}
                       provider={delegation.provider || 'auto'}
@@ -357,14 +347,14 @@ export function DelegationEditor({
                               <Input
                                 className="fmm-mono h-7 text-xs font-medium"
                                 disabled={disabled}
-                                onChange={e => updateRoute(idx, { name: e.target.value })}
+                                onChange={e => updateRoute(idx, { ...opt, name: e.target.value })}
                                 placeholder="Route name (e.g. Terra)"
                                 value={opt.name}
                               />
                               <Input
                                 className="h-7 text-xs"
                                 disabled={disabled}
-                                onChange={e => updateRoute(idx, { description: e.target.value })}
+                                onChange={e => updateRoute(idx, { ...opt, description: e.target.value })}
                                 placeholder="Agent-facing description (required)"
                                 value={opt.description}
                               />
@@ -376,14 +366,7 @@ export function DelegationEditor({
                               allowSpeed
                               disabled={disabled}
                               model={opt.model}
-                              onChange={picked =>
-                                updateRoute(idx, {
-                                  provider: picked.provider,
-                                  model: picked.model,
-                                  reasoning_effort: picked.reasoning_effort ?? '',
-                                  service_tier: picked.service_tier ?? opt.service_tier
-                                })
-                              }
+                              onChange={picked => updateRoute(idx, bindRoute('option', opt, picked))}
                               ownerConnectionId={ownerConnectionId}
                               profile={profile}
                               provider={opt.provider}
@@ -397,7 +380,7 @@ export function DelegationEditor({
                                 <Select
                                   disabled={disabled}
                                   onValueChange={v =>
-                                    updateRoute(idx, { service_tier: (v === 'none' ? '' : v) as ServiceTierValue })
+                                    updateRoute(idx, { ...opt, service_tier: (v === 'none' ? '' : v) as ServiceTierValue })
                                   }
                                   value={opt.service_tier || 'none'}
                                 >
@@ -412,8 +395,8 @@ export function DelegationEditor({
                                   </SelectContent>
                                 </Select>
                                 <Button
-                                  disabled={disabled}
-                                  onClick={() => updateRoute(idx, { daybreak: !opt.daybreak })}
+                                  disabled={disabled || opt.provider !== 'openai-codex'}
+                                  onClick={() => updateRoute(idx, { ...opt, daybreak: !opt.daybreak })}
                                   size="xs"
                                   type="button"
                                   variant={opt.daybreak ? 'default' : 'outline'}

@@ -51,6 +51,161 @@ import {
 } from "@hermes/plugin-sdk";
 import { useCallback as useCallback2, useEffect as useEffect2, useMemo as useMemo4, useRef as useRef2, useState as useState7 } from "react";
 
+// src-desktop/model-route.ts
+function explicitRoute(provider2, model) {
+  if (typeof provider2 !== "string" || typeof model !== "string") return;
+  const p = provider2.trim();
+  const m = model.trim();
+  if (p && p.toLowerCase() !== "auto" && m) return { provider: p, model: m };
+}
+var PORTABLE = {
+  model: [],
+  auxiliary: [
+    "timeout",
+    "download_timeout",
+    "no_progress_timeout",
+    "enabled",
+    "model_upgrade_enabled",
+    "prefer_fast_model",
+    "language",
+    "max_input_tokens",
+    "fallback_chain"
+  ],
+  delegation: [
+    "backend",
+    "backends",
+    "fallback_providers",
+    "max_concurrent_children",
+    "max_iterations",
+    "max_spawn_depth",
+    "child_timeout_seconds",
+    "max_summary_chars",
+    "inherit_mcp_toolsets"
+  ],
+  option: ["name", "description", "fallback_providers"],
+  fallback: [],
+  moa: ["enabled"]
+};
+function portableFields(kind, current) {
+  return Object.fromEntries(Object.entries(current).filter(([key]) => PORTABLE[kind].includes(key)));
+}
+var GOOGLE = ["google", "gemini", "google-ai-studio", "google-ai-ultra", "google-gemini-cli", "vertex", "vertex-ai"];
+var CODEX = ["openai-codex", "codex"];
+var OPENAI = ["openai", "openai-api"];
+var ANTHROPIC = ["anthropic", "claude", "anthropic-oauth"];
+var HOSTS = /* @__PURE__ */ new Map([
+  ["chatgpt.com", CODEX],
+  ["chat.openai.com", CODEX],
+  ["api.openai.com", OPENAI],
+  ["api.anthropic.com", ANTHROPIC],
+  ["openrouter.ai", ["openrouter"]],
+  ["api.deepseek.com", ["deepseek"]],
+  ["api.x.ai", ["xai", "x-ai"]],
+  ["api.groq.com", ["groq"]],
+  ["api.mistral.ai", ["mistral"]],
+  ["api.together.xyz", ["together", "together-ai"]]
+]);
+function isWireAlias(key) {
+  if (key === "base_url" || key === "api_mode") return false;
+  return /^(baseurl|url|apibase|apibaseurl|apiurl|endpoint|endpointurl|apimode|api|transport)$/.test(
+    key.toLowerCase().replace(/[^a-z0-9]/g, "")
+  );
+}
+function endpointIdentity(value) {
+  if (typeof value !== "string" || /[\s\p{C}\\@?#]|\$\{/u.test(value)) return;
+  const match = /^https?:\/\/([a-z0-9._-]+|\[[a-f0-9:.]+\])(?::\d+)?(\/.*)?$/i.exec(value);
+  if (!match) return;
+  try {
+    const url = new URL(value);
+    const host4 = match[1].toLowerCase().replace(/\.+$/, "");
+    if (host4) return `${url.protocol}//${host4}${url.port ? ":" + url.port : ""}${(match[2] ?? "").replace(/\/$/, "")}`;
+  } catch {
+    return void 0;
+  }
+}
+var STUB_MODES = /* @__PURE__ */ new Set([
+  "chat_completions",
+  "anthropic_messages",
+  "codex_responses",
+  "responses",
+  "google_genai",
+  "gemini",
+  "google_generative_ai"
+]);
+function safeStubMode(value) {
+  return typeof value === "string" && STUB_MODES.has(value);
+}
+function providerStubWire(slug2, stub) {
+  const urls = [stub.api, stub.url, stub.base_url].filter((v) => v !== void 0 && v !== "").map(endpointIdentity);
+  const modes = [stub.api_mode, stub.transport].filter((v) => v !== void 0 && v !== "");
+  if (urls.includes(void 0) || !modes.every(safeStubMode) || new Set(urls).size > 1 || new Set(modes).size > 1) return;
+  if (Object.entries(stub).some(([key, value]) => isWireAlias(key) && !["api", "url", "transport"].includes(key) && value !== "")) return;
+  const wire = { base_url: urls[0] ?? "", api_mode: modes[0] ?? "" };
+  if (!hasForeignWire("fallback", slug2.trim().toLowerCase().replace(/^custom:/, ""), wire)) return wire;
+}
+function hasForeignWire(kind, provider2, route) {
+  const p = provider2.toLowerCase();
+  if (kind === "model" && "model" in route && route.model) return true;
+  if ("daybreak" in route && route.daybreak === true && p !== "openai-codex") return true;
+  if (Object.entries(route).some(([key, v]) => v != null && v !== "" && isWireAlias(key))) return true;
+  if ("base_url" in route && route.base_url !== "") {
+    const url = endpointIdentity(route.base_url);
+    if (!url) return true;
+    const host4 = new URL(url).hostname;
+    const owners = host4.endsWith(".googleapis.com") ? GOOGLE : HOSTS.get(host4);
+    if (owners && !owners.includes(p) && p !== "custom" && p !== "local") return true;
+  }
+  if (!("api_mode" in route) || route.api_mode === "") return false;
+  const mode = route.api_mode;
+  if (typeof mode !== "string" || !/^[a-z][a-z0-9_]*$/.test(mode)) return true;
+  if (CODEX.includes(p)) return mode !== "codex_responses";
+  if (GOOGLE.includes(p)) return !["chat_completions", "google_genai", "gemini", "google_generative_ai"].includes(mode);
+  if (OPENAI.includes(p)) return !["chat_completions", "codex_responses", "responses"].includes(mode);
+  if (ANTHROPIC.includes(p)) return mode !== "anthropic_messages";
+  return mode === "codex_responses" && [...HOSTS.values()].some((owners) => owners.includes(p));
+}
+function freshRoute(kind, current) {
+  const patchable = kind === "model" || kind === "auxiliary" || kind === "delegation";
+  return { ...portableFields(kind, current), ...patchable ? { base_url: "", api_mode: "" } : {} };
+}
+function bindRoute(kind, current, pick) {
+  const route = explicitRoute(pick.provider, pick.model);
+  if (!route) return current;
+  const keep = typeof current.provider === "string" && current.provider.trim() === route.provider && !hasForeignWire(kind, route.provider, current);
+  const next = keep ? current : freshRoute(kind, current);
+  return {
+    ...next,
+    provider: route.provider,
+    ...kind === "model" ? { default: route.model } : { model: route.model },
+    ...pick.reasoning_effort !== void 0 ? { reasoning_effort: pick.reasoning_effort } : {},
+    ...kind === "option" && pick.service_tier !== void 0 ? { service_tier: pick.service_tier } : {}
+  };
+}
+function resetRoute(kind, current) {
+  return {
+    ...freshRoute(kind, current),
+    provider: kind === "auxiliary" ? "auto" : "",
+    model: "",
+    ..."reasoning_effort" in current ? { reasoning_effort: "" } : {}
+  };
+}
+function editWire(kind, current, patch) {
+  const priorMode = "api_mode" in current ? current.api_mode : "";
+  const url = typeof patch.base_url === "string" ? patch.base_url : current.base_url;
+  const moved = (url ?? "") !== (current.base_url ?? "");
+  const mode = typeof patch.api_mode === "string" ? patch.api_mode : moved ? "" : priorMode;
+  if (!moved && (mode ?? "") === (priorMode ?? "")) return current;
+  const identity = kind === "model" ? { default: current.default } : { model: current.model };
+  return {
+    ...portableFields(kind, current),
+    provider: current.provider,
+    ...identity,
+    ..."reasoning_effort" in current ? { reasoning_effort: current.reasoning_effort } : {},
+    base_url: url ?? "",
+    api_mode: mode ?? ""
+  };
+}
+
 // src-desktop/pack-utils.ts
 var AUX_CATEGORIES = [
   {
@@ -131,7 +286,7 @@ var EFFORT_LADDER = [
   "max",
   "ultra"
 ];
-var SECRET_KEYS = /* @__PURE__ */ new Set([
+var SECRET_KEYS = new Set([
   "api_key",
   "token",
   "bearer_token",
@@ -143,12 +298,20 @@ var SECRET_KEYS = /* @__PURE__ */ new Set([
   "access_token",
   "refresh_token",
   "auth_token",
-  "agent_key"
-]);
+  "agent_key",
+  "authorization",
+  "credentials",
+  "cookie",
+  "bearer",
+  "passwd",
+  "jwt"
+].map((key) => key.replaceAll("_", "")));
 var ALLOWED_PROVIDER_STUB_KEYS = /* @__PURE__ */ new Set([
   "api",
+  "url",
   "base_url",
   "api_mode",
+  "transport",
   "models",
   "discover_models",
   "key_env",
@@ -166,17 +329,52 @@ function isPlainObject(value) {
 function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
 }
-function stripSecrets(input) {
+function catalogStub(row) {
+  return isPlainObject(row) && !("model" in row || "default" in row || "provider" in row) && (Array.isArray(row.models) || isPlainObject(row.models) || typeof row.discover_models === "boolean");
+}
+function stripSecrets(input, context) {
+  if (!context && isPlainObject(input)) {
+    if (catalogStub(input)) context = "stub";
+    else if (Object.entries(input).every(([key, value]) => !Object.hasOwn(defaultScope(), key) && !SECRET_KEYS.has(key.toLowerCase().replace(/[^a-z0-9]/g, "")) && !isWireAlias(key) && catalogStub(value))) context = "providers";
+  }
+  return scrub(input, context);
+}
+function scrub(input, context) {
   if (Array.isArray(input)) {
-    return input.map((item) => stripSecrets(item));
+    return input.map((item) => scrub(item));
   }
   if (!isPlainObject(input)) {
     return input;
   }
+  if (context === "providers") {
+    return Object.fromEntries(Object.entries(input).map(([slug2, stub]) => [slug2, scrub(stub, "stub")]));
+  }
   const out = {};
+  const route = context === "stub" || "provider" in input || "model" in input || "default" in input || "api" in input || "base_url" in input || "api_mode" in input;
   for (const [k, v] of Object.entries(input)) {
-    const lower = k.toLowerCase();
-    if (SECRET_KEYS.has(lower)) {
+    const field = k.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (field === "keyenv" || field === "apikeyenv") {
+      if (typeof v === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) out[k] = v;
+      continue;
+    }
+    if (context === "stub" && (k === "api" || k === "url" || k === "base_url")) {
+      out[k] = v === "" || endpointIdentity(v) ? v : "[redacted endpoint]";
+      continue;
+    }
+    if (context === "stub" && (k === "api_mode" || k === "transport")) {
+      out[k] = v === "" || safeStubMode(v) ? v : "[redacted transport]";
+      continue;
+    }
+    if ((field === "transport" || field === "api") && v != null && v !== "") {
+      out[k] = "[redacted transport]";
+      continue;
+    }
+    if ((k === "base_url" || isWireAlias(k)) && v != null && v !== "" && !endpointIdentity(v)) {
+      out[k] = "[redacted endpoint]";
+      continue;
+    }
+    const authHeader = /(?:auth|authorization|key|bearer|token|credential)headers?$/.test(field);
+    if (SECRET_KEYS.has(field) || authHeader || /^(auth|oauth|passphrase)$/.test(field) || route && /^key$|(?:apikey|accesskey|token|password|secret|credential|authorization|auth)$/.test(field)) {
       if (typeof v === "string" && ENV_VAR_TEMPLATE_RE.test(v.trim())) {
         out[k] = v.trim();
       } else {
@@ -184,25 +382,24 @@ function stripSecrets(input) {
       }
       continue;
     }
-    if (lower === "headers" && isPlainObject(v)) {
+    if (/headers?$/.test(field)) {
       const cleanHeaders = {};
-      for (const [hk, hv] of Object.entries(v)) {
-        const hkLower = hk.toLowerCase();
-        if (hkLower.includes("auth") || hkLower.includes("key") || hkLower.includes("token") || hkLower.includes("secret")) {
+      for (const [hk, hv] of Object.entries(isPlainObject(v) ? v : {})) {
+        if (/auth|key|token|secret|cookie|bearer|credential|password/i.test(hk)) {
           cleanHeaders[hk] = typeof hv === "string" && ENV_VAR_TEMPLATE_RE.test(hv.trim()) ? hv.trim() : "";
         } else {
-          cleanHeaders[hk] = hv;
+          cleanHeaders[hk] = scrub(hv);
         }
       }
       out[k] = cleanHeaders;
       continue;
     }
-    out[k] = stripSecrets(v);
+    out[k] = scrub(v, k === "providers" && isPlainObject(v) ? "providers" : void 0);
   }
   return out;
 }
-function allowedEffortsForModel(provider, model) {
-  const p = provider.trim().toLowerCase();
+function allowedEffortsForModel(provider2, model) {
+  const p = provider2.trim().toLowerCase();
   const m = model.trim().toLowerCase();
   const bareModel = m.includes("/") ? m.slice(m.lastIndexOf("/") + 1) : m;
   if (p === "google-ai-ultra" || p === "gemini" || p === "vertex" || m.startsWith("google/gemini-4") || bareModel.startsWith("gemini-4")) {
@@ -229,10 +426,10 @@ function allowedEffortsForModel(provider, model) {
   }
   return EFFORT_LADDER;
 }
-function clampThinkingEffort(provider, model, effort) {
+function clampThinkingEffort(provider2, model, effort) {
   const raw = effort === false ? "none" : typeof effort === "string" ? effort.trim().toLowerCase() : "";
   if (!raw) return "";
-  const allowed = allowedEffortsForModel(provider, model);
+  const allowed = allowedEffortsForModel(provider2, model);
   if (allowed.includes(raw)) {
     return raw;
   }
@@ -253,7 +450,7 @@ function clampThinkingEffort(provider, model, effort) {
   }
   return best;
 }
-function validateThinkingEffort(provider, model, effort, path) {
+function validateThinkingEffort(provider2, model, effort, path) {
   if (effort === void 0 || effort === null || effort === "" || effort === false) {
     return [];
   }
@@ -268,15 +465,15 @@ function validateThinkingEffort(provider, model, effort, path) {
       }
     ];
   }
-  const allowed = allowedEffortsForModel(provider, model);
+  const allowed = allowedEffortsForModel(provider2, model);
   if (!allowed.includes(raw)) {
-    const suggested = clampThinkingEffort(provider, model, raw);
+    const suggested = clampThinkingEffort(provider2, model, raw);
     return [
       {
         severity: "warning",
         path,
         code: "thinking_bounds",
-        message: `Model "${model || provider}" clamps reasoning_effort="${raw}" to "${suggested}" at request time (allowed: ${allowed.filter(Boolean).join(", ")}).`,
+        message: `Model "${model || provider2}" clamps reasoning_effort="${raw}" to "${suggested}" at request time (allowed: ${allowed.filter(Boolean).join(", ")}).`,
         suggested_effort: suggested
       }
     ];
@@ -332,15 +529,9 @@ function defaultAuxSlot(slotKey) {
   return base;
 }
 function resetAuxSlotToAuto(slotKey, current) {
-  const next = deepClone(current);
-  next.provider = "auto";
-  next.model = "";
-  next.base_url = "";
-  next.api_key = "";
+  const next = resetRoute("auxiliary", current);
   if (slotKey === "moa_reference" || slotKey === "moa_aggregator") {
     delete next.reasoning_effort;
-  } else if ("reasoning_effort" in next) {
-    next.reasoning_effort = "";
   }
   return next;
 }
@@ -348,8 +539,8 @@ function normalizeSingleAuxSlot(slotKey, rawSlot, includeDefaults) {
   const base = includeDefaults ? defaultAuxSlot(slotKey) : {};
   const merged = { ...base, ...stripSecrets(rawSlot) };
   if ("provider" in merged) {
-    const provider = typeof merged.provider === "string" ? merged.provider.trim() : "";
-    merged.provider = !provider || provider.toLowerCase() === "auto" ? "auto" : provider;
+    const provider2 = typeof merged.provider === "string" ? merged.provider.trim() : "";
+    merged.provider = !provider2 || provider2.toLowerCase() === "auto" ? "auto" : provider2;
   }
   for (const key of ["model", "base_url"]) {
     if (key in merged) {
@@ -412,21 +603,26 @@ function getAuxPluginSlots(aux) {
     (k) => !AUX_GLOBAL_KEYS.has(k) && !RETIRED_AUX_SLOTS.has(k) && !BUILTIN_AUX_SLOTS.includes(k) && isPlainObject(aux[k])
   );
 }
+function routeOverrides(raw) {
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "string") continue;
+    if (key === "base_url" || key === "api_mode" || isWireAlias(key)) out[key] = value.trim();
+  }
+  return out;
+}
 function normalizeModelMapOption(raw) {
   if (!isPlainObject(raw)) return null;
   const opt = deepClone(stripSecrets(raw));
   const name = typeof opt.name === "string" ? opt.name.trim() : "";
   const model = typeof opt.model === "string" ? opt.model.trim() : "";
-  let provider = typeof opt.provider === "string" ? opt.provider.trim() : "";
-  const daybreak = Boolean(opt.daybreak);
-  if (daybreak) {
-    provider = "openai-codex";
-  }
+  const provider2 = typeof opt.provider === "string" ? opt.provider.trim() : "";
+  const daybreak = opt.daybreak === true;
   const normalized = {
     ...opt,
     name,
     description: typeof opt.description === "string" ? opt.description : "",
-    provider,
+    provider: provider2,
     model,
     base_url: typeof opt.base_url === "string" ? opt.base_url : "",
     api_mode: typeof opt.api_mode === "string" ? opt.api_mode : "",
@@ -436,6 +632,7 @@ function normalizeModelMapOption(raw) {
   };
   if (Array.isArray(opt.fallback_providers)) {
     normalized.fallback_providers = opt.fallback_providers.filter(isPlainObject).map((fb) => ({
+      ...routeOverrides(fb),
       provider: typeof fb.provider === "string" ? fb.provider : "",
       model: typeof fb.model === "string" ? fb.model : "",
       base_url: typeof fb.base_url === "string" ? fb.base_url : "",
@@ -478,16 +675,9 @@ function normalizeDelegation(raw) {
     name: typeof pr.name === "string" ? pr.name.trim() : "",
     description: typeof pr.description === "string" ? pr.description : ""
   })).filter((pr) => pr.name !== "") : [];
-  let provider = typeof src.provider === "string" ? src.provider.trim() : "";
-  if (provider === "auto") provider = "";
   const out = {
+    ...routeOverrides(src),
     backend: typeof src.backend === "string" && src.backend.trim() ? src.backend.trim() : "default",
-    model: typeof src.model === "string" ? src.model : "",
-    provider,
-    base_url: typeof src.base_url === "string" ? src.base_url : "",
-    api_mode: typeof src.api_mode === "string" ? src.api_mode : "",
-    reasoning_effort: src.reasoning_effort === false ? "none" : typeof src.reasoning_effort === "string" ? src.reasoning_effort : "",
-    fallback_providers: Array.isArray(src.fallback_providers) ? stripSecrets(src.fallback_providers) : null,
     max_concurrent_children: typeof src.max_concurrent_children === "number" ? src.max_concurrent_children : void 0,
     max_iterations: typeof src.max_iterations === "number" ? src.max_iterations : void 0,
     max_spawn_depth: typeof src.max_spawn_depth === "number" ? src.max_spawn_depth : void 0,
@@ -508,6 +698,17 @@ function normalizeDelegation(raw) {
       }
     }
   };
+  if ("provider" in src) {
+    const provider2 = typeof src.provider === "string" ? src.provider.trim() : "";
+    out.provider = provider2.toLowerCase() === "auto" ? "" : provider2;
+  }
+  if ("model" in src) out.model = typeof src.model === "string" ? src.model.trim() : "";
+  if ("reasoning_effort" in src) {
+    out.reasoning_effort = src.reasoning_effort === false ? "none" : typeof src.reasoning_effort === "string" ? src.reasoning_effort : "";
+  }
+  if ("fallback_providers" in src) {
+    out.fallback_providers = Array.isArray(src.fallback_providers) ? src.fallback_providers : null;
+  }
   return out;
 }
 function normalizeMoaFanout(raw) {
@@ -551,6 +752,7 @@ function normalizeMoa(raw) {
     for (const [k, v] of Object.entries(src.presets)) {
       if (!isPlainObject(v)) continue;
       const refs = Array.isArray(v.reference_models) ? v.reference_models.filter(isPlainObject).map((r) => ({
+        ...routeOverrides(r),
         provider: typeof r.provider === "string" ? r.provider.trim() : "",
         model: typeof r.model === "string" ? r.model.trim() : "",
         reasoning_effort: r.reasoning_effort === false ? "none" : typeof r.reasoning_effort === "string" ? r.reasoning_effort : "",
@@ -568,6 +770,7 @@ function normalizeMoa(raw) {
         enabled: v.enabled !== false,
         reference_models: refs,
         aggregator: {
+          ...routeOverrides(rawAgg),
           provider: typeof rawAgg.provider === "string" ? rawAgg.provider.trim() : "",
           model: typeof rawAgg.model === "string" ? rawAgg.model.trim() : "",
           reasoning_effort: rawAgg.reasoning_effort === false ? "none" : typeof rawAgg.reasoning_effort === "string" ? rawAgg.reasoning_effort : ""
@@ -582,18 +785,20 @@ function normalizeMoa(raw) {
   }
   if (Object.keys(presets).length === 0) {
     const refs = Array.isArray(src.reference_models) ? src.reference_models.filter(isPlainObject).map((r) => ({
+      ...routeOverrides(r),
       provider: typeof r.provider === "string" ? r.provider.trim() : "",
       model: typeof r.model === "string" ? r.model.trim() : "",
       reasoning_effort: typeof r.reasoning_effort === "string" ? r.reasoning_effort : "",
       enabled: r.enabled !== false
     })) : defaultMoaPreset().reference_models;
-    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : {};
+    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : defaultMoaPreset().aggregator;
     presets.default = {
       enabled: src.enabled !== false,
       reference_models: refs,
       aggregator: {
-        provider: typeof rawAgg.provider === "string" && rawAgg.provider ? rawAgg.provider : "google-ai-ultra",
-        model: typeof rawAgg.model === "string" && rawAgg.model ? rawAgg.model : "gemini-4-carbon",
+        ...routeOverrides(rawAgg),
+        provider: typeof rawAgg.provider === "string" ? rawAgg.provider.trim() : "",
+        model: typeof rawAgg.model === "string" ? rawAgg.model.trim() : "",
         reasoning_effort: typeof rawAgg.reasoning_effort === "string" ? rawAgg.reasoning_effort : "high"
       },
       reference_temperature: typeof src.reference_temperature === "number" ? src.reference_temperature : null,
@@ -621,17 +826,99 @@ function normalizeMoa(raw) {
 function sanitizeProviderStubs(raw) {
   if (!isPlainObject(raw)) return {};
   const out = {};
-  for (const [slug, val] of Object.entries(raw)) {
+  for (const [slug2, val] of Object.entries(raw)) {
     if (!isPlainObject(val)) continue;
-    const stub = {};
-    for (const [k, v] of Object.entries(val)) {
-      if (ALLOWED_PROVIDER_STUB_KEYS.has(k)) {
-        stub[k] = stripSecrets(v);
-      }
-    }
-    out[slug] = stub;
+    const stub = Object.fromEntries(Object.entries(val).filter(([k]) => ALLOWED_PROVIDER_STUB_KEYS.has(k)));
+    if (!providerStubWire(slug2, val) && providerStubWire(slug2, stub)) stub.base_url = "[redacted endpoint]";
+    out[slug2] = stripSecrets(stub, "stub");
   }
   return out;
+}
+function routeCollectionIssues(src, scope, mode = {}) {
+  const issues = [];
+  const invalid = (path, reason, code = "invalid_route_collection") => {
+    issues.push({ severity: "error", path, code, message: `${path} ${reason}` });
+  };
+  const mapping = (value, path) => {
+    if (isPlainObject(value)) return value;
+    invalid(path, "must be a mapping.");
+    return {};
+  };
+  const rows = (value, path, visit) => {
+    if (!Array.isArray(value)) {
+      if (path === "fallback_providers") {
+        invalid(path, "must be a list. Use [] to clear it in Replace mode.", "invalid_fallback_providers");
+      } else invalid(path, "must be a list.");
+      return;
+    }
+    for (const [i, row] of value.entries()) {
+      if (!isPlainObject(row)) {
+        invalid(`${path}[${i}]`, "must be a mapping.", path === "fallback_providers" ? "invalid_fallback_entry" : void 0);
+      } else visit?.(row, `${path}[${i}]`);
+    }
+  };
+  const chains = (route, path) => {
+    for (const key of ["fallback_chain", "fallback_providers"]) {
+      if (route[key] != null) rows(route[key], `${path}.${key}`);
+    }
+  };
+  const named = (row, path) => {
+    if (typeof row.name !== "string" || !row.name.trim()) invalid(`${path}.name`, "is required.");
+  };
+  if (scope.fallback_providers && (mode.fallback_providers !== "patch" || Object.hasOwn(src, "fallback_providers"))) {
+    rows(src.fallback_providers, "fallback_providers", chains);
+  }
+  if (scope.providers && (src.providers !== void 0 || mode.providers === "replace")) {
+    for (const [slug2, stub] of Object.entries(mapping(src.providers, "providers"))) mapping(stub, `providers.${slug2}`);
+  }
+  if (scope.auxiliary && src.auxiliary !== void 0) {
+    const aux = mapping(src.auxiliary, "auxiliary");
+    const urls = aux.stream_only_base_urls;
+    if (urls !== void 0 && (!Array.isArray(urls) || urls.some((url) => typeof url !== "string"))) {
+      invalid("auxiliary.stream_only_base_urls", "must be a list of strings.", "invalid_stream_only_base_urls");
+    }
+    for (const [key, slot] of Object.entries(aux)) {
+      if (AUX_GLOBAL_KEYS.has(key) || RETIRED_AUX_SLOTS.has(key)) continue;
+      const path = `auxiliary.${key}`;
+      if (!SLOT_KEY_RE.test(key)) invalid(path, "is not a valid slot.");
+      chains(mapping(slot, path), path);
+    }
+  }
+  if (scope.delegation && src.delegation !== void 0) {
+    const delegation = mapping(src.delegation, "delegation");
+    chains(delegation, "delegation");
+    const backends = delegation.backends === void 0 ? {} : mapping(delegation.backends, "delegation.backends");
+    const options = (block, path) => {
+      if (block.options !== void 0) rows(block.options, `${path}.options`, chains);
+    };
+    if (backends.model_map !== void 0) {
+      const path = "delegation.backends.model_map";
+      const mm = mapping(backends.model_map, path);
+      options(mm, path);
+      if (mm.presets !== void 0) rows(mm.presets, `${path}.presets`, (preset, p) => {
+        named(preset, p);
+        options(preset, p);
+      });
+    }
+    if (backends.profile_routes !== void 0) {
+      const path = "delegation.backends.profile_routes";
+      const pr = mapping(backends.profile_routes, path);
+      if (pr.profiles !== void 0) rows(pr.profiles, `${path}.profiles`, named);
+    }
+  }
+  if (scope.moa && src.moa !== void 0) {
+    const moa = mapping(src.moa, "moa");
+    if (moa.reference_models !== void 0) rows(moa.reference_models, "moa.reference_models");
+    if (moa.presets !== void 0) {
+      const presets = mapping(moa.presets, "moa.presets");
+      if (!Object.keys(presets).length) invalid("moa.presets", "must contain a named preset.", "empty_moa_presets");
+      for (const [name, value] of Object.entries(presets)) {
+        const path = `moa.presets.${name}`;
+        rows(mapping(value, path).reference_models, `${path}.reference_models`);
+      }
+    }
+  }
+  return issues;
 }
 function normalizePack(raw) {
   const src = isPlainObject(raw) ? stripSecrets(raw) : {};
@@ -646,7 +933,11 @@ function normalizePack(raw) {
     fallback_providers: Boolean(rawScope.fallback_providers ?? false),
     providers: Boolean(rawScope.providers ?? false)
   };
-  const pickMerge = (k, fallback) => rawMerge[k] === "replace" || rawMerge[k] === "patch" ? rawMerge[k] : fallback;
+  const pickMerge = (k, fallback) => {
+    const value = rawMerge[k];
+    const mode = typeof value === "string" ? value.trim().toLowerCase() : "";
+    return mode === "replace" || mode === "patch" ? mode : fallback;
+  };
   const merge_mode = {
     auxiliary: pickMerge("auxiliary", "patch"),
     delegation: pickMerge("delegation", "replace"),
@@ -655,6 +946,8 @@ function normalizePack(raw) {
     fallback_providers: pickMerge("fallback_providers", "replace"),
     providers: pickMerge("providers", "patch")
   };
+  const [invalid] = routeCollectionIssues(src, scope, merge_mode);
+  if (invalid) throw new Error(invalid.message);
   const rawName = typeof src.name === "string" && PACK_NAME_RE.test(src.name.trim()) ? src.name.trim() : "new-pack";
   const pack = {
     version: 1,
@@ -673,11 +966,11 @@ function normalizePack(raw) {
   if (scope.model && isPlainObject(src.model)) {
     pack.model = stripSecrets(src.model);
   }
-  if (scope.fallback_providers) {
-    pack.fallback_providers = Array.isArray(src.fallback_providers) ? stripSecrets(src.fallback_providers) : [];
+  if (scope.fallback_providers && Array.isArray(src.fallback_providers)) {
+    pack.fallback_providers = src.fallback_providers;
   }
-  if (scope.providers) {
-    pack.providers = isPlainObject(src.providers) ? sanitizeProviderStubs(src.providers) : {};
+  if (scope.providers && isPlainObject(src.providers)) {
+    pack.providers = sanitizeProviderStubs(src.providers);
   }
   return pack;
 }
@@ -693,6 +986,13 @@ function createBlankPack(name = "fleet-pack", title = "New Model Matrix Pack") {
     delegation: { backend: "default", backends: { model_map: { default: "", active_preset: "", options: [], presets: [] }, profile_routes: { default: "", profiles: [] } } },
     moa: {}
   });
+}
+function withFallbackScope(pack, enabled, source) {
+  const next = { ...pack, scope: { ...pack.scope, fallback_providers: enabled } };
+  if (enabled && !pack.scope.fallback_providers && pack.fallback_providers === void 0 && Array.isArray(source)) {
+    next.fallback_providers = stripSecrets(source);
+  }
+  return next;
 }
 function capturePackFromConfig(config, opts) {
   const rawMoa = isPlainObject(config.moa) ? config.moa : {};
@@ -718,8 +1018,9 @@ function capturePackFromConfig(config, opts) {
     delegation: config.delegation,
     moa: config.moa,
     model: scope.model ? config.model : void 0,
-    fallback_providers: scope.fallback_providers ? config.fallback_providers : void 0,
-    providers: scope.providers ? config.providers : void 0
+    // Only a source capture knows that an absent setting means no configured fallbacks.
+    fallback_providers: scope.fallback_providers ? config.fallback_providers ?? [] : void 0,
+    providers: scope.providers ? config.providers ?? {} : void 0
   });
 }
 function summarizePack(pack) {
@@ -741,8 +1042,71 @@ function summarizePack(pack) {
     moa_presets_count: moaCount
   };
 }
+function visitRoutes(pack, scope, visit) {
+  const entry = (kind, route, path, active = true) => {
+    if (!isPlainObject(route)) return;
+    visit(kind, route, path, active);
+    for (const chain of ["fallback_chain", "fallback_providers"]) {
+      const fallbacks = route[chain];
+      if (Array.isArray(fallbacks)) fallbacks.forEach((fb, i) => {
+        if (isPlainObject(fb)) visit("fallback", fb, `${path}.${chain}[${i}]`, active);
+      });
+    }
+  };
+  if (scope.model) entry("model", pack.model, "model");
+  if (scope.fallback_providers && Array.isArray(pack.fallback_providers)) {
+    pack.fallback_providers.forEach((fb, i) => entry("fallback", fb, `fallback_providers[${i}]`));
+  }
+  if (scope.auxiliary) {
+    for (const [key, slot] of Object.entries(pack.auxiliary)) {
+      if (!AUX_GLOBAL_KEYS.has(key)) entry("auxiliary", slot, `auxiliary.${key}`);
+    }
+  }
+  if (scope.delegation) {
+    entry("delegation", pack.delegation, "delegation", pack.delegation.backend === "default");
+    const mm = pack.delegation.backends?.model_map;
+    const options = (rows, path) => {
+      if (Array.isArray(rows)) rows.forEach((opt, i) => entry("option", opt, `${path}.options[${i}]`));
+    };
+    options(mm?.options, "delegation.backends.model_map");
+    if (Array.isArray(mm?.presets)) mm.presets.forEach((p, i) => options(p.options, `delegation.backends.model_map.presets[${i}]`));
+  }
+  if (scope.moa) {
+    for (const [name, preset] of Object.entries(pack.moa.presets ?? {})) {
+      if (!isPlainObject(preset)) continue;
+      const path = `moa.presets.${name}`;
+      if (Array.isArray(preset.reference_models)) preset.reference_models.forEach((ref, i) => entry("moa", ref, `${path}.reference_models[${i}]`, preset.enabled !== false && ref?.enabled !== false));
+      entry("moa", preset.aggregator, `${path}.aggregator`, preset.enabled !== false);
+    }
+  }
+}
 function validatePack(pack) {
-  const issues = [];
+  const issues = routeCollectionIssues(pack, pack.scope, pack.merge_mode);
+  if (issues.length) return issues;
+  if (pack.scope.providers) {
+    for (const [slug2, stub] of Object.entries(pack.providers ?? {})) {
+      if (!isPlainObject(stub) || !providerStubWire(slug2, stub)) {
+        issues.push({
+          severity: "error",
+          path: `providers.${slug2}`,
+          code: "invalid_provider_stub",
+          message: "Use one valid HTTP(S) provider endpoint without credentials, query or fragment, and a compatible API mode."
+        });
+      }
+    }
+  }
+  visitRoutes(pack, pack.scope, (kind, route, path) => {
+    const key = kind === "model" ? "default" : "model";
+    const pair = explicitRoute(route.provider, route[key]);
+    const sparse = kind === "model" || kind === "auxiliary" || kind === "delegation";
+    const tuning = sparse && !(key in route) && !("provider" in route);
+    const reset = (kind === "auxiliary" || kind === "delegation") && (route.provider === "auto" || route.provider === "") && !route[key];
+    if (!pair && !((reset || tuning) && !route.base_url && !route.api_mode)) {
+      issues.push({ severity: "error", path, code: "incomplete_route", message: `Select both provider and model for ${path}.` });
+    } else if (hasForeignWire(kind, pair?.provider ?? "auto", route)) {
+      issues.push({ severity: "error", path, code: "incompatible_route", message: `Reselect the model for ${path} to clear incompatible endpoint settings.` });
+    }
+  });
   if (!PACK_NAME_RE.test(pack.name) || pack.name.includes("..")) {
     issues.push({
       severity: "error",
@@ -814,8 +1178,8 @@ function validatePack(pack) {
           if (!opt.model.trim()) {
             issues.push({ severity: "error", path: `${p}.model`, code: "missing_route_model", message: `Route "${opt.name || i}" requires a model.` });
           }
-          if (!opt.provider.trim() && !String(opt.base_url ?? "").trim()) {
-            issues.push({ severity: "error", path: `${p}.provider`, code: "missing_route_provider", message: `Route "${opt.name || i}" requires a provider or base_url.` });
+          if (!opt.provider.trim()) {
+            issues.push({ severity: "error", path: `${p}.provider`, code: "missing_route_provider", message: `Route "${opt.name || i}" requires an explicit provider.` });
           }
           issues.push(...validateThinkingEffort(opt.provider, opt.model, opt.reasoning_effort, `${p}.reasoning_effort`));
         }
@@ -918,48 +1282,29 @@ function validatePack(pack) {
       }
     }
   }
-  if (pack.scope.fallback_providers && pack.fallback_providers !== void 0) {
-    if (!Array.isArray(pack.fallback_providers)) {
-      issues.push({
-        severity: "error",
-        path: "fallback_providers",
-        code: "invalid_fallback_providers",
-        message: "fallback_providers must be a list."
-      });
-    } else {
-      pack.fallback_providers.forEach((fb, idx) => {
-        const fpath = `fallback_providers[${idx}]`;
-        if (!isPlainObject(fb)) {
-          issues.push({
-            severity: "error",
-            path: fpath,
-            code: "invalid_fallback_entry",
-            message: `Fallback #${idx + 1} must be an object.`
-          });
-          return;
-        }
-        const model = String(fb.model ?? "").trim();
-        const provider = String(fb.provider ?? "").trim();
-        const baseUrl = String(fb.base_url ?? "").trim();
-        if (!model) {
-          issues.push({
-            severity: "error",
-            path: `${fpath}.model`,
-            code: "missing_fallback_model",
-            message: `Fallback #${idx + 1} requires a model.`
-          });
-        }
-        if (!provider && !baseUrl) {
-          issues.push({
-            severity: "error",
-            path: `${fpath}.provider`,
-            code: "missing_fallback_provider",
-            message: `Fallback #${idx + 1} requires a provider or base_url.`
-          });
-        }
-        issues.push(...validateThinkingEffort(provider, model, fb.reasoning_effort, `${fpath}.reasoning_effort`));
-      });
-    }
+  if (pack.scope.fallback_providers) {
+    pack.fallback_providers?.forEach((fb, idx) => {
+      const fpath = `fallback_providers[${idx}]`;
+      const model = String(fb.model ?? "").trim();
+      const provider2 = String(fb.provider ?? "").trim();
+      if (!model) {
+        issues.push({
+          severity: "error",
+          path: `${fpath}.model`,
+          code: "missing_fallback_model",
+          message: `Fallback #${idx + 1} requires a model.`
+        });
+      }
+      if (!provider2) {
+        issues.push({
+          severity: "error",
+          path: `${fpath}.provider`,
+          code: "missing_fallback_provider",
+          message: `Fallback #${idx + 1} requires an explicit provider.`
+        });
+      }
+      issues.push(...validateThinkingEffort(provider2, model, fb.reasoning_effort, `${fpath}.reasoning_effort`));
+    });
   }
   return issues;
 }
@@ -990,38 +1335,56 @@ function stableEquals(a, b) {
   }
   return false;
 }
-function redactDisplayValue(value) {
-  return stripSecrets(value);
+function providerStubsForDiff(raw, patchBase) {
+  const result = { ...patchBase };
+  for (const [slug2, stub] of Object.entries(sanitizeProviderStubs(raw) ?? {})) {
+    const wire = providerStubWire(slug2, stub);
+    if (!wire) {
+      result[slug2] = stub;
+      continue;
+    }
+    const prior = patchBase?.[slug2];
+    const { api, url, base_url, api_mode, transport, ...rest } = stub;
+    const endpoint2 = api === void 0 && url === void 0 && base_url === void 0 ? prior?.base_url : wire.base_url;
+    const moved = (endpoint2 || "") !== (prior?.base_url || "");
+    const mode = !moved && api_mode === void 0 && transport === void 0 ? prior?.api_mode : wire.api_mode;
+    const same = !moved && (mode || "") === (prior?.api_mode || "");
+    result[slug2] = {
+      ...same ? prior : {},
+      ...rest,
+      ...endpoint2 ? { base_url: endpoint2 } : {},
+      ...mode ? { api_mode: mode } : {}
+    };
+  }
+  return result;
 }
 function computeTargetPackView(pack, opts) {
-  const cloned = deepClone(pack);
-  const effectiveScope = { ...cloned.scope };
+  const cloned = stripSecrets(pack);
+  const effectiveScope = cloned.scope;
   if (opts?.skipPlanes) {
     for (const [k, v] of Object.entries(opts.skipPlanes)) {
       if (v) effectiveScope[k] = false;
     }
   }
+  if (!effectiveScope.model) delete cloned.model;
+  if (!effectiveScope.fallback_providers) delete cloned.fallback_providers;
+  if (!effectiveScope.providers) delete cloned.providers;
   if (opts?.keepDefaultDelegation && effectiveScope.delegation) {
     cloned.delegation.backend = "default";
   }
   const remap = opts?.providerRemap;
   if (remap && Object.keys(remap).length > 0) {
-    const remapProvider = (p) => p && remap[p] ? remap[p] : p ?? "";
-    for (const [k, val] of Object.entries(cloned.auxiliary)) {
-      if (!AUX_GLOBAL_KEYS.has(k) && isPlainObject(val) && typeof val.provider === "string") {
-        val.provider = remapProvider(val.provider);
+    visitRoutes(cloned, effectiveScope, (kind, route) => {
+      if (typeof route.provider !== "string" || !Object.hasOwn(remap, route.provider)) return;
+      const pick = explicitRoute(remap[route.provider], kind === "model" ? route.default : route.model);
+      if (!pick) return;
+      if (route.reasoning_effort !== void 0) {
+        pick.reasoning_effort = clampThinkingEffort(pick.provider, pick.model, route.reasoning_effort);
       }
-    }
-    if (cloned.delegation.provider) cloned.delegation.provider = remapProvider(cloned.delegation.provider);
-    for (const opt of cloned.delegation.backends?.model_map?.options ?? []) {
-      opt.provider = remapProvider(opt.provider);
-    }
-    for (const preset of Object.values(cloned.moa.presets)) {
-      for (const ref of preset.reference_models) {
-        ref.provider = remapProvider(ref.provider);
-      }
-      preset.aggregator.provider = remapProvider(preset.aggregator.provider);
-    }
+      const next = bindRoute(kind, route, pick);
+      for (const key of Object.keys(route)) delete route[key];
+      Object.assign(route, next);
+    });
   }
   return { pack: cloned, effectiveScope };
 }
@@ -1033,8 +1396,9 @@ function canonicalAuxSlotForDiff(slotKey, raw) {
   const out = { provider: prov };
   const model = typeof s.model === "string" ? s.model.trim() : "";
   if (model) out.model = model;
-  const baseUrl = typeof s.base_url === "string" ? s.base_url.trim() : "";
-  if (baseUrl) out.base_url = baseUrl;
+  for (const [key, value] of Object.entries(routeOverrides(s))) {
+    if (value) out[key] = value;
+  }
   if (typeof s.api_key === "string" && ENV_VAR_TEMPLATE_RE.test(s.api_key.trim())) {
     out.api_key = s.api_key.trim();
   }
@@ -1061,9 +1425,6 @@ function canonicalAuxSlotForDiff(slotKey, raw) {
     if (s.model_upgrade_enabled === false) out.model_upgrade_enabled = false;
     if (s.prefer_fast_model === true) out.prefer_fast_model = true;
     if (typeof s.language === "string" && s.language.trim()) out.language = s.language.trim();
-  }
-  if (typeof s.api_mode === "string" && s.api_mode.trim()) {
-    out.api_mode = s.api_mode.trim();
   }
   const keyEnv = [s.key_env, s.api_key_env].find((value) => typeof value === "string" && value.trim());
   if (typeof keyEnv === "string") out.key_env = keyEnv.trim();
@@ -1096,10 +1457,8 @@ function canonicalDelegationOptionForDiff(raw) {
       continue;
     }
     if (k === "provider") {
-      let p = typeof v === "string" ? v.trim() : "";
-      if (daybreak) p = "openai-codex";
-      else if (p.toLowerCase() === "auto") p = "";
-      if (p) out.provider = p;
+      const p = typeof v === "string" ? v.trim() : "";
+      if (p && p.toLowerCase() !== "auto") out.provider = p;
       continue;
     }
     if (k === "base_url" || k === "api_mode" || k === "reasoning_effort" || k === "service_tier") {
@@ -1168,8 +1527,9 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
   const removed = [];
   let unchanged = 0;
   const compareSlot = (plane, path, before, after) => {
-    const bClean = before === void 0 ? void 0 : redactDisplayValue(before);
-    const aClean = after === void 0 ? void 0 : redactDisplayValue(after);
+    const context = plane === "providers" ? "providers" : void 0;
+    const bClean = stripSecrets(before, context);
+    const aClean = stripSecrets(after, context);
     if (bClean === void 0 && aClean === void 0) {
       unchanged += 1;
     } else if (bClean === void 0 && aClean !== void 0) {
@@ -1222,9 +1582,14 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
         continue;
       }
       const bCanon = canonicalAuxSlotForDiff(slot, current);
-      const next = isPlainObject(incoming) ? { ...patch && isPlainObject(current) ? current : {}, ...incoming } : void 0;
-      if (next && (next.api_key === void 0 || next.api_key === null || next.api_key === "") && isPlainObject(current)) {
-        next.api_key = current.api_key;
+      const prior = isPlainObject(current) ? current : void 0;
+      const pick = isPlainObject(incoming) ? explicitRoute(incoming.provider, incoming.model) : void 0;
+      const reset = isPlainObject(incoming) && incoming.provider === "auto" && incoming.model === "";
+      const bound2 = prior && (reset ? resetAuxSlotToAuto(slot, prior) : pick ? bindRoute("auxiliary", prior, pick) : prior);
+      const base = bound2 && isPlainObject(incoming) ? editWire("auxiliary", bound2, incoming) : bound2;
+      const next = isPlainObject(incoming) ? { ...patch ? base : {}, ...incoming } : void 0;
+      if (next && !next.api_key && prior && base?.api_key && next.base_url === prior.base_url) {
+        next.api_key = prior.api_key;
       }
       const aCanon = canonicalAuxSlotForDiff(slot, next);
       if (bCanon === void 0 && aCanon === void 0) {
@@ -1246,8 +1611,15 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
     const curDel = normalizeDelegation(currentConfig.delegation);
     compareSlot("delegation", "delegation.backend", curDel.backend, pack.delegation.backend);
     if (pack.delegation.backend === "default" || curDel.backend === "default") {
-      compareSlot("delegation", "delegation.provider", curDel.provider || void 0, pack.delegation.provider || void 0);
-      compareSlot("delegation", "delegation.model", curDel.model || void 0, pack.delegation.model || void 0);
+      const incoming = pack.delegation;
+      const pick = explicitRoute(incoming.provider, incoming.model);
+      const reset = incoming.provider === "" || incoming.provider === "auto";
+      const bound2 = reset ? resetRoute("delegation", curDel) : pick ? bindRoute("delegation", curDel, pick) : curDel;
+      const next = { ...editWire("delegation", bound2, incoming), ...incoming };
+      const wire = { ...routeOverrides(curDel), ...routeOverrides(next) };
+      for (const key of ["provider", "model", "reasoning_effort", "fallback_providers", ...Object.keys(wire)]) {
+        compareSlot("delegation", `delegation.${key}`, curDel[key] || void 0, next[key] || void 0);
+      }
     }
     for (const boundKey of [
       "max_concurrent_children",
@@ -1352,13 +1724,24 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
       }
       return Object.keys(out).length > 0 ? out : void 0;
     };
-    compareSlot("model", "model", cleanModel(currentConfig.model), cleanModel(pack.model));
+    const before = cleanModel(currentConfig.model);
+    const pick = explicitRoute(pack.model.provider, pack.model.default);
+    let next = pack.model;
+    if (before && !("provider" in next) && !("default" in next)) {
+      next = { ...before, ...next };
+    } else if (before && pick && pack.merge_mode.model === "patch") {
+      const bound2 = bindRoute("model", before, pick);
+      next = { ...editWire("model", bound2, next), ...next };
+    }
+    compareSlot("model", "model", before, cleanModel(next));
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
     compareSlot("fallback_providers", "fallback_providers", stripSecrets(currentConfig.fallback_providers), stripSecrets(pack.fallback_providers));
   }
   if (effectiveScope.providers && pack.providers) {
-    compareSlot("providers", "providers", sanitizeProviderStubs(currentConfig.providers), sanitizeProviderStubs(pack.providers));
+    const before = providerStubsForDiff(currentConfig.providers);
+    const after = providerStubsForDiff(pack.providers, pack.merge_mode.providers === "patch" ? before : void 0);
+    compareSlot("providers", "providers", before, after);
   }
   const by_plane = {
     auxiliary: { added: 0, changed: 0, removed: 0 },
@@ -1382,35 +1765,10 @@ function buildStructuralDiff(currentConfig, pack, effectiveScope = pack.scope) {
 }
 function collectPackProviders(pack, scope = pack.scope) {
   const providers = /* @__PURE__ */ new Set();
-  const add = (p) => {
-    if (typeof p === "string") {
-      const s = p.trim();
-      if (s && s !== "auto" && s !== "moa") providers.add(s);
-    }
-  };
-  if (scope.auxiliary) {
-    for (const [k, v] of Object.entries(pack.auxiliary)) {
-      if (!AUX_GLOBAL_KEYS.has(k) && isPlainObject(v)) {
-        add(v.provider);
-      }
-    }
-  }
-  if (scope.delegation) {
-    if (pack.delegation.backend === "default") add(pack.delegation.provider);
-    for (const opt of pack.delegation.backends?.model_map?.options ?? []) {
-      add(opt.provider);
-    }
-  }
-  if (scope.moa) {
-    for (const preset of Object.values(pack.moa.presets)) {
-      if (!preset.enabled) continue;
-      for (const ref of preset.reference_models) {
-        if (ref.enabled !== false) add(ref.provider);
-      }
-      add(preset.aggregator.provider);
-    }
-  }
-  if (scope.model && pack.model) add(pack.model.provider);
+  visitRoutes(pack, scope, (_, route, _path, active) => {
+    const provider2 = typeof route.provider === "string" ? route.provider.trim() : "";
+    if (active && provider2 && provider2 !== "auto" && provider2 !== "moa") providers.add(provider2);
+  });
   return [...providers];
 }
 function yamlScalar(v) {
@@ -1623,26 +1981,285 @@ import {
   host,
   randomUuid
 } from "@hermes/plugin-sdk";
+
+// src-desktop/route-safety.ts
+function routes(doc, scope, strict = false) {
+  const entries = /* @__PURE__ */ new Map();
+  const section = (key) => !scope || scope[key] ? doc[key] : void 0;
+  function list(value) {
+    if (value == null) return [];
+    if (Array.isArray(value) && value.every(isPlainObject)) return value;
+    if (strict) throw new Error("Invalid route or fallback list. Check each model and provider.");
+    return [];
+  }
+  function add(kind, row, ...path) {
+    if (!isPlainObject(row)) {
+      if (strict && row !== void 0) throw new Error(`Invalid ${kind} route.`);
+      return;
+    }
+    const key = JSON.stringify(path);
+    if (strict && entries.has(key)) throw new Error("Ambiguous named model route.");
+    entries.set(key, { kind, row, name: path[path.length - 1] });
+    for (const chain of ["fallback_chain", "fallback_providers"]) {
+      list(row[chain]).forEach((fb, i) => add("fallback", fb, ...path, chain, String(i)));
+    }
+  }
+  add("model", section("model"), "model");
+  list(section("fallback_providers")).forEach((fb, i) => add("fallback", fb, "fallback_providers", String(i)));
+  for (const plane of ["auxiliary", "providers"]) {
+    const rows = section(plane);
+    if (!isPlainObject(rows)) {
+      if (strict && rows !== void 0) throw new Error(`Invalid ${plane} routes.`);
+      continue;
+    }
+    for (const [key, value] of Object.entries(rows)) {
+      if (plane === "auxiliary" && AUX_GLOBAL_KEYS.has(key)) continue;
+      add(plane === "providers" ? "stub" : "auxiliary", value, plane, key);
+    }
+  }
+  const delegation = section("delegation");
+  add("delegation", delegation, "delegation");
+  const backends = isPlainObject(delegation) ? delegation.backends : void 0;
+  const mm = isPlainObject(backends) ? backends.model_map : void 0;
+  if (strict && (backends !== void 0 && !isPlainObject(backends) || mm !== void 0 && !isPlainObject(mm))) {
+    throw new Error("Invalid delegation route map.");
+  }
+  if (isPlainObject(mm)) {
+    const options = (block, ...path) => list(block.options).forEach((o) => add("option", o, "delegation", ...path, "options", String(o.name ?? "").trim()));
+    options(mm);
+    for (const preset of list(mm.presets)) options(preset, "presets", String(preset.name ?? "").trim());
+  }
+  const moa = section("moa");
+  if (isPlainObject(moa)) {
+    const block = (row, ...path) => {
+      add("moa", row.aggregator, "moa", ...path, "aggregator");
+      list(row.reference_models).forEach((ref, i) => add("moa", ref, "moa", ...path, "reference_models", String(i)));
+    };
+    block(moa);
+    if (isPlainObject(moa.presets)) for (const [key, preset] of Object.entries(moa.presets)) {
+      if (isPlainObject(preset)) block(preset, "presets", key);
+    }
+  }
+  return entries;
+}
+var provider = (row) => String(row.provider ?? "").trim() || "auto";
+var endpoint = (value) => endpointIdentity(value) ?? String(value ?? "");
+function invalidWire({ kind, row, name }) {
+  if (kind !== "stub") return hasForeignWire(kind, provider(row), row);
+  return !providerStubWire(name, row);
+}
+var urlKeys = ["api", "url", "base_url"];
+var modeKeys = ["api_mode", "transport"];
+function safeStubAlias(slug2, row, field) {
+  return ["api", "url", "transport"].includes(field) && Boolean(providerStubWire(slug2, row));
+}
+function mergeStub(slug2, prior, patch) {
+  const old = providerStubWire(slug2, prior), next = providerStubWire(slug2, patch);
+  if (!old || !next) throw new Error("Invalid provider endpoint or transport alias.");
+  const merged = { ...prior, ...patch };
+  const moved = urlKeys.some((k) => k in patch) && endpoint(old.base_url) !== endpoint(next.base_url);
+  const modeChanged = modeKeys.some((k) => k in patch) && old.api_mode !== next.api_mode;
+  for (const key of [...urlKeys, ...modeKeys]) {
+    const changed = modeKeys.includes(key) ? modeChanged : moved;
+    const source = changed ? patch : prior;
+    if (key in source) merged[key] = source[key];
+    else delete merged[key];
+  }
+  return merged;
+}
+function fallbackKey(row) {
+  return JSON.stringify([
+    String(row.provider ?? "").trim(),
+    String(row.model ?? "").trim(),
+    String(row.base_url ?? "").trim().replace(/\/+$/, "")
+  ]);
+}
+function mergeFallbacks(previous, incoming, mode) {
+  const prior = previous ?? [];
+  if (!Array.isArray(prior) || !prior.every(isPlainObject) || !incoming.every(isPlainObject)) {
+    throw new Error("Invalid fallback list. Check each model and provider.");
+  }
+  const patch = mode === "patch";
+  const result = patch ? deepClone(prior) : [];
+  const positions = /* @__PURE__ */ new Map();
+  const keyed = /* @__PURE__ */ new Set();
+  for (const [index, row] of prior.entries()) {
+    const key = fallbackKey(row);
+    if (keyed.has(key) || positions.has(key) && row.api_key) throw new Error("Ambiguous fallback credential.");
+    if (row.api_key) keyed.add(key);
+    positions.set(key, index);
+  }
+  const restored = /* @__PURE__ */ new Set();
+  for (const row of stripSecrets(incoming)) {
+    const key = fallbackKey(row);
+    const index = positions.get(key);
+    const slot = patch && index !== void 0 ? index : result.length;
+    if (keyed.has(key)) {
+      const old = prior[slot];
+      if (index !== slot || restored.has(key) || typeof old.api_key !== "string" || row.api_key && row.api_key !== old.api_key || endpoint(old.base_url) !== endpoint(row.base_url) || (old.api_mode || "") !== (row.api_mode || "")) throw new Error("Cannot move or duplicate a fallback credential.");
+      row.api_key = old.api_key;
+      restored.add(key);
+    } else if (row.api_key === "") delete row.api_key;
+    result[slot] = row;
+    if (patch) positions.set(key, slot);
+  }
+  if (!patch && restored.size !== keyed.size) throw new Error("Cannot remove a local fallback credential.");
+  return result;
+}
+function checkRouteInputs(pack) {
+  for (const entry of routes(pack, pack.scope, true).values()) {
+    const { kind, row } = entry;
+    const key = kind === "model" ? "default" : "model";
+    if (invalidWire(entry)) throw new Error(`Incompatible ${kind} provider, endpoint or transport. Reselect the model.`);
+    if (kind === "stub") continue;
+    if (["provider", key].some((k) => k in row && typeof row[k] !== "string")) throw new Error("Invalid model or provider.");
+    if (explicitRoute(row.provider, row[key])) continue;
+    const tuning = !(key in row) && !("provider" in row) && ["model", "auxiliary", "delegation"].includes(kind);
+    const reset = (kind === "auxiliary" || kind === "delegation") && (row.provider === "auto" || row.provider === "") && !row[key];
+    if (!tuning && !reset || row.base_url || row.api_mode) throw new Error(`Select both model and provider for ${kind}.`);
+  }
+}
+function mergeRoute(kind, old, patch, replace = false) {
+  const pick = explicitRoute(patch.provider, kind === "model" ? patch.default : patch.model);
+  const reset = !pick && "provider" in patch && (kind === "auxiliary" || kind === "delegation");
+  let base = old;
+  if (replace && (pick || reset)) base = {};
+  else if (reset) base = resetRoute(kind, old);
+  else if (pick && provider(old) !== pick.provider) base = bindRoute(kind, old, pick);
+  const next = { ...base, ...patch };
+  if (reset) next.model = "";
+  if ("base_url" in patch && endpoint(old.base_url) !== endpoint(patch.base_url) && !("api_mode" in patch) && old.api_mode) {
+    next.api_mode = "";
+  }
+  if (!next.api_key && old.api_key && provider(old) === provider(next) && endpoint(old.base_url) === endpoint(next.base_url) && (old.api_mode || "") === (next.api_mode || "")) next.api_key = old.api_key;
+  if (!next.api_key) delete next.api_key;
+  return next;
+}
+function protectedConfigKey(key) {
+  const id = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return /^(key|passwd|jwt|passphrase|credentials|cookie|keyenv|apikeyenv)$|^(auth|oauth|bearer)|(?:apikey|token|password|secret|credential|authorization|auth|headers?|privatekey|agentkey|accesskey)$/.test(id) || /[_-]key$/i.test(key) || isWireAlias(key);
+}
+function bound(row, stub, nested = false) {
+  return Object.entries(row).some(([key, value]) => {
+    if (!nested && (key === "backends" || ["fallback_chain", "fallback_providers"].includes(key) && Array.isArray(value))) return false;
+    if (stub && safeStubAlias(stub, row, key)) return false;
+    if (protectedConfigKey(key)) return value !== "" && value !== null && !(Array.isArray(value) && !value.length) && !(isPlainObject(value) && !Object.keys(value).length);
+    if (Array.isArray(value)) return value.some((item) => isPlainObject(item) && bound(item, void 0, true));
+    return isPlainObject(value) && bound(value, void 0, true);
+  });
+}
+var hasBindings = (entry) => bound(entry.row, entry.kind === "stub" ? entry.name : void 0);
+var slug = (name) => name.trim().toLowerCase().replace(/^custom:/, "");
+function namedProvider(entry, config) {
+  if (entry.kind === "stub" || !isPlainObject(config.providers)) return;
+  const id = slug(provider(entry.row));
+  const names = Object.keys(config.providers).filter((name) => slug(name) === id);
+  if (names.length > 1) throw new Error("Ambiguous provider stub. Resolve duplicate aliases on the target.");
+  const value = names.length ? config.providers[names[0]] : void 0;
+  if (isPlainObject(value)) return value;
+}
+function destination(entry, config) {
+  const { kind, row, name } = entry;
+  if (kind === "stub") {
+    const wire = providerStubWire(name, row);
+    return wire && JSON.stringify([name, endpoint(wire.base_url), wire.api_mode]);
+  }
+  const stub = namedProvider(entry, config);
+  const inherited = stub && providerStubWire(provider(row), stub);
+  if (stub && !inherited) return void 0;
+  return JSON.stringify([
+    provider(row),
+    endpoint(row.base_url),
+    row.api_mode || "",
+    endpoint(row.base_url || inherited?.base_url),
+    row.api_mode || inherited?.api_mode || ""
+  ]);
+}
+function checkDestinations(before, after, tier, pack, preview) {
+  const selected = routes(pack, pack.scope);
+  const prior = routes(before);
+  const proposed = routes(after);
+  const observed = preview && { ...before, ...preview };
+  const actual = observed && routes(observed);
+  let changed = false;
+  for (const key of /* @__PURE__ */ new Set([...prior.keys(), ...proposed.keys()])) {
+    const a = prior.get(key), b = proposed.get(key);
+    const previous = a && destination(a, before), next = b && destination(b, after);
+    const entry = b ?? a;
+    const model = entry.kind === "model" ? "default" : "model";
+    if (b && (selected.has(key) || previous !== next || !a || a.row[model] !== b.row[model]) && (!next || invalidWire(b))) {
+      throw new Error("Cannot inherit an incompatible provider endpoint or transport.");
+    }
+    if (a && b && previous === next) continue;
+    if ((!a || !b) && provider(entry.row) === "auto" && !entry.row.base_url && !entry.row.api_mode && entry.kind !== "stub" && !hasBindings(entry)) continue;
+    changed = true;
+    if (actual && observed) {
+      const found = actual.get(key);
+      if (Boolean(found) !== Boolean(b) || b && found && (destination(found, observed) !== next || (found.row[model] || "") !== (b.row[model] || "") || invalidWire(found) || a && provider(a.row) !== provider(found.row) && hasBindings(found))) throw new Error("Target preview did not confirm a clean model and provider transition.");
+    }
+    const stub = b && namedProvider(b, after);
+    const wire = b && stub && providerStubWire(provider(b.row), stub);
+    if (b && stub && bound(stub, provider(b.row)) && (!wire || b.row.base_url && endpoint(b.row.base_url) !== wire.base_url || b.row.api_mode && b.row.api_mode !== wire.api_mode)) {
+      throw new Error("Cannot redirect provider credentials via a route override.");
+    }
+    if (a && b && provider(a.row) !== provider(b.row)) {
+      const priorStub = namedProvider(a, before);
+      const oldUrl = a.row.base_url || priorStub && providerStubWire(provider(a.row), priorStub)?.base_url;
+      if (oldUrl && endpoint(oldUrl) === endpoint(b.row.base_url || wire?.base_url)) {
+        throw new Error("Cannot carry an endpoint to a different provider.");
+      }
+    }
+    if (tier === "B" && (a && hasBindings(a) || b && hasBindings(b))) {
+      throw new Error("Tier B cannot change provider or endpoint with credentials or redacted values.");
+    }
+  }
+  return changed;
+}
+function restoreLocalBindings(server, local, raw) {
+  if (server.name !== local.name || server.source_hint && local.source_hint && server.source_hint !== local.source_hint) return server;
+  const original = routes(raw, server.scope);
+  const cached = routes(local, local.scope);
+  const incoming = routes(server, server.scope);
+  let compatible = cached.size === incoming.size;
+  const bindings = ["api_key", "key_env", "api_key_env"];
+  for (const [path, current] of incoming) {
+    const previous = cached.get(path);
+    const { row, kind } = current;
+    const key = kind === "model" ? "default" : "model";
+    const wire = destination(current, server);
+    if (!previous || previous.row[key] !== row[key] || invalidWire(previous) || invalidWire(current) || !wire || destination(previous, local) !== wire) {
+      compatible = false;
+      continue;
+    }
+    if (kind !== "stub" && !explicitRoute(row.provider, row[key])) continue;
+    const reply = original.get(path);
+    if (!reply) continue;
+    const present = Object.fromEntries(Object.entries(reply.row).filter(([k, v]) => !(bindings.includes(k) && v === "")));
+    if (bound(present, kind === "stub" ? current.name : void 0)) continue;
+    for (const field of bindings) {
+      const value = previous.row[field];
+      const pattern = field === "api_key" ? /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/ : /^[A-Za-z_][A-Za-z0-9_]*$/;
+      if (typeof value === "string" && pattern.test(value)) row[field] = value;
+    }
+  }
+  if (compatible && !server.source_hint) server.source_hint = local.source_hint;
+  return server;
+}
+
+// src-desktop/transport.ts
 var MAX_CONCURRENT_PER_CONNECTION = 3;
 var TARGET_GROUPS_STORAGE_KEY = "target_groups";
 var ACTIVE_PACK_STORAGE_KEY = "active_pack_name";
-var PRESERVED_SECRET_FIELDS = /* @__PURE__ */ new Set([
-  "api_key",
-  "token",
-  "secret",
-  "password",
-  "client_secret",
-  "private_key",
-  "access_token",
-  "refresh_token",
-  "auth_token"
-]);
-function isMethodNotFoundError(err) {
-  if (!err) return false;
-  const anyErr = err;
-  if (anyErr.code === -32601) return true;
-  const msg = String(anyErr.message ?? err).toLowerCase();
-  return msg.includes("-32601") || msg.includes("method not found") || msg.includes("unknown method");
+function failedPackRpc(reply) {
+  return reply.ok === false || reply.success === false || reply.error || reply.blocked || reply.timed_out || reply.timedOut || reply.timeout || reply.pending || reply.partial;
+}
+function packRpcUnavailable(err) {
+  const failure = isPlainObject(err) ? err : {};
+  if (failedPackRpc(failure)) return false;
+  const msg = String(failure.message ?? err).trim();
+  if (/denied|forbidden|managed|locked|unauthorized|permission|timeout|timed out|reject/i.test(`${msg} ${failure.detail ?? ""}`)) return false;
+  if (failure.code != null) return String(failure.code) === "-32601";
+  return msg === "-32601" || /^(?:\[?-32601\]?[: ]+)?(?:method not found|unknown method)(?:[: ]+[\w.-]+)?\.?$/i.test(msg) || /^(?:(?:gateway|websocket|connection|client|server|socket) (?:is )?)?(?:disconnected|not connected|offline|closed)[.!]?$/i.test(msg);
 }
 function isManagedLockError(err) {
   if (!err) return false;
@@ -1739,7 +2356,7 @@ async function inspectFleetTargetsBatched(targets, activeConnId, activeProfile, 
   return results;
 }
 async function discoverFleetTargets() {
-  const [connections, roster, routes] = await Promise.all([
+  const [connections, roster, routes2] = await Promise.all([
     typeof host.connections === "function" ? host.connections().catch(() => [{ id: "local", label: "This device", kind: "local", primary: true }]) : Promise.resolve([{ id: "local", label: "This device", kind: "local", primary: true }]),
     typeof host.agents === "function" ? host.agents().catch(() => null) : Promise.resolve(null),
     typeof host.profileRoutes === "function" ? host.profileRoutes().catch(() => null) : Promise.resolve(null)
@@ -1749,7 +2366,7 @@ async function discoverFleetTargets() {
     (roster?.agents ?? []).map((a) => [`${a.connectionId}::${a.targetProfile || a.profile}`, a])
   );
   const sourceStatus = new Map((roster?.sources ?? []).map((s) => [s.connectionId, s]));
-  let resolvedRoutes = routes ?? [];
+  let resolvedRoutes = routes2 ?? [];
   if (!resolvedRoutes.length) {
     const listed = await host.profiles.list().catch(() => ({ profiles: [{ name: "default" }] }));
     resolvedRoutes = (listed.profiles ?? [{ name: "default" }]).map((p) => ({
@@ -2022,19 +2639,24 @@ async function inspectTarget(target, opts) {
     release();
   }
 }
+async function listManagedPlugins(route) {
+  const res = await host.requestProfile(
+    resolveRouteArg(route),
+    "plugins.manage",
+    { action: "list" },
+    12e3
+  );
+  if (!isPlainObject(res) || failedPackRpc(res) || res.code || res.ok !== void 0 && res.ok !== true || res.profile !== void 0 && res.profile !== route.targetProfile || !Array.isArray(res.plugins) || !res.plugins.every((p) => isPlainObject(p) && typeof p.name === "string" && p.name.trim())) {
+    throw new Error("Could not confirm installed plugins. Refresh agents before applying.");
+  }
+  return res.plugins;
+}
 async function fetchAgentPluginInventory(route) {
   const routeArg = resolveRouteArg(route);
   try {
-    const res = await host.requestProfile(
-      routeArg,
-      "plugins.manage",
-      { action: "list" },
-      12e3
-    );
-    if (Array.isArray(res?.plugins)) {
-      return res.plugins;
-    }
-  } catch {
+    return await listManagedPlugins(route);
+  } catch (err) {
+    if (!packRpcUnavailable(err)) return [];
   }
   try {
     const res = await host.requestProfile(
@@ -2068,19 +2690,36 @@ function inferPluginNameFromAuxSlot(slotKey) {
   }
   return null;
 }
+var SUBSCRIPTION_PLUGIN = "claude-subscription-directsdk-experimental";
+function modelPluginName(provider2) {
+  return provider2 === "google-ai-ultra" || provider2 === "gemini" ? "google" : provider2;
+}
+function modelPluginCatalog(name) {
+  return name === SUBSCRIPTION_PLUGIN ? "claude-subscription-directsdk" : name;
+}
+function namespacedModelKey(key, name) {
+  return key === `model-providers/${name}` || key === `model-provider/${name}` || key === `model_provider/${name}`;
+}
+function matchesModelPlugin(row, name) {
+  if (row.name !== name || !/^[a-z0-9][a-z0-9._-]*$/.test(name)) return false;
+  const modelKind = row.kind === "model_provider" || row.kind === "model-provider";
+  if (row.kind !== void 0 && !modelKind) return false;
+  return namespacedModelKey(row.key, name) || row.key === name && (name === "google" || name === SUBSCRIPTION_PLUGIN || modelKind);
+}
 function detectRequiredPluginsForPack(pack, effectiveScope, sourcePlugins = []) {
   const found = /* @__PURE__ */ new Map();
   const byName = /* @__PURE__ */ new Map();
   for (const row of sourcePlugins) {
-    if (row.name) byName.set(row.name, row);
-    if (row.key) byName.set(row.key, row);
+    if (!row.name || row.key && row.key !== row.name || matchesModelPlugin(row, row.name)) continue;
+    byName.set(row.name, row);
   }
-  const addSpec = (name, reason, row) => {
-    if (!name || found.has(name)) return;
+  const addSpec = (name, reason, row, providers) => {
+    if (!name || found.has(name) && !providers) return;
     found.set(name, {
       name,
       key: row?.key,
-      catalogName: row?.catalog_name || name,
+      ...providers && { providers },
+      catalogName: providers ? modelPluginCatalog(name) : row?.catalog_name || name,
       repo: row?.repo,
       sha: row?.installed_sha || row?.pinned_sha,
       reason
@@ -2091,7 +2730,7 @@ function detectRequiredPluginsForPack(pack, effectiveScope, sourcePlugins = []) 
     addSpec("advanced-delegation", `Delegation (${pack.delegation.backend})`, advRow);
   }
   if (effectiveScope.auxiliary) {
-    const sortedPlugins = [...sourcePlugins].filter((p) => typeof p.name === "string" && p.name.length > 0).sort((a, b) => b.name.length - a.name.length);
+    const sortedPlugins = [...byName.values()].sort((a, b) => b.name.length - a.name.length);
     for (const slotKey of getAuxPluginSlots(pack.auxiliary)) {
       const slot = pack.auxiliary[slotKey];
       if (!isPlainObject(slot)) continue;
@@ -2115,24 +2754,75 @@ function detectRequiredPluginsForPack(pack, effectiveScope, sourcePlugins = []) 
       }
     }
   }
-  const usedProviders = collectPackProviders(pack, effectiveScope);
-  for (const prov of usedProviders) {
-    const row = byName.get(prov);
-    if (row && row.status !== "disabled") {
-      addSpec(row.name, `Provider (${prov})`, row);
+  const groups = /* @__PURE__ */ new Map();
+  for (const id of collectPackProviders(pack, effectiveScope)) {
+    const name = modelPluginName(id);
+    const ids = groups.get(name) ?? [];
+    ids.push(id);
+    groups.set(name, ids);
+  }
+  for (const [name, ids] of groups) {
+    const rows = sourcePlugins.filter((row) => matchesModelPlugin(row, name));
+    if (rows.length === 1 && (rows[0].status === "enabled" || rows[0].status === "active")) {
+      addSpec(name, `Provider (${ids.join(", ")})`, rows[0], ids);
     }
   }
   return [...found.values()];
 }
+async function verifyModelRegistrations(route, required) {
+  const failure = new Error("Could not confirm model provider registration on this profile. Update Matrix and check Hermes Market before applying.");
+  let reply;
+  try {
+    reply = await host.requestProfile(
+      resolveRouteArg(route),
+      "plugin.fleet-model-matrix.ping",
+      { profile: route.targetProfile, live_requirements: deepClone(required) },
+      12e3,
+      { spawnPriority: "foreground" }
+    );
+  } catch {
+    throw failure;
+  }
+  if (!isPlainObject(reply)) throw failure;
+  const { live_requirements: rows, ...identity } = reply;
+  if (!settingsMatch(identity, { ok: true, plugin: "fleet-model-matrix", profile: route.targetProfile }) || !Array.isArray(rows) || rows.length !== required.length) throw failure;
+  const pending = new Map(required.map((req) => [req.name, req]));
+  for (const row of rows) {
+    if (!isPlainObject(row) || typeof row.name !== "string") throw failure;
+    const req = pending.get(row.name);
+    const { providers, ...evidence } = row;
+    if (!req || !settingsMatch(evidence, { name: req.name, key: req.key, enabled: true, commands: 0, error: "" }) || !Array.isArray(providers) || providers.length !== req.providers.length || !req.providers.every((id) => providers.includes(id))) throw failure;
+    pending.delete(row.name);
+  }
+}
 async function ensureRequiredPluginsOnTarget(route, required) {
   if (required.length === 0) return [];
   const routeArg = resolveRouteArg(route);
-  const destPlugins = await fetchAgentPluginInventory(route);
+  const destPlugins = await listManagedPlugins(route).catch(() => {
+    throw new Error("Could not confirm installed plugins. Refresh agents before applying.");
+  });
   const activated = [];
-  for (const req of required) {
-    const existing = destPlugins.find(
-      (p) => p.name === req.name || req.key && p.key === req.key || p.catalog_name === req.name
-    );
+  const registrations = [];
+  const ambiguous = new Error("Could not identify the required plugin. Check Hermes Market before applying.");
+  const plan = required.map((req) => {
+    const catalogName = req.providers ? modelPluginCatalog(req.name) : req.catalogName || req.name;
+    const identities = /* @__PURE__ */ new Set([req.name]);
+    if (req.providers) identities.add(catalogName);
+    const candidates = destPlugins.filter((p) => identities.has(p.name) || p.key && (p.key === req.key || identities.has(p.key)) || p.catalog_name && identities.has(p.catalog_name) || req.providers && namespacedModelKey(p.key, req.name));
+    const existing = candidates[0];
+    if (candidates.length > 1) throw ambiguous;
+    if (req.providers) {
+      const key = existing ? existing.key : req.key;
+      if (!key || key !== req.name && !namespacedModelKey(key, req.name)) throw ambiguous;
+      if (existing && (!matchesModelPlugin(existing, req.name) || !["enabled", "active", "disabled"].includes(existing.status ?? ""))) throw ambiguous;
+      if (!req.providers.length || req.providers.some((id) => modelPluginName(id) !== req.name) || new Set(req.providers).size !== req.providers.length) throw ambiguous;
+      registrations.push({ name: req.name, key, providers: req.providers });
+    } else if (existing && (existing.key || existing.name) !== (req.key || req.name)) {
+      throw ambiguous;
+    }
+    return { req, existing, catalogName };
+  });
+  for (const { req, existing, catalogName } of plan) {
     if (existing && (existing.status === "enabled" || existing.status === "active")) {
       continue;
     }
@@ -2140,27 +2830,72 @@ async function ensureRequiredPluginsOnTarget(route, required) {
     const res = await host.requestProfile(
       routeArg,
       "plugins.manage",
-      existing ? { action, key: existing.key || existing.name, enable: true } : { action, enable: true, catalog_name: req.catalogName || req.name },
+      existing ? { action, key: existing.key || existing.name, enable: true } : { action, enable: true, catalog_name: catalogName },
       existing ? 2e4 : 6e4,
       { spawnPriority: "foreground" }
-    );
-    if (res?.ok !== true || res.enabled === false || res.restart_required === true) {
+    ).catch(() => null);
+    if (res?.ok !== true || failedPackRpc(res) || res.code || res.enabled !== void 0 && res.enabled !== true || res.restart_required !== void 0 && res.restart_required !== false || res.profile !== void 0 && res.profile !== route.targetProfile) {
       throw new Error("Check " + req.name + " in Hermes Market, then refresh agents before applying.");
     }
     activated.push(req.name);
   }
+  if (registrations.length) await verifyModelRegistrations(route, registrations);
   return activated;
+}
+function targetView(inspection, pack, decision) {
+  const { target, tier, mtime } = inspection;
+  const route = target.route;
+  if (!inspection.ok || tier !== "A" && tier !== "B" || !Number.isFinite(mtime) || mtime < 0 || !route?.targetProfile || route.targetProfile !== target.targetProfile || target.key !== `${route.connectionId}::${route.targetProfile}` || target.connectionId !== void 0 && target.connectionId !== route.connectionId) {
+    throw new Error("Invalid target route or revision. Refresh the selected profile.");
+  }
+  const view = computeTargetPackView(pack, decision);
+  for (const key of TIER_B_PLANES) view.effectiveScope[key] = view.effectiveScope[key] === true;
+  view.pack.scope = view.effectiveScope;
+  checkRouteInputs(view.pack);
+  return view;
+}
+function bindingKey(key) {
+  return protectedConfigKey(key) || /(?:secretkey|credentials|(?:key|token|secret|credential|password)env)$/.test(
+    key.toLowerCase().replace(/[^a-z0-9]/g, "")
+  );
+}
+function withoutProviderBindings(pack) {
+  const clean = stripSecrets(pack);
+  const stubs = new Set(Object.values(clean.providers ?? {}));
+  return JSON.parse(JSON.stringify(clean, function(key, value) {
+    if (this === clean.providers || this === clean.auxiliary || this === clean.moa?.presets) return value;
+    if (stubs.has(this) && ["api", "url", "transport"].includes(key)) return value;
+    if (/headers$/i.test(key) && isPlainObject(value)) {
+      const safe = Object.entries(value).filter(([name, v]) => !/auth|key|token|secret|cookie|bearer|credential|password/i.test(name) && !hasProtectedConfig(v));
+      return safe.length ? Object.fromEntries(safe) : void 0;
+    }
+    return bindingKey(key) ? void 0 : value;
+  }));
+}
+function rpcPack(pack) {
+  const payload = withoutProviderBindings(pack);
+  for (const plane of TIER_B_PLANES) if (!pack.scope[plane]) delete payload[plane];
+  return payload;
 }
 function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision, opts) {
   if (!inspection.ok) {
     return inspection.preflightIssues;
   }
   const issues = [...inspection.preflightIssues];
-  const { pack: effectivePack, effectiveScope } = computeTargetPackView(pack, decision);
+  let view;
+  let validation;
+  try {
+    view = targetView(inspection, pack, decision);
+    validation = validatePack(view.pack);
+  } catch (err) {
+    return [...issues, {
+      severity: "error",
+      code: "thinking_bounds",
+      message: err instanceof Error ? err.message : "Invalid model route."
+    }];
+  }
+  const { pack: effectivePack, effectiveScope } = view;
   const autoEnable = opts?.autoEnablePlugins === true;
-  const autoPluginNames = new Set(
-    autoEnable ? detectRequiredPluginsForPack(effectivePack, effectiveScope, opts?.sourcePlugins ?? []).map((p) => p.name) : []
-  );
   if (inspection.managedError) {
     issues.push({
       severity: "error",
@@ -2182,7 +2917,6 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
   const usedProviders = collectPackProviders(effectivePack, effectiveScope);
   if (inspection.catalogProviders.length > 0) {
     for (const providerId of usedProviders) {
-      if (autoPluginNames.has(providerId)) continue;
       const match = inspection.catalogProviders.find((cp) => catalogProviderMatches(cp, providerId));
       if (!match || match.configured === false) {
         issues.push({
@@ -2218,7 +2952,7 @@ function evaluateTargetPreflight(inspection, pack, allTargetsOnMachine, decision
       }
     }
   }
-  for (const vIssue of validatePack(effectivePack)) {
+  for (const vIssue of validation) {
     if (vIssue.severity === "error" || vIssue.severity === "warning") {
       issues.push({
         severity: vIssue.severity,
@@ -2310,82 +3044,211 @@ function normalizePackSummary(raw) {
     moa_presets_count: toCount(raw.moa_presets_count, counts.moa_presets)
   };
 }
+function packOwner() {
+  const connectionId = host.state?.connectionId?.get() ?? "local";
+  const profile = host.state?.profile?.get() ?? "default";
+  return { connectionId, profile };
+}
+function validPackName(name) {
+  return typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name) && !name.includes("..");
+}
+async function packFiles() {
+  const owner = packOwner();
+  const check = () => {
+    if (!settingsMatch(owner, packOwner())) throw new Error("Active connection or profile changed. Refresh presets.");
+  };
+  const legacy = owner.connectionId === "local" && owner.profile === "default";
+  let prefix = "";
+  if (!legacy) {
+    const bytes = new TextEncoder().encode(JSON.stringify(owner));
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    prefix = `v2-${Array.from(hash.subarray(0, 20), (b) => b.toString(16).padStart(2, "0")).join("")}--`;
+  }
+  check();
+  return {
+    check,
+    legacy,
+    index: legacy ? PACKS_INDEX_FILE : `${prefix}packs-index.json`,
+    file(name) {
+      if (!validPackName(name)) throw new Error("Invalid preset name.");
+      if (legacy && name !== "index") return `packs/${name}.json`;
+      return `${prefix}pack--${name}.json`;
+    },
+    trusted(reply) {
+      return isPlainObject(reply) && (reply.ok === true || reply.ok === void 0) && !reply.code && !failedPackRpc(reply) && [reply.profile, reply.targetProfile, reply.target_profile].every((v) => v == null || v === owner.profile) && [reply.connectionId, reply.connection_id].every((v) => v == null || v === owner.connectionId);
+    }
+  };
+}
+function revision(pack) {
+  const stamp = pack.updated_at;
+  if (typeof stamp !== "string" || !/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))?$/.test(stamp)) return -Infinity;
+  const ms = Date.parse(stamp);
+  const fraction = stamp.match(/\.(\d+)/)?.[1] ?? "";
+  return Number.isFinite(ms) ? ms * 1e3 + Number(fraction.padEnd(6, "0").slice(3, 6)) : -Infinity;
+}
+async function packMirrors(ctx, paths, path) {
+  paths.check();
+  const native = await readJsonFile(ctx, path, null);
+  paths.check();
+  return [native, ctx.storage.get(`files_fallback:${path}`, null)];
+}
+function namedPack(value, name) {
+  return isPlainObject(value) && value.name === name;
+}
+async function localPack(ctx, paths, name) {
+  const [native, cached] = await packMirrors(ctx, paths, paths.file(name));
+  const file = namedPack(native, name) ? native : void 0;
+  if (namedPack(cached, name)) return file && revision(file) > revision(cached) ? file : cached;
+  if (file && isPlainObject(cached) && typeof cached.deletedThrough === "string" && revision(file) <= revision({ updated_at: cached.deletedThrough })) return;
+  return file;
+}
+function optionalLocalPack(raw) {
+  try {
+    return normalizePack(raw);
+  } catch {
+    return null;
+  }
+}
+async function localPackIndex(ctx, paths) {
+  const index = /* @__PURE__ */ new Map();
+  const invalid = /* @__PURE__ */ new Set();
+  for (const mirror of await packMirrors(ctx, paths, paths.index)) {
+    if (!isPlainObject(mirror)) continue;
+    for (const raw of Object.values(mirror)) {
+      const item = normalizePackSummary(raw);
+      if (item && validPackName(item.name)) index.set(item.name, item);
+    }
+  }
+  for (const [name, prior] of index) {
+    const raw = await localPack(ctx, paths, name);
+    if (!raw) {
+      index.delete(name);
+      continue;
+    }
+    const pack = optionalLocalPack(raw);
+    if (!pack) invalid.add(name);
+    const summary = pack ? summarizePack(pack) : prior;
+    index.set(name, { ...summary, updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "" });
+  }
+  paths.check();
+  return { index, invalid };
+}
 async function listStoredPacks(ctx) {
-  const index = await readJsonFile(ctx, PACKS_INDEX_FILE, {});
-  const localPacks = Object.values(index).map(normalizePackSummary).filter((p) => p !== null);
+  const paths = await packFiles();
+  const { index: merged, invalid } = await localPackIndex(ctx, paths);
+  paths.check();
   try {
     const res = await host.request("plugin.fleet-model-matrix.list_packs", {}, 8e3);
-    if (Array.isArray(res?.packs)) {
-      const merged = /* @__PURE__ */ new Map();
-      for (const p of localPacks) merged.set(p.name, p);
-      for (const rawItem of res.packs) {
-        const norm = normalizePackSummary(rawItem);
-        if (norm) merged.set(norm.name, norm);
+    if (paths.trusted(res) && Array.isArray(res.packs)) {
+      for (const raw of res.packs) {
+        const item = normalizePackSummary(raw);
+        if (!item || !validPackName(item.name)) continue;
+        const current = merged.get(item.name);
+        if (!current || revision(item) >= revision(current)) {
+          merged.set(item.name, item);
+          invalid.delete(item.name);
+        }
       }
-      return [...merged.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     }
   } catch {
   }
-  return localPacks.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  paths.check();
+  for (const name of invalid) merged.delete(name);
+  return [...merged.values()].sort((a, b) => revision(b) - revision(a));
 }
 async function loadStoredPack(ctx, name) {
-  const raw = await readJsonFile(ctx, `packs/${name}.json`, null);
-  if (raw) return normalizePack(raw);
+  const paths = await packFiles();
+  const local = await localPack(ctx, paths, name);
+  paths.check();
+  let res;
   try {
-    const res = await host.request(
-      "plugin.fleet-model-matrix.get_pack",
-      { name },
-      8e3
-    );
-    if (res?.pack) return normalizePack(res.pack);
+    res = await host.request("plugin.fleet-model-matrix.get_pack", { name }, 8e3);
   } catch (err) {
-    if (!isMethodNotFoundError(err)) {
+    paths.check();
+    if (paths.legacy && typeof ctx.rest === "function" && (typeof host.request !== "function" || packRpcUnavailable(err))) {
+      try {
+        res = await ctx.rest(`/packs/${encodeURIComponent(name)}`);
+      } catch {
+      }
     }
   }
-  if (typeof ctx.rest === "function") {
-    try {
-      const restRes = await ctx.rest(
-        `/packs/${encodeURIComponent(name)}`
-      );
-      if (restRes?.pack) return normalizePack(restRes.pack);
-    } catch {
-    }
+  paths.check();
+  const remote = paths.trusted(res) && namedPack(res.pack, name) ? res.pack : null;
+  if (!remote || local && revision(local) > revision(remote)) return local ? normalizePack(local) : null;
+  const server = normalizePack(remote);
+  if (!local || remote.created_at && local.created_at && remote.created_at !== local.created_at) return server;
+  const overlay = optionalLocalPack(local);
+  return overlay ? restoreLocalBindings(server, overlay, remote) : server;
+}
+async function mutateStoredPack(paths, method, params) {
+  paths.check();
+  if (typeof host.request !== "function") return;
+  let reply;
+  try {
+    reply = await host.request(`plugin.fleet-model-matrix.${method}`, params, 8e3);
+  } catch (err) {
+    paths.check();
+    if (!packRpcUnavailable(err)) throw err;
+    return;
   }
-  return null;
+  paths.check();
+  if (!paths.trusted(reply) || reply.ok !== true) {
+    throw new Error(isPlainObject(reply) && typeof reply.detail === "string" ? reply.detail : "Preset change was not confirmed.");
+  }
+  return reply;
 }
 async function saveStoredPack(ctx, pack) {
+  const paths = await packFiles();
+  const file = paths.file(pack.name);
+  checkRouteInputs(pack);
   const clean = normalizePack({ ...pack, updated_at: (/* @__PURE__ */ new Date()).toISOString() });
-  await writeJsonFile(ctx, `packs/${clean.name}.json`, clean);
-  const index = await readJsonFile(ctx, PACKS_INDEX_FILE, {});
-  index[clean.name] = summarizePack(clean);
-  await writeJsonFile(ctx, PACKS_INDEX_FILE, index);
-  try {
-    await host.request("plugin.fleet-model-matrix.save_pack", { pack: clean, overwrite: true }, 8e3);
-  } catch {
+  checkRouteInputs(clean);
+  const invalid = validatePack(clean).find((issue) => issue.severity === "error");
+  if (invalid || clean.name !== pack.name) throw new Error(invalid?.message || "Invalid preset name.");
+  const reply = await mutateStoredPack(paths, "save_pack", { pack: withoutProviderBindings(clean), overwrite: true });
+  let saved = clean;
+  if (reply) {
+    if (!namedPack(reply.pack, clean.name) || !Number.isFinite(revision(reply.pack))) {
+      throw new Error("Preset save did not return a matching revision.");
+    }
+    checkRouteInputs(reply.pack);
+    const canonical = normalizePack(reply.pack);
+    checkRouteInputs(canonical);
+    saved = restoreLocalBindings(canonical, clean, reply.pack);
   }
-  return clean;
+  const { index } = await localPackIndex(ctx, paths);
+  paths.check();
+  await writeJsonFile(ctx, file, saved);
+  paths.check();
+  index.set(saved.name, summarizePack(saved));
+  await writeJsonFile(ctx, paths.index, Object.fromEntries(index));
+  paths.check();
+  return saved;
 }
 async function deleteStoredPack(ctx, name) {
-  const index = await readJsonFile(ctx, PACKS_INDEX_FILE, {});
-  delete index[name];
-  await writeJsonFile(ctx, PACKS_INDEX_FILE, index);
-  ctx.storage.remove(`files_fallback:packs/${name}.json`);
-  const flat = toFlatDataFilename(`packs/${name}.json`);
-  if (typeof ctx.files?.trash === "function") {
-    try {
-      await ctx.files.trash("data", flat);
-    } catch {
-    }
-  } else if (typeof ctx.files?.delete === "function") {
-    try {
-      await ctx.files.delete("data", `packs/${name}.json`);
-    } catch {
-    }
-  }
+  const paths = await packFiles();
+  const file = paths.file(name);
+  const reply = await mutateStoredPack(paths, "delete_pack", { name });
+  if (reply && typeof reply.deleted !== "boolean") throw new Error("Preset deletion was not confirmed.");
+  const { index } = await localPackIndex(ctx, paths);
+  const prior = index.get(name) ?? await localPack(ctx, paths, name);
+  paths.check();
+  index.delete(name);
+  await writeJsonFile(ctx, paths.index, Object.fromEntries(index));
+  paths.check();
+  let removed = !ctx.files;
   try {
-    await host.request("plugin.fleet-model-matrix.delete_pack", { name }, 8e3);
+    if (typeof ctx.files?.trash === "function") removed = (await ctx.files.trash("data", toFlatDataFilename(file))).ok;
+    else if (typeof ctx.files?.delete === "function") {
+      await ctx.files.delete("data", file);
+      removed = true;
+    }
   } catch {
   }
+  paths.check();
+  const key = `files_fallback:${file}`;
+  if (removed) ctx.storage.remove(key);
+  else if (prior) ctx.storage.set(key, { deletedThrough: prior.updated_at ?? "" });
 }
 var pendingSnapshotIndexWrite = Promise.resolve();
 async function saveClientSnapshot(ctx, snap) {
@@ -2436,39 +3299,45 @@ function loadTargetGroups(ctx) {
 function saveTargetGroups(ctx, groups) {
   ctx.storage.set(TARGET_GROUPS_STORAGE_KEY, groups);
 }
+function activePackKey() {
+  const owner = packOwner();
+  return owner.connectionId === "local" && owner.profile === "default" ? ACTIVE_PACK_STORAGE_KEY : `${ACTIVE_PACK_STORAGE_KEY}:${JSON.stringify(owner)}`;
+}
 function setStoredActivePackName(ctx, name) {
-  ctx.storage.set(ACTIVE_PACK_STORAGE_KEY, name);
+  ctx.storage.set(activePackKey(), name);
 }
-function preserveApiKey(incoming, existing) {
-  if (!isPlainObject(existing)) return;
-  const existingKey = existing.api_key;
-  if (typeof existingKey !== "string" || !existingKey) return;
-  const incKey = incoming.api_key;
-  if (incKey === void 0 || incKey === null || incKey === "") {
-    incoming.api_key = existingKey;
+function delegationRows(value, field) {
+  const rows = /* @__PURE__ */ new Map();
+  if (value === void 0) return rows;
+  if (!Array.isArray(value)) throw new Error(`Expected a list of delegation ${field}.`);
+  for (const row of value) {
+    if (!isPlainObject(row) || typeof row.name !== "string" || !row.name.trim() || rows.has(row.name.trim())) {
+      throw new Error(`Delegation ${field} require unique, nonempty names.`);
+    }
+    rows.set(row.name.trim(), row);
   }
+  return rows;
 }
-function preserveFallbackChainKeys(incoming, existing) {
-  if (!Array.isArray(existing)) return;
-  const keyByPair = /* @__PURE__ */ new Map();
-  for (const item of existing) {
-    if (isPlainObject(item) && typeof item.api_key === "string" && item.api_key) {
-      const pair = `${String(item.provider ?? "").trim()}::${String(item.model ?? "").trim()}`;
-      if (!keyByPair.has(pair)) keyByPair.set(pair, item.api_key);
+function mergeDelegationRows(field, current, incoming, patch) {
+  const existing = delegationRows(current, field);
+  const result = patch ? new Map(existing) : /* @__PURE__ */ new Map();
+  for (const [name, row] of delegationRows(incoming, field)) {
+    const old = existing.get(name);
+    if (field === "options") {
+      const option = mergeRoute("option", old ?? {}, row, !patch);
+      if (old && Array.isArray(row.fallback_providers)) {
+        option.fallback_providers = mergeFallbacks(old.fallback_providers, row.fallback_providers, "replace");
+      }
+      result.set(name, option);
+    } else if (field === "presets") {
+      result.set(name, { ...row, options: mergeDelegationRows("options", old?.options, row.options, false) });
+    } else {
+      result.set(name, patch ? { ...old, ...row } : row);
     }
   }
-  for (const item of incoming) {
-    if (!isPlainObject(item)) continue;
-    const pair = `${String(item.provider ?? "").trim()}::${String(item.model ?? "").trim()}`;
-    const existingKey = keyByPair.get(pair);
-    if (existingKey && (!item.api_key || item.api_key === "")) {
-      item.api_key = existingKey;
-    } else if (!existingKey && item.api_key === "") {
-      delete item.api_key;
-    }
-  }
+  return [...result.values()];
 }
-function buildTierBSectionCommands(pack, effectiveScope, rawBefore) {
+function buildSectionCommands(pack, effectiveScope, rawBefore) {
   const commands = [];
   if (effectiveScope.auxiliary) {
     const curAux = isPlainObject(rawBefore.auxiliary) ? deepClone(rawBefore.auxiliary) : {};
@@ -2486,68 +3355,39 @@ function buildTierBSectionCommands(pack, effectiveScope, rawBefore) {
     for (const [slotKey, slotVal] of Object.entries(packAux)) {
       if (AUX_GLOBAL_KEYS.has(slotKey) || !isPlainObject(slotVal)) continue;
       const existingSlot = isPlainObject(curAux[slotKey]) ? curAux[slotKey] : void 0;
-      const mergedSlot = pack.merge_mode.auxiliary === "patch" && existingSlot ? { ...deepClone(existingSlot) } : {};
-      for (const [k, v] of Object.entries(slotVal)) {
-        if (k === "api_key" && (v === "" || v === null || v === void 0)) continue;
-        if (v !== void 0) mergedSlot[k] = deepClone(v);
-      }
-      preserveApiKey(mergedSlot, existingSlot);
-      if (Array.isArray(mergedSlot.fallback_chain) && existingSlot) {
-        preserveFallbackChainKeys(mergedSlot.fallback_chain, existingSlot.fallback_chain);
-      }
-      if (mergedSlot.api_key === "") delete mergedSlot.api_key;
-      nextAux[slotKey] = mergedSlot;
+      nextAux[slotKey] = mergeRoute("auxiliary", existingSlot ?? {}, slotVal, pack.merge_mode.auxiliary === "replace");
     }
     commands.push({ key: "auxiliary", value: nextAux, force: true });
   }
   if (effectiveScope.delegation) {
     const curDel = isPlainObject(rawBefore.delegation) ? deepClone(rawBefore.delegation) : {};
-    const d = deepClone(pack.delegation);
-    const nextDel = { ...curDel };
-    for (const [k, v] of Object.entries(d)) {
-      if (k === "backends") continue;
-      if (k === "api_key" && (v === "" || v === null || v === void 0)) continue;
-      if (k === "provider" && v === "auto") {
-        nextDel.provider = "";
-        continue;
+    const { backends, ...fields } = deepClone(pack.delegation);
+    const nextDel = mergeRoute("delegation", curDel, fields);
+    if (nextDel.provider === "auto") nextDel.provider = "";
+    const curBackends = isPlainObject(curDel.backends) ? curDel.backends : {};
+    const patch = pack.merge_mode.delegation === "patch";
+    const templates = patch ? normalizeDelegation({}).backends : void 0;
+    const mm = backends?.model_map;
+    if (isPlainObject(mm) && !settingsMatch(mm, templates?.model_map)) {
+      const prior = isPlainObject(curBackends.model_map) ? curBackends.model_map : {};
+      const next = { ...prior, ...mm };
+      for (const field of ["options", "presets"]) {
+        if (!patch || field in mm) next[field] = mergeDelegationRows(field, prior[field], mm[field], patch);
       }
-      if (v !== void 0) nextDel[k] = deepClone(v);
-    }
-    preserveApiKey(nextDel, curDel);
-    if (Array.isArray(nextDel.fallback_providers)) {
-      preserveFallbackChainKeys(nextDel.fallback_providers, curDel.fallback_providers);
-    }
-    const curBackends = isPlainObject(curDel.backends) ? deepClone(curDel.backends) : {};
-    const incBackends = isPlainObject(d.backends) ? d.backends : {};
-    if (isPlainObject(incBackends.model_map)) {
-      const curMM = isPlainObject(curBackends.model_map) ? curBackends.model_map : {};
-      const incMM = deepClone(incBackends.model_map);
-      const curOpts = Array.isArray(curMM.options) ? curMM.options : [];
-      const secretByRoute = /* @__PURE__ */ new Map();
-      for (const bo of curOpts) {
-        if (isPlainObject(bo) && typeof bo.name === "string") secretByRoute.set(bo.name, bo);
+      for (const field of ["default", "active_preset"]) {
+        if (!patch || field in mm) next[field] = String(mm[field] ?? "").trim();
       }
-      const incOpts = Array.isArray(incMM.options) ? incMM.options : [];
-      for (const opt of incOpts) {
-        if (!isPlainObject(opt)) continue;
-        const ex = typeof opt.name === "string" ? secretByRoute.get(opt.name) : void 0;
-        preserveApiKey(opt, ex);
-        if (opt.api_key === "") delete opt.api_key;
-        if (Array.isArray(opt.fallback_providers) && ex) {
-          preserveFallbackChainKeys(opt.fallback_providers, ex.fallback_providers);
-        }
-      }
-      if (pack.merge_mode.delegation === "patch") {
-        const incNames = new Set(incOpts.filter(isPlainObject).map((o) => String(o.name ?? "")));
-        const kept = curOpts.filter((o) => isPlainObject(o) && !incNames.has(String(o.name ?? "")));
-        incMM.options = [...kept, ...incOpts];
-      }
-      curBackends.model_map = incMM;
+      curBackends.model_map = next;
     }
-    if (isPlainObject(incBackends.profile_routes)) {
-      curBackends.profile_routes = deepClone(incBackends.profile_routes);
+    const routes2 = backends?.profile_routes;
+    if (isPlainObject(routes2) && !settingsMatch(routes2, templates?.profile_routes)) {
+      const prior = isPlainObject(curBackends.profile_routes) ? curBackends.profile_routes : {};
+      const next = patch ? { ...prior } : { ...routes2 };
+      if ("profiles" in routes2) next.profiles = mergeDelegationRows("profiles", prior.profiles, routes2.profiles, patch);
+      if (patch && "default" in routes2) next.default = String(routes2.default ?? "").trim();
+      curBackends.profile_routes = next;
     }
-    nextDel.backends = curBackends;
+    if (Object.keys(curBackends).length) nextDel.backends = curBackends;
     commands.push({ key: "delegation", value: nextDel, force: true });
   }
   if (effectiveScope.moa) {
@@ -2563,26 +3403,20 @@ function buildTierBSectionCommands(pack, effectiveScope, rawBefore) {
   }
   if (effectiveScope.model && pack.model) {
     const curM = isPlainObject(rawBefore.model) ? deepClone(rawBefore.model) : {};
-    const nextM = pack.merge_mode.model === "replace" ? deepClone(pack.model) : { ...curM, ...deepClone(pack.model) };
-    preserveApiKey(nextM, curM);
-    if (nextM.api_key === "") delete nextM.api_key;
+    const nextM = mergeRoute("model", curM, deepClone(pack.model), pack.merge_mode.model === "replace");
     commands.push({ key: "model", value: nextM, force: true });
   }
   if (effectiveScope.fallback_providers && pack.fallback_providers) {
-    const nextFb = deepClone(stripSecrets(pack.fallback_providers));
-    preserveFallbackChainKeys(nextFb, rawBefore.fallback_providers);
+    const nextFb = mergeFallbacks(rawBefore.fallback_providers, pack.fallback_providers, pack.merge_mode.fallback_providers);
     commands.push({ key: "fallback_providers", value: nextFb, force: true });
   }
   if (effectiveScope.providers && pack.providers) {
     const curP = isPlainObject(rawBefore.providers) ? deepClone(rawBefore.providers) : {};
     const cleanStubs = sanitizeProviderStubs(pack.providers) ?? {};
     const nextP = pack.merge_mode.providers === "replace" ? {} : curP;
-    for (const [slug, stub] of Object.entries(cleanStubs)) {
-      const ex = isPlainObject(curP[slug]) ? curP[slug] : void 0;
-      const merged = pack.merge_mode.providers === "patch" && ex ? { ...deepClone(ex), ...deepClone(stub) } : deepClone(stub);
-      preserveApiKey(merged, ex);
-      if (merged.api_key === "") delete merged.api_key;
-      nextP[slug] = merged;
+    for (const [slug2, stub] of Object.entries(cleanStubs)) {
+      const ex = isPlainObject(curP[slug2]) ? curP[slug2] : void 0;
+      nextP[slug2] = pack.merge_mode.providers === "patch" && ex ? mergeStub(slug2, ex, stub) : deepClone(stub);
     }
     commands.push({ key: "providers", value: nextP, force: true });
   }
@@ -2607,29 +3441,50 @@ function settingsMatch(a, b) {
   }
   return false;
 }
-function protectedConfigKey(key) {
-  const leaf = key.toLowerCase().replaceAll("-", "_");
-  return PRESERVED_SECRET_FIELDS.has(leaf) || /^(?:key|apikey|passwd|authorization|bearer|jwt|headers|key_env|api_key_env)$/.test(leaf) || /_(?:key|token|secret|password)$/.test(leaf);
+function tierBSettings(source) {
+  let changed = false;
+  function route(row) {
+    if (!isPlainObject(row)) return row;
+    const headers = row.headers;
+    const emptyHeaders = isPlainObject(headers) && Object.getPrototypeOf(headers) === Object.prototype && Reflect.ownKeys(headers).length === 0;
+    if (row.api_key !== "" && !emptyHeaders) return row;
+    const copy = { ...row };
+    if (row.api_key === "") delete copy.api_key;
+    if (emptyHeaders) delete copy.headers;
+    changed = true;
+    return copy;
+  }
+  const next = { ...source };
+  if (isPlainObject(source.model)) next.model = route(source.model);
+  if (isPlainObject(source.auxiliary)) {
+    next.auxiliary = Object.fromEntries(Object.entries(source.auxiliary).map(([slot, row]) => [slot, AUX_GLOBAL_KEYS.has(slot) ? row : route(row)]));
+  }
+  if (Array.isArray(source.fallback_providers)) next.fallback_providers = source.fallback_providers.map(route);
+  return changed ? next : source;
 }
-function hasProtectedConfig(value) {
-  if (Array.isArray(value)) return value.some(hasProtectedConfig);
+function hasProtectedConfig(value, path = "") {
+  if (Array.isArray(value)) return value.some((item) => hasProtectedConfig(item));
   if (isPlainObject(value)) {
-    return Object.entries(value).some(([key, child]) => protectedConfigKey(key) || hasProtectedConfig(child));
+    const stub = /^providers\.([^.]+)$/.exec(path)?.[1];
+    return Object.entries(value).some(([key, child]) => {
+      if (stub && safeStubAlias(stub, value, key)) return hasProtectedConfig(child);
+      return bindingKey(key) || hasProtectedConfig(child, path === "providers" ? `providers.${key}` : "");
+    });
   }
   return typeof value === "string" && /\*{3}|\[redacted|⟨redacted|\$\{|^[^\s]{4}\.\.\.[^\s]{4}$|:\/\/[^/\s]+@|[?&](?:[^=&]*key|[^=&]*token|[^=&]*secret|password)=/i.test(value);
 }
 function validTierBPath(key) {
   const [plane, ...parts] = key.split(".");
-  return TIER_B_PLANES.includes(plane) && parts.every((part) => SAFE_CONFIG_SEGMENT.test(part) && !protectedConfigKey(part) && !["__proto__", "constructor", "prototype"].includes(part));
+  return TIER_B_PLANES.includes(plane) && parts.every((part) => SAFE_CONFIG_SEGMENT.test(part) && !bindingKey(part) && !["__proto__", "constructor", "prototype"].includes(part));
 }
 function planTierBChanges(key, before, after) {
   if (settingsMatch(before, after)) return [];
   const leaf = key.split(".").at(-1) ?? "";
-  if (protectedConfigKey(leaf) && (before === "" || before == null) && (after === "" || after == null)) return [];
-  if (validTierBPath(key) && !hasProtectedConfig(before) && !hasProtectedConfig(after)) {
+  if (bindingKey(leaf) && (before === "" || before == null) && (after === "" || after == null)) return [];
+  if (validTierBPath(key) && !hasProtectedConfig(before, key) && !hasProtectedConfig(after, key)) {
     return [{ key, before, after }];
   }
-  if (validTierBPath(key) && isPlainObject(before) && isPlainObject(after) && settingsMatch(before.provider, after.provider) && settingsMatch(before.base_url, after.base_url)) {
+  if (validTierBPath(key) && isPlainObject(before) && isPlainObject(after) && settingsMatch(before.provider, after.provider) && settingsMatch(before.base_url, after.base_url) && settingsMatch(before.api_mode, after.api_mode)) {
     const keys = /* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(after)]);
     if ([...keys].every((part) => SAFE_CONFIG_SEGMENT.test(part))) {
       return [...keys].flatMap((part) => planTierBChanges(`${key}.${part}`, before[part], after[part]));
@@ -2638,7 +3493,7 @@ function planTierBChanges(key, before, after) {
   throw new Error(`Tier B cannot safely change ${key} because it contains credentials or redacted values.`);
 }
 function tierBValueAt(config, key) {
-  let value = config;
+  let value = tierBSettings(config);
   for (const part of key.split(".")) {
     if (!isPlainObject(value) || !Object.hasOwn(value, part)) return void 0;
     value = value[part];
@@ -2678,6 +3533,9 @@ async function readTierBState(target, checkProjection = false) {
   );
   const config = res?.config;
   if (!isPlainObject(config)) throw new Error("Target config could not be read.");
+  if (failedPackRpc(res) || res.redacted || res.masked || res.hidden || res.projection || res.projected || res.complete === false || res.profile !== void 0 && res.profile !== target.targetProfile) {
+    throw new Error("Tier B requires a complete target config read.");
+  }
   if (checkProjection && !TIER_B_PLANES.some((plane) => Object.hasOwn(config, plane))) {
     const legacy = await host.requestProfile(
       route,
@@ -2692,22 +3550,105 @@ async function readTierBState(target, checkProjection = false) {
   return { config, mtime };
 }
 function tierBCliArgs(route, key, value) {
-  if (!validTierBPath(key) || hasProtectedConfig(value)) throw new Error(`Unsafe Tier-B config path ${key}.`);
+  if (!validTierBPath(key) || hasProtectedConfig(value, key)) throw new Error(`Unsafe Tier-B config path ${key}.`);
   const prefix = ["-p", route.targetProfile, "config"];
   if (value === void 0) return [...prefix, "unset", key];
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
   return [...prefix, "set", "--force", ...serialized.startsWith("-") ? ["--"] : [], key, serialized];
 }
-async function applyTierBChanges(target, changes, state, direction) {
+function checkTierBRecoveryContext(config, changes, context = []) {
+  const incomplete = new Error("Tier B requires a complete target config read.");
+  const object = (value) => {
+    if (!isPlainObject(value)) throw incomplete;
+    return value;
+  };
+  function routes2(value) {
+    if (!Array.isArray(value)) throw incomplete;
+    for (const item of value) route(item);
+  }
+  function route(value) {
+    const row = object(value);
+    for (const key of ["provider", "base_url", "api_mode"]) {
+      if (key in row && (typeof row[key] !== "string" || hasProtectedConfig(row[key]))) throw incomplete;
+    }
+    if ("api_key" in row && typeof row.api_key !== "string" || "headers" in row && !isPlainObject(row.headers) || Object.keys(row).some((key) => bindingKey(key) && !protectedConfigKey(key))) throw incomplete;
+    if (row.fallback_chain != null) routes2(row.fallback_chain);
+    if (row.fallback_providers != null) routes2(row.fallback_providers);
+    return row;
+  }
+  if (context.some((plane) => !Object.hasOwn(config, plane))) throw incomplete;
+  if ("providers" in config) {
+    for (const stub of Object.values(object(config.providers))) route(stub);
+  }
+  if (!changes.some((change) => change.key.split(".")[0] === "providers")) return;
+  if ("model" in config) route(config.model);
+  if ("fallback_providers" in config) routes2(config.fallback_providers);
+  if ("auxiliary" in config) {
+    for (const [name, slot] of Object.entries(object(config.auxiliary))) if (!AUX_GLOBAL_KEYS.has(name)) route(slot);
+  }
+  if ("delegation" in config) {
+    const { backends } = route(config.delegation);
+    const map = backends === void 0 ? void 0 : object(backends).model_map;
+    if (map !== void 0) {
+      const mm = object(map);
+      for (const group of [mm, ...delegationRows(mm.presets, "presets").values()]) {
+        for (const option of delegationRows(group.options, "options").values()) route(option);
+      }
+    }
+  }
+  if ("moa" in config) {
+    const moa = object(config.moa);
+    const presets = moa.presets === void 0 ? [] : Object.values(object(moa.presets)).map(object);
+    for (const block of [moa, ...presets]) {
+      if ("aggregator" in block) route(block.aggregator);
+      if ("reference_models" in block) routes2(block.reference_models);
+    }
+  }
+}
+function tierBRestoreStep(config, change) {
+  const { key, before, after } = change;
+  const current = tierBValueAt(config, key);
+  if (settingsMatch(current, before)) return config;
+  if (!settingsMatch(current, after) || !tierBAddressIsUnambiguous(config, key)) {
+    throw new Error(`Cannot restore ${key} because it changed after the snapshot.`);
+  }
+  const next = { ...config };
+  const parts = key.split(".");
+  const leaf = parts.pop();
+  let parent = next;
+  for (const part of parts) {
+    const child = parent[part];
+    if (!isPlainObject(child)) throw new Error("Ambiguous Tier B config path.");
+    const copy = { ...child };
+    parent[part] = copy;
+    parent = copy;
+  }
+  if (before === void 0) delete parent[leaf];
+  else parent[leaf] = before;
+  return next;
+}
+function tierBRoutesMatch(actual, expected) {
+  const live = tierBSettings(actual);
+  return TIER_B_PLANES.every((plane) => settingsMatch(live[plane], expected[plane]));
+}
+async function applyTierBChanges(target, changes, state, direction, onWrite) {
+  const recovery = direction === "rollback" && normalizePack({ scope: { auxiliary: false, delegation: false, moa: false } });
+  let projected = tierBSettings(state.config);
   const commands = changes.map((change) => {
     const before = direction === "push" ? change.before : change.after;
     const after = direction === "push" ? change.after : change.before;
-    return { key: change.key, before, after, argv: tierBCliArgs(target.route, change.key, after) };
+    const argv = tierBCliArgs(target.route, change.key, after);
+    if (recovery) {
+      const next = tierBRestoreStep(projected, change);
+      if (next !== projected) checkDestinations(projected, next, "B", recovery);
+      projected = next;
+    }
+    return { key: change.key, before, after, argv, expected: recovery && projected };
   });
   for (const command of commands) {
     const plane = command.key.split(".")[0];
     const fresh = await readTierBState(target, true);
-    if (fresh.mtime !== state.mtime || !settingsMatch(fresh.config[plane], state.config[plane])) {
+    if (fresh.mtime !== state.mtime || (recovery ? !tierBRoutesMatch(fresh.config, tierBSettings(state.config)) : !settingsMatch(fresh.config[plane], state.config[plane]))) {
       throw new Error(`Target config changed before writing ${command.key}.`);
     }
     state = fresh;
@@ -2717,6 +3658,7 @@ async function applyTierBChanges(target, changes, state, direction) {
       throw new Error(`Target config changed before writing ${command.key}.`);
     }
     let result;
+    onWrite?.();
     try {
       result = await host.requestProfile(
         resolveRouteArg(target.route),
@@ -2730,7 +3672,7 @@ async function applyTierBChanges(target, changes, state, direction) {
     }
     if (result?.blocked || result?.code !== 0) throw new Error(`Tier-B CLI refused the write for ${command.key}.`);
     state = await readTierBState(target, true);
-    if (!settingsMatch(tierBValueAt(state.config, command.key), command.after)) {
+    if (!settingsMatch(tierBValueAt(state.config, command.key), command.after) || command.expected && !tierBRoutesMatch(state.config, command.expected)) {
       throw new Error(`Readback verification failed for ${command.key}.`);
     }
   }
@@ -2739,45 +3681,100 @@ async function applyTierBChanges(target, changes, state, direction) {
   }
   return state;
 }
+function planTarget(pack, before, tier) {
+  if (tier === "B") {
+    before = tierBSettings(before);
+    pack = tierBSettings(pack);
+  }
+  const commands = buildSectionCommands(pack, pack.scope, before);
+  const sections = Object.fromEntries(commands.map(({ key, value }) => [key, value]));
+  const after = { ...before, ...sections };
+  const moved = checkDestinations(before, after, tier, pack);
+  const changes = tier === "B" ? commands.flatMap(({ key, value }) => planTierBChanges(key, before[key], value)) : [];
+  for (const change of changes) {
+    if (!tierBAddressIsUnambiguous(before, change.key)) throw new Error("Ambiguous Tier B config path.");
+  }
+  const resolved = { ...pack, ...sections };
+  if (tier === "B" && pack.scope.delegation) resolved.delegation = normalizeDelegation(after.delegation);
+  return { moved, changes, before, after, resolved };
+}
+function reviewedSettingsChanged(inspection, config, scope) {
+  return TIER_B_PLANES.some((plane) => {
+    const dependency = inspection.tier === "B" && (scope.providers || plane === "providers");
+    if (!scope[plane] && !dependency) return false;
+    const context = plane === "providers" ? "providers" : void 0;
+    return !settingsMatch(stripSecrets(config[plane], context), stripSecrets(inspection.rawConfig[plane], context));
+  });
+}
 async function previewTargetChanges(inspection, pack, decision) {
-  const { pack: proposed, effectiveScope } = computeTargetPackView(pack, decision);
+  const { pack: proposed, effectiveScope } = targetView(inspection, pack, decision);
   if (!Object.values(effectiveScope).some(Boolean)) return [];
+  const invalid = validatePack(proposed).find((issue) => issue.severity === "error");
+  if (invalid) throw new Error(invalid.message);
+  const plan = planTarget(proposed, inspection.rawConfig, inspection.tier);
   if (inspection.tier === "B") {
-    const diff = buildStructuralDiff(inspection.rawConfig, proposed, effectiveScope);
+    if (plan.before !== inspection.rawConfig) {
+      const live = await readTierBState(inspection.target, true);
+      if (live.mtime !== inspection.mtime || reviewedSettingsChanged(inspection, live.config, effectiveScope)) {
+        throw new Error("Target config changed since inspection. Refresh and retry.");
+      }
+      planTarget(proposed, live.config, "B");
+    }
+    const diff = buildStructuralDiff(stripSecrets(plan.before), stripSecrets(plan.resolved), effectiveScope);
     return [...diff.changed, ...diff.added, ...diff.removed];
   }
-  const target = inspection.target;
-  const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
+  const release = await retainRouteSocket(inspection.target.route, { spawnPriority: "foreground" });
   try {
-    const result = await host.requestProfile(resolveRouteArg(target.route), "plugin.fleet-model-matrix.preview_pack", {
-      profile: target.targetProfile,
-      pack: proposed,
-      scope: effectiveScope,
-      merge_mode: proposed.merge_mode
-    }, 15e3, { spawnPriority: "foreground" });
-    if (!result?.ok || !result.diff) {
-      throw new Error(result?.detail || result?.managed_error || result?.issues?.[0]?.message || "Could not preview changes. Refresh the agent and try again.");
-    }
-    if (!Number.isFinite(result.mtime) || result.mtime !== inspection.mtime) {
-      throw new Error("Settings changed since the last scan. Refresh agents before applying.");
-    }
-    const rows = [];
-    for (const kind of ["changed", "added", "removed"]) {
-      for (const row of result.diff[kind]) {
-        rows.push({
-          plane: row.section,
-          path: row.path,
-          kind,
-          before: stripSecrets(row.before),
-          after: stripSecrets(row.after)
-        });
-      }
-    }
-    if (rows.length !== result.diff.total_changes) throw new Error("Incomplete change preview. Refresh agents.");
-    return rows;
+    return await previewTierA(inspection, proposed, plan);
   } finally {
     release();
   }
+}
+async function requireRouteGuard(target) {
+  const scope = { auxiliary: false, delegation: false, moa: false, model: true, providers: false, fallback_providers: false };
+  const probe = await host.requestProfile(resolveRouteArg(target.route), "plugin.fleet-model-matrix.preview_pack", {
+    profile: target.targetProfile,
+    scope,
+    pack: { name: "route-guard-check", version: 1, scope, model: { default: "" } }
+  }, 15e3, TIER_B_FOREGROUND);
+  if (probe?.ok !== false || probe.code !== "routing_credential_conflict" || !probe.issues?.some((issue) => issue.severity === "error" && issue.code === "invalid_route_binding" && issue.path === "model.provider")) {
+    throw new Error("Update Fleet Model Matrix on this target before switching provider or endpoint. Route guards not confirmed.");
+  }
+}
+async function previewTierA(inspection, proposed, plan) {
+  const { target } = inspection;
+  if (plan.moved) await requireRouteGuard(target);
+  const result = await host.requestProfile(resolveRouteArg(target.route), "plugin.fleet-model-matrix.preview_pack", {
+    profile: target.targetProfile,
+    pack: rpcPack(proposed),
+    scope: proposed.scope,
+    merge_mode: proposed.merge_mode
+  }, 15e3, TIER_B_FOREGROUND);
+  if (result?.ok !== true || !result.diff) {
+    throw new Error(result?.detail || result?.managed_error || result?.issues?.[0]?.message || "Could not preview changes. Refresh the agent and try again.");
+  }
+  if (!Number.isFinite(result.mtime) || result.mtime !== inspection.mtime) {
+    throw new Error("Settings changed since the last scan. Refresh agents before applying.");
+  }
+  if (plan.moved) {
+    if (!isPlainObject(result.preview_after)) throw new Error("Missing provider route preview. Update the target.");
+    checkDestinations(inspection.rawConfig, plan.after, "A", proposed, result.preview_after);
+  }
+  const rows = [];
+  for (const kind of ["changed", "added", "removed"]) {
+    for (const row of result.diff[kind]) {
+      const context = row.section === "providers" ? "stub" : void 0;
+      rows.push({
+        plane: row.section,
+        path: row.path,
+        kind,
+        before: stripSecrets(row.before, context),
+        after: stripSecrets(row.after, context)
+      });
+    }
+  }
+  if (rows.length !== result.diff.total_changes) throw new Error("Incomplete change preview. Refresh agents.");
+  return rows;
 }
 async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
   const target = inspection.target;
@@ -2787,7 +3784,6 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
   if (!inspection.ok) {
     return { targetKey: target.key, handle: target.handle, status: "error", message: inspection.error || "Target offline" };
   }
-  const { pack: targetPack, effectiveScope } = computeTargetPackView(pack, decision);
   const blocker = evaluateTargetPreflight(
     inspection,
     pack,
@@ -2796,15 +3792,30 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
     opts
   ).find((issue) => issue.severity === "error");
   if (blocker) {
-    return { targetKey: target.key, handle: target.handle, status: "error", message: blocker.message };
+    return { targetKey: target.key, handle: target.handle, status: "error", tier: inspection.tier, message: blocker.message };
   }
-  const enabledPlanes = Object.keys(effectiveScope).filter((p) => effectiveScope[p]);
+  const { pack: targetPack, effectiveScope } = targetView(inspection, pack, decision);
+  const enabledPlanes = TIER_B_PLANES.filter((p) => effectiveScope[p]);
   if (enabledPlanes.length === 0) {
     return { targetKey: target.key, handle: target.handle, status: "skipped", message: "All planes skipped for this target" };
   }
   const routeArg = resolveRouteArg(target.route);
   const release = await retainRouteSocket(target.route, { spawnPriority: "foreground" });
   try {
+    if (inspection.tier === "B" && !tierBRouteMatches(target)) throw new Error("Tier-B route does not match the selected target.");
+    let live = inspection.tier === "B" ? await readTierBState(target, true) : { config: inspection.rawConfig, mtime: inspection.mtime };
+    const drifted = () => reviewedSettingsChanged(inspection, live.config, effectiveScope);
+    if (live.mtime !== inspection.mtime || drifted()) {
+      return {
+        targetKey: target.key,
+        handle: target.handle,
+        status: "conflict",
+        tier: inspection.tier,
+        message: "Target config changed since preview. Refresh and retry."
+      };
+    }
+    let plan = planTarget(targetPack, live.config, inspection.tier);
+    if (inspection.tier === "A" && plan.moved) await previewTierA(inspection, targetPack, plan);
     let enabledPlugins = [];
     if (opts?.autoEnablePlugins === true) {
       const requiredPlugins = detectRequiredPluginsForPack(
@@ -2827,7 +3838,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           { spawnPriority: "foreground" }
         );
         if (refreshed?.ok !== true || refreshed.profile !== target.targetProfile || typeof refreshed.mtime !== "number" || !Number.isFinite(refreshed.mtime) || refreshed.managed || enabledPlanes.some(
-          (plane) => !Object.hasOwn(refreshed, plane) || !settingsMatch(stripSecrets(refreshed[plane]), inspection.rawConfig[plane]) || Array.isArray(refreshed.locked_sections) && refreshed.locked_sections.includes(plane)
+          (plane) => !Object.hasOwn(refreshed, plane) || !settingsMatch(stripSecrets(refreshed[plane], plane === "providers" ? "providers" : void 0), inspection.rawConfig[plane]) || Array.isArray(refreshed.locked_sections) && refreshed.locked_sections.includes(plane)
         )) {
           return {
             targetKey: target.key,
@@ -2841,8 +3852,19 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           throw new Error("Advanced delegation is not active yet. Reload the agent and try again.");
         }
         expectedMtime = refreshed.mtime;
+        if (plan.moved) await previewTierA({ ...inspection, mtime: expectedMtime }, targetPack, plan);
       } else {
-        expectedMtime = (await readTierBState(target, true)).mtime;
+        live = await readTierBState(target, true);
+        if (drifted()) {
+          return {
+            targetKey: target.key,
+            handle: target.handle,
+            status: "conflict",
+            tier: "B",
+            message: "Settings changed during plugin activation. Refresh agents."
+          };
+        }
+        plan = planTarget(targetPack, live.config, "B");
       }
     }
     const syncedMsg = enabledPlugins.length > 0 ? `Synced (enabled ${enabledPlugins.join(", ")})` : "Synced";
@@ -2853,7 +3875,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           "plugin.fleet-model-matrix.apply_pack",
           {
             profile: target.targetProfile,
-            pack: targetPack,
+            pack: rpcPack(targetPack),
             expected_mtime: expectedMtime,
             merge_mode: targetPack.merge_mode,
             scope: effectiveScope,
@@ -2903,23 +3925,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
         };
       }
     }
-    if (!tierBRouteMatches(target)) throw new Error("Tier-B route does not match the selected target.");
-    const live = await readTierBState(target, true);
-    const drifted = enabledPlanes.some((plane) => !settingsMatch(
-      stripSecrets(live.config[plane]),
-      stripSecrets(inspection.rawConfig[plane])
-    ));
-    if (live.mtime !== expectedMtime || drifted) {
-      return {
-        targetKey: target.key,
-        handle: target.handle,
-        status: "conflict",
-        tier: "B",
-        message: "Target config changed since preview. Refresh and retry."
-      };
-    }
-    const commands = buildTierBSectionCommands(targetPack, effectiveScope, live.config);
-    const changes = commands.flatMap(({ key, value }) => planTierBChanges(key, live.config[key], value));
+    const { changes, resolved } = plan;
     if (changes.length === 0) {
       return {
         targetKey: target.key,
@@ -2943,12 +3949,13 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
       mtime_before: live.mtime,
       sections: {},
       had_keys: [...new Set(changes.map((change) => change.key.split(".")[0]))],
-      tier_b_changes: changes
+      tier_b_changes: changes,
+      tier_b_context: TIER_B_PLANES.filter((plane) => (effectiveScope.providers || plane === "providers") && Object.hasOwn(live.config, plane))
     };
     await saveClientSnapshot(ctx, snap);
     try {
       const after = await applyTierBChanges(target, changes, live, "push");
-      const remainingDiff = buildStructuralDiff(after.config, targetPack, effectiveScope);
+      const remainingDiff = buildStructuralDiff(tierBSettings(after.config), resolved, effectiveScope);
       if (remainingDiff.total_changes > 0) {
         throw new Error(`Readback verification found ${remainingDiff.total_changes} remaining difference(s).`);
       }
@@ -3066,19 +4073,15 @@ async function rollbackSnapshot(snapshot, targets) {
     }
     const changes = snapshot.tier_b_changes;
     if (!Array.isArray(changes) || changes.length === 0 || changes.some(
-      (change) => !change || typeof change.key !== "string" || !validTierBPath(change.key) || hasProtectedConfig(change.before) || hasProtectedConfig(change.after) || settingsMatch(change.before, change.after)
+      (change) => !change || typeof change.key !== "string" || !validTierBPath(change.key) || hasProtectedConfig(change.before, change.key) || hasProtectedConfig(change.after, change.key) || settingsMatch(change.before, change.after)
     )) {
       return { ok: false, message: "This Tier-B snapshot lacks safe before-and-after values for rollback." };
     }
     const state = await readTierBState(target, true);
-    for (const change of changes) {
-      const current = tierBValueAt(state.config, change.key);
-      if (!settingsMatch(current, change.before) && !settingsMatch(current, change.after)) {
-        return { ok: false, message: `Cannot restore ${change.key} because it changed after the snapshot.` };
-      }
-    }
-    restoreStarted = true;
-    await applyTierBChanges(target, [...changes].reverse(), state, "rollback");
+    checkTierBRecoveryContext(state.config, changes, snapshot.tier_b_context);
+    await applyTierBChanges(target, [...changes].reverse(), state, "rollback", () => {
+      restoreStarted = true;
+    });
     return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id} and verified the settings.` };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Rollback failed.";
@@ -3128,7 +4131,7 @@ import {
 import { useCallback, useMemo, useRef, useState } from "react";
 import { jsx, jsxs } from "react/jsx-runtime";
 function ModelSlotPicker({
-  provider,
+  provider: provider2,
   model,
   reasoningEffort = "",
   serviceTier = "",
@@ -3144,13 +4147,26 @@ function ModelSlotPicker({
   const [open, setOpen] = useState(false);
   const pickSeq = useRef(0);
   const normEffort = reasoningEffort === false ? "none" : reasoningEffort || "";
-  const isAuto = !provider || provider === "auto" || !model && allowAuto;
+  const isAuto = !explicitRoute(provider2, model);
+  const canReset = allowAuto && (model || provider2 && provider2 !== "auto");
   const closeMenu = useCallback(() => setOpen(false), []);
   const thinkingIssues = useMemo(() => {
     if (isAuto) return [];
-    return validateThinkingEffort(provider, model, normEffort, "reasoning_effort");
-  }, [isAuto, model, normEffort, provider]);
+    return validateThinkingEffort(provider2, model, normEffort, "reasoning_effort");
+  }, [isAuto, model, normEffort, provider2]);
   const controller = useMemo(() => {
+    const commit = (row, options = {}, token) => {
+      if (disabled || token !== void 0 && token !== pickSeq.current) return;
+      const route = explicitRoute(row?.provider, row?.model);
+      if (!route) return;
+      if (token === void 0) pickSeq.current += 1;
+      const tier = options.serviceTier ?? (options.fast === void 0 ? void 0 : options.fast ? "fast" : "normal");
+      onChange({
+        ...route,
+        reasoning_effort: clampThinkingEffort(route.provider, route.model, options.effort ?? normEffort),
+        ...allowSpeed && tier !== void 0 ? { service_tier: tier } : {}
+      });
+    };
     const ctrl = {
       allowSpeed,
       beginSelect: () => {
@@ -3158,49 +4174,26 @@ function ModelSlotPicker({
         return pickSeq.current;
       },
       current: {
-        provider: isAuto ? "" : provider,
+        provider: isAuto ? "" : provider2,
         model: isAuto ? "" : model,
         effort: normEffort,
         fast: serviceTier === "fast" || serviceTier === "ultrafast",
         serviceTier: serviceTier || void 0
       },
-      presetFor: () => ({
+      presetFor: (p, m) => p === provider2 && m === model ? {
         effort: normEffort || void 0,
         fast: serviceTier === "fast" || serviceTier === "ultrafast",
         serviceTier: serviceTier || void 0
-      }),
-      select: (selectedModel, selectedProvider) => {
-        const clamped = clampThinkingEffort(selectedProvider, selectedModel, normEffort);
-        onChange({
-          provider: selectedProvider,
-          model: selectedModel,
-          reasoning_effort: clamped,
-          service_tier: serviceTier
-        });
-      },
-      applyPreset: (preset, row) => {
-        const nextEffort = preset.effort ?? normEffort;
-        const clamped = clampThinkingEffort(row.provider, row.model, nextEffort);
-        onChange({
-          provider: row.provider,
-          model: row.model,
-          reasoning_effort: clamped,
-          service_tier: preset.serviceTier ?? (preset.fast ? "fast" : serviceTier)
-        });
-      },
+      } : {},
+      select: (model2, provider3, token) => commit({ provider: provider3, model: model2 }, {}, token),
+      applyPreset: (preset, row, token) => commit(row, preset, token),
       setOptions: (patch, row) => {
-        const nextEffort = patch.effort ?? normEffort;
-        const nextTier = patch.serviceTier !== void 0 ? patch.serviceTier : patch.fast !== void 0 ? patch.fast ? "fast" : "normal" : serviceTier;
-        onChange({
-          provider: row.provider || provider,
-          model: row.model || model,
-          reasoning_effort: nextEffort,
-          service_tier: nextTier
-        });
+        const currentOnly = row?.isActive && !row.provider && !row.model;
+        commit(currentOnly ? { provider: provider2, model } : row, patch);
       }
     };
     return ctrl;
-  }, [allowSpeed, isAuto, model, normEffort, onChange, provider, serviceTier]);
+  }, [allowSpeed, disabled, isAuto, model, normEffort, onChange, provider2, serviceTier]);
   return /* @__PURE__ */ jsxs("div", { className: "fmm-picker-row flex min-w-0 max-w-full items-center gap-1.5", children: [
     /* @__PURE__ */ jsxs(DropdownMenu, { onOpenChange: setOpen, open, children: [
       /* @__PURE__ */ jsx(DropdownMenuTrigger, { asChild: true, children: /* @__PURE__ */ jsxs(
@@ -3208,14 +4201,14 @@ function ModelSlotPicker({
         {
           "aria-label": label || "Select model",
           className: "fmm-slot-trigger",
-          title: isAuto ? void 0 : `${provider} / ${model}`,
+          title: isAuto ? void 0 : `${provider2} / ${model}`,
           "data-auto": isAuto ? "true" : "false",
           disabled,
           type: "button",
           children: [
             /* @__PURE__ */ jsx(Codicon, { name: isAuto ? "sparkle" : "symbol-class", size: "0.85rem" }),
             isAuto ? /* @__PURE__ */ jsx("span", { children: "Auto (inherit primary)" }) : /* @__PURE__ */ jsxs("span", { className: "fmm-mono fmm-mono-truncate", children: [
-              provider,
+              provider2,
               " \xB7 ",
               model
             ] }),
@@ -3235,12 +4228,15 @@ function ModelSlotPicker({
         }
       ) }) })
     ] }),
-    allowAuto && !isAuto && onResetAuto ? /* @__PURE__ */ jsx(Tip, { label: "Reset to Auto (preserves timeout & operational flags)", children: /* @__PURE__ */ jsx(
+    canReset && onResetAuto ? /* @__PURE__ */ jsx(Tip, { label: "Reset to Auto (preserves timeout & operational flags)", children: /* @__PURE__ */ jsx(
       Button,
       {
         "aria-label": "Reset to Auto",
         disabled,
-        onClick: onResetAuto,
+        onClick: () => {
+          pickSeq.current += 1;
+          onResetAuto();
+        },
         size: "icon-xs",
         type: "button",
         variant: "ghost",
@@ -3250,10 +4246,7 @@ function ModelSlotPicker({
     thinkingIssues.length > 0 ? /* @__PURE__ */ jsx(Tip, { label: thinkingIssues[0].message, children: /* @__PURE__ */ jsxs(
       Button,
       {
-        onClick: () => {
-          const clamped = clampThinkingEffort(provider, model, normEffort);
-          onChange({ provider, model, reasoning_effort: clamped, service_tier: serviceTier });
-        },
+        onClick: () => controller.setOptions({ effort: normEffort }, { provider: provider2, model, isActive: true }),
         size: "xs",
         type: "button",
         variant: "destructiveOutline",
@@ -3312,6 +4305,11 @@ function AuxiliaryEditor({
   const updateSlot = (slotKey, nextSlot) => {
     onChange({ ...auxiliary, [slotKey]: nextSlot });
   };
+  const pickSlot = (key, slot, picked) => {
+    const next = bindRoute("auxiliary", slot, picked);
+    if (key === "moa_reference" || key === "moa_aggregator") delete next.reasoning_effort;
+    return next;
+  };
   const applyBulkAssign = () => {
     if (!bulkMode || !bulkPick.provider || bulkPick.provider === "auto" || !bulkPick.model) {
       setBulkMode(null);
@@ -3324,11 +4322,7 @@ function AuxiliaryEditor({
       if (bulkMode === "unpinned" && cur.provider && cur.provider !== "auto" && cur.model) {
         continue;
       }
-      next[key] = {
-        ...cur,
-        provider: bulkPick.provider,
-        model: bulkPick.model
-      };
+      next[key] = pickSlot(key, cur, bulkPick);
     }
     onChange(next);
     setBulkMode(null);
@@ -3369,12 +4363,7 @@ function AuxiliaryEditor({
                 disabled,
                 label: `${meta.label} model`,
                 model: slot.model || "",
-                onChange: (picked) => updateSlot(slotKey, {
-                  ...slot,
-                  provider: picked.provider,
-                  model: picked.model,
-                  ...isMoaFallbackSlot ? {} : { reasoning_effort: picked.reasoning_effort ?? "" }
-                }),
+                onChange: (picked) => updateSlot(slotKey, pickSlot(slotKey, slot, picked)),
                 onResetAuto: () => updateSlot(slotKey, resetAuxSlotToAuto(slotKey, slot)),
                 ownerConnectionId,
                 profile,
@@ -3420,7 +4409,7 @@ function AuxiliaryEditor({
             Input,
             {
               disabled,
-              onChange: (e) => updateSlot(slotKey, { ...slot, base_url: e.target.value }),
+              onChange: (e) => updateSlot(slotKey, editWire("auxiliary", slot, { base_url: e.target.value })),
               placeholder: "Optional custom endpoint URL",
               value: slot.base_url ?? ""
             }
@@ -3450,7 +4439,7 @@ function AuxiliaryEditor({
             Select,
             {
               disabled,
-              onValueChange: (val) => updateSlot(slotKey, { ...slot, api_mode: val === "__default__" ? "" : val }),
+              onValueChange: (val) => updateSlot(slotKey, editWire("auxiliary", slot, { api_mode: val === "__default__" ? "" : val })),
               value: slot.api_mode || "__default__",
               children: [
                 /* @__PURE__ */ jsx2(SelectTrigger, { children: /* @__PURE__ */ jsx2(SelectValue, { placeholder: "Default" }) }),
@@ -3762,10 +4751,11 @@ function AuxiliaryEditor({
         {
           allowAuto: false,
           model: bulkPick.model,
-          onChange: (p) => setBulkPick({ provider: p.provider, model: p.model }),
+          onChange: setBulkPick,
           ownerConnectionId,
           profile,
-          provider: bulkPick.provider
+          provider: bulkPick.provider,
+          reasoningEffort: bulkPick.reasoning_effort
         }
       ) }),
       /* @__PURE__ */ jsxs2(DialogFooter, { children: [
@@ -3865,19 +4855,15 @@ function DelegationEditor({
       default: modelMap.default || routeName
     });
   };
-  const updateRoute = (idx, patch) => {
-    const nextOpts = deepClone(modelMap.options);
+  const updateRoute = (idx, route) => {
+    const nextOpts = [...modelMap.options];
     const prevName = nextOpts[idx].name;
-    const merged = { ...nextOpts[idx], ...patch };
-    if (merged.daybreak) {
-      merged.provider = "openai-codex";
-    }
-    nextOpts[idx] = merged;
+    nextOpts[idx] = route;
     let nextDefault = modelMap.default;
-    if (patch.name && prevName === modelMap.default) {
-      nextDefault = patch.name;
+    if (route.name && prevName === modelMap.default) {
+      nextDefault = route.name;
     }
-    updateModelMap({ ...modelMap, options: nextOpts, default: nextDefault });
+    updateModelMap({ ...modelMap, options: nextOpts, default: nextDefault, active_preset: "" });
   };
   const removeRoute = (idx) => {
     const removed = modelMap.options[idx];
@@ -3963,13 +4949,8 @@ function DelegationEditor({
               allowAuto: true,
               disabled,
               model: delegation.model || "",
-              onChange: (picked) => onChange({
-                ...delegation,
-                provider: picked.provider === "auto" ? "" : picked.provider,
-                model: picked.model,
-                reasoning_effort: picked.reasoning_effort ?? ""
-              }),
-              onResetAuto: () => onChange({ ...delegation, provider: "", model: "", reasoning_effort: "" }),
+              onChange: (picked) => onChange(bindRoute("delegation", delegation, picked)),
+              onResetAuto: () => onChange(resetRoute("delegation", delegation)),
               ownerConnectionId,
               profile,
               provider: delegation.provider || "auto",
@@ -4074,7 +5055,7 @@ function DelegationEditor({
                   {
                     className: "fmm-mono h-7 text-xs font-medium",
                     disabled,
-                    onChange: (e) => updateRoute(idx, { name: e.target.value }),
+                    onChange: (e) => updateRoute(idx, { ...opt, name: e.target.value }),
                     placeholder: "Route name (e.g. Terra)",
                     value: opt.name
                   }
@@ -4084,7 +5065,7 @@ function DelegationEditor({
                   {
                     className: "h-7 text-xs",
                     disabled,
-                    onChange: (e) => updateRoute(idx, { description: e.target.value }),
+                    onChange: (e) => updateRoute(idx, { ...opt, description: e.target.value }),
                     placeholder: "Agent-facing description (required)",
                     value: opt.description
                   }
@@ -4097,12 +5078,7 @@ function DelegationEditor({
                   allowSpeed: true,
                   disabled,
                   model: opt.model,
-                  onChange: (picked) => updateRoute(idx, {
-                    provider: picked.provider,
-                    model: picked.model,
-                    reasoning_effort: picked.reasoning_effort ?? "",
-                    service_tier: picked.service_tier ?? opt.service_tier
-                  }),
+                  onChange: (picked) => updateRoute(idx, bindRoute("option", opt, picked)),
                   ownerConnectionId,
                   profile,
                   provider: opt.provider,
@@ -4115,7 +5091,7 @@ function DelegationEditor({
                   Select2,
                   {
                     disabled,
-                    onValueChange: (v) => updateRoute(idx, { service_tier: v === "none" ? "" : v }),
+                    onValueChange: (v) => updateRoute(idx, { ...opt, service_tier: v === "none" ? "" : v }),
                     value: opt.service_tier || "none",
                     children: [
                       /* @__PURE__ */ jsx3(SelectTrigger2, { className: "fmm-tier-select", size: "sm", children: /* @__PURE__ */ jsx3(SelectValue2, { placeholder: "Tier" }) }),
@@ -4131,8 +5107,8 @@ function DelegationEditor({
                 /* @__PURE__ */ jsx3(
                   Button3,
                   {
-                    disabled,
-                    onClick: () => updateRoute(idx, { daybreak: !opt.daybreak }),
+                    disabled: disabled || opt.provider !== "openai-codex",
+                    onClick: () => updateRoute(idx, { ...opt, daybreak: !opt.daybreak }),
                     size: "xs",
                     type: "button",
                     variant: opt.daybreak ? "default" : "outline",
@@ -4411,9 +5387,9 @@ function MoaEditor({
     ];
     updatePreset({ reference_models: nextRefs });
   };
-  const updateAdvisor = (idx, patch) => {
-    const nextRefs = deepClone(currentPreset.reference_models);
-    nextRefs[idx] = { ...nextRefs[idx], ...patch };
+  const updateAdvisor = (idx, route) => {
+    const nextRefs = [...currentPreset.reference_models];
+    nextRefs[idx] = route;
     updatePreset({ reference_models: nextRefs });
   };
   const removeAdvisor = (idx) => {
@@ -4630,7 +5606,7 @@ function MoaEditor({
                 "aria-label": `Enable advisor ${idx + 1}`,
                 checked: ref.enabled !== false,
                 disabled,
-                onCheckedChange: (checked) => updateAdvisor(idx, { enabled: checked })
+                onCheckedChange: (checked) => updateAdvisor(idx, { ...ref, enabled: checked })
               }
             ),
             /* @__PURE__ */ jsxs4("div", { children: [
@@ -4652,11 +5628,7 @@ function MoaEditor({
                 allowAuto: false,
                 disabled,
                 model: ref.model,
-                onChange: (picked) => updateAdvisor(idx, {
-                  provider: picked.provider,
-                  model: picked.model,
-                  reasoning_effort: picked.reasoning_effort ?? ""
-                }),
+                onChange: (picked) => updateAdvisor(idx, bindRoute("moa", ref, picked)),
                 ownerConnectionId,
                 profile,
                 provider: ref.provider,
@@ -4692,13 +5664,7 @@ function MoaEditor({
               allowAuto: false,
               disabled,
               model: currentPreset.aggregator.model,
-              onChange: (picked) => updatePreset({
-                aggregator: {
-                  provider: picked.provider,
-                  model: picked.model,
-                  reasoning_effort: picked.reasoning_effort ?? ""
-                }
-              }),
+              onChange: (picked) => updatePreset({ aggregator: bindRoute("moa", currentPreset.aggregator, picked) }),
               ownerConnectionId,
               profile,
               provider: currentPreset.aggregator.provider,
@@ -4763,6 +5729,20 @@ var API_MODE_OPTIONS = [
   { value: "anthropic_messages", label: "anthropic_messages" },
   { value: "codex_responses", label: "codex_responses" }
 ];
+var STUB_ALIASES = { base_url: ["api", "url", "base_url"], api_mode: ["api_mode", "transport"] };
+function stubAliases(stub, field) {
+  const keys = STUB_ALIASES[field];
+  const active = keys.filter((key) => stub[key] !== void 0 && stub[key] !== "");
+  return active.length ? active : [keys.find((key) => Object.hasOwn(stub, key)) ?? field];
+}
+function editStubWire(slug2, stub, field, value) {
+  const next = { ...stub };
+  for (const key of stubAliases(stub, field)) next[key] = value;
+  const before = providerStubWire(slug2, stub);
+  const after = providerStubWire(slug2, next);
+  if (before && after && before.base_url === after.base_url && before.api_mode === after.api_mode) return next;
+  return Object.fromEntries(Object.entries(next).filter(([key]) => isWireAlias(key) || ["base_url", "api_mode", "models", "discover_models", "name", "default_model"].includes(key)));
+}
 function PrimaryModelEditor({
   pack,
   sourceMainModel,
@@ -4780,17 +5760,9 @@ function PrimaryModelEditor({
   const effectiveModel = pack.model ?? (sourceMainModel ? stripSecrets(sourceMainModel) : {});
   const effectiveFallbacks = pack.fallback_providers ?? (Array.isArray(sourceFallbacks) ? deepClone(stripSecrets(sourceFallbacks)) : []);
   const effectiveProviders = pack.providers ?? (sourceProviders ? sanitizeProviderStubs(sourceProviders) ?? {} : {});
-  const handleModelChange = (next) => {
-    onUpdateModel({
-      ...effectiveModel,
-      provider: next.provider,
-      default: next.model,
-      reasoning_effort: next.reasoning_effort ?? effectiveModel.reasoning_effort
-    });
-  };
-  const updateFallbackAt = (idx, patch) => {
-    const next = deepClone(effectiveFallbacks);
-    next[idx] = { ...next[idx], ...patch };
+  const updateFallbackAt = (idx, route) => {
+    const next = [...effectiveFallbacks];
+    next[idx] = route;
     onUpdateFallbacks(next);
   };
   const moveFallback = (idx, delta) => {
@@ -4816,14 +5788,14 @@ function PrimaryModelEditor({
     ];
     onUpdateFallbacks(next);
   };
-  const updateProviderStub = (slug, patch) => {
-    const next = deepClone(effectiveProviders);
-    next[slug] = { ...next[slug] ?? {}, ...patch };
-    onUpdateProviders(next);
+  const updateProviderStub = (slug2, field, value) => {
+    const stub = effectiveProviders[slug2];
+    const next = field === "key_env" ? { ...stub, key_env: value } : editStubWire(slug2, stub, field, value);
+    onUpdateProviders({ ...effectiveProviders, [slug2]: next });
   };
-  const removeProviderStub = (slug) => {
+  const removeProviderStub = (slug2) => {
     const next = deepClone(effectiveProviders);
-    delete next[slug];
+    delete next[slug2];
     onUpdateProviders(next);
   };
   const addProviderStub = () => {
@@ -4839,7 +5811,16 @@ function PrimaryModelEditor({
     onUpdateProviders(next);
     setNewProviderSlug("");
   };
-  const providerEntries = Object.entries(effectiveProviders);
+  const providerEntries = Object.entries(effectiveProviders).map(([slug2, stub]) => {
+    const url = stub[stubAliases(stub, "base_url")[0]];
+    const mode = stub[stubAliases(stub, "api_mode")[0]];
+    return {
+      slug: slug2,
+      stub,
+      url: typeof url === "string" ? url : "",
+      mode: mode === void 0 || mode === "" ? "__default__" : safeStubMode(mode) ? mode : "__invalid__"
+    };
+  });
   return /* @__PURE__ */ jsxs5("div", { className: "space-y-6", children: [
     /* @__PURE__ */ jsxs5("div", { className: "fmm-section", children: [
       /* @__PURE__ */ jsxs5("div", { className: "fmm-section-head", children: [
@@ -4867,7 +5848,7 @@ function PrimaryModelEditor({
             {
               allowAuto: false,
               model: effectiveModel.default || "",
-              onChange: handleModelChange,
+              onChange: (picked) => onUpdateModel(bindRoute("model", effectiveModel, picked)),
               ownerConnectionId,
               profile,
               provider: effectiveModel.provider || "",
@@ -4927,11 +5908,7 @@ function PrimaryModelEditor({
               {
                 allowAuto: false,
                 model: fb.model || "",
-                onChange: (next) => updateFallbackAt(idx, {
-                  provider: next.provider,
-                  model: next.model,
-                  reasoning_effort: next.reasoning_effort ?? fb.reasoning_effort
-                }),
+                onChange: (picked) => updateFallbackAt(idx, bindRoute("fallback", fb, picked)),
                 ownerConnectionId,
                 profile,
                 provider: fb.provider || "",
@@ -4981,7 +5958,7 @@ function PrimaryModelEditor({
             Input4,
             {
               className: "fmm-mono h-7 flex-1 text-xs",
-              onChange: (e) => updateFallbackAt(idx, { base_url: e.target.value }),
+              onChange: (e) => updateFallbackAt(idx, editWire("fallback", fb, { base_url: e.target.value })),
               placeholder: "Optional custom endpoint URL (leave blank for provider default)",
               value: fb.base_url || ""
             }
@@ -5009,10 +5986,10 @@ function PrimaryModelEditor({
         ] })
       ] }),
       /* @__PURE__ */ jsxs5("div", { className: "fmm-flat-group", children: [
-        providerEntries.length === 0 ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "text-xs text-muted-foreground", children: "No custom provider endpoint stubs configured. Secrets and raw API keys are never stored or synced \u2014 only endpoint URLs, API mode, and env var names." }) }) : providerEntries.map(([slug, stub]) => /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "w-full space-y-2", children: [
+        providerEntries.length === 0 ? /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsx5("div", { className: "text-xs text-muted-foreground", children: "No custom provider endpoint stubs configured. Secrets and raw API keys are never stored or synced \u2014 only endpoint URLs, API mode, and env var names." }) }) : providerEntries.map(({ slug: slug2, stub, url, mode }) => /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "w-full space-y-2", children: [
           /* @__PURE__ */ jsxs5("div", { className: "flex items-center justify-between gap-2", children: [
             /* @__PURE__ */ jsxs5("div", { className: "flex items-center gap-2", children: [
-              /* @__PURE__ */ jsx5("span", { className: "fmm-mono text-xs font-medium", children: slug }),
+              /* @__PURE__ */ jsx5("span", { className: "fmm-mono text-xs font-medium", children: slug2 }),
               stub.key_env ? /* @__PURE__ */ jsxs5(Badge5, { size: "xs", variant: "outline", children: [
                 "env: ",
                 stub.key_env
@@ -5021,8 +5998,8 @@ function PrimaryModelEditor({
             /* @__PURE__ */ jsx5(
               Button5,
               {
-                "aria-label": `Remove provider stub ${slug}`,
-                onClick: () => removeProviderStub(slug),
+                "aria-label": `Remove provider stub ${slug2}`,
+                onClick: () => removeProviderStub(slug2),
                 size: "icon-xs",
                 type: "button",
                 variant: "ghost",
@@ -5035,16 +6012,16 @@ function PrimaryModelEditor({
               Input4,
               {
                 className: "fmm-mono h-7 text-xs",
-                onChange: (e) => updateProviderStub(slug, { base_url: e.target.value }),
+                onChange: (e) => updateProviderStub(slug2, "base_url", e.target.value),
                 placeholder: "Base URL (e.g. https://.../v1)",
-                value: stub.base_url || ""
+                value: url
               }
             ),
             /* @__PURE__ */ jsx5(
               Input4,
               {
                 className: "fmm-mono h-7 text-xs",
-                onChange: (e) => updateProviderStub(slug, { key_env: e.target.value }),
+                onChange: (e) => updateProviderStub(slug2, "key_env", e.target.value),
                 placeholder: "API key env var (e.g. MY_API_KEY)",
                 value: stub.key_env || ""
               }
@@ -5052,18 +6029,19 @@ function PrimaryModelEditor({
             /* @__PURE__ */ jsxs5(
               Select4,
               {
-                onValueChange: (v) => updateProviderStub(slug, {
-                  api_mode: v === "__default__" ? "" : v
-                }),
-                value: stub.api_mode || "__default__",
+                onValueChange: (v) => updateProviderStub(slug2, "api_mode", v === "__default__" ? "" : v),
+                value: mode,
                 children: [
                   /* @__PURE__ */ jsx5(SelectTrigger4, { className: "h-7 text-xs", size: "sm", children: /* @__PURE__ */ jsx5(SelectValue4, { placeholder: "API mode" }) }),
-                  /* @__PURE__ */ jsx5(SelectContent4, { children: API_MODE_OPTIONS.map((opt) => /* @__PURE__ */ jsx5(SelectItem4, { value: opt.value, children: opt.label }, opt.value)) })
+                  /* @__PURE__ */ jsxs5(SelectContent4, { children: [
+                    !API_MODE_OPTIONS.some((opt) => opt.value === mode) && /* @__PURE__ */ jsx5(SelectItem4, { disabled: mode === "__invalid__", value: mode, children: mode === "__invalid__" ? "Invalid API mode" : mode }),
+                    API_MODE_OPTIONS.map((opt) => /* @__PURE__ */ jsx5(SelectItem4, { value: opt.value, children: opt.label }, opt.value))
+                  ] })
                 ]
               }
             )
           ] })
-        ] }) }, slug)),
+        ] }) }, slug2)),
         /* @__PURE__ */ jsx5("div", { className: "fmm-flat-row", children: /* @__PURE__ */ jsxs5("div", { className: "flex w-full items-center gap-2", children: [
           /* @__PURE__ */ jsx5(
             Input4,
@@ -5200,20 +6178,10 @@ function PushDrawer({
   }, [open, pack.scope.model, pack.scope.fallback_providers]);
   const effectivePushPack = useMemo3(() => {
     if (!simpleMode) return pack;
-    const nextScope = {
-      ...pack.scope,
-      model: copyMainModel,
-      fallback_providers: copyFallbacks
-    };
-    const next = {
-      ...pack,
-      scope: nextScope
-    };
+    const next = withFallbackScope(pack, copyFallbacks, sourceFallbacks);
+    next.scope.model = copyMainModel;
     if (copyMainModel) {
       next.model = pack.model ?? (sourceMainModel ? stripSecrets(sourceMainModel) : void 0);
-    }
-    if (copyFallbacks) {
-      next.fallback_providers = pack.fallback_providers ?? (Array.isArray(sourceFallbacks) ? stripSecrets(sourceFallbacks) : []);
     }
     return next;
   }, [simpleMode, copyMainModel, copyFallbacks, pack, sourceMainModel, sourceFallbacks]);
@@ -5797,11 +6765,6 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           host2.notifyError(insp.error || `Could not read settings from ${target.handle}`, "Load Failed");
           return;
         }
-        setSelectedAgentKey(target.key);
-        setHasSource(true);
-        setSourcePlugins([]);
-        setLiveSourceInspection(insp);
-        upsertInspections([insp]);
         const title = target.displayName || target.targetProfile;
         const captured = capturePackFromConfig(insp.rawConfig, {
           name: slugifyProfileName(title),
@@ -5809,6 +6772,11 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           source_hint: target.handle,
           merge_mode: EXACT_SYNC_MERGE
         });
+        setSelectedAgentKey(target.key);
+        setHasSource(true);
+        setSourcePlugins([]);
+        setLiveSourceInspection(insp);
+        upsertInspections([insp]);
         setPack(captured);
         setDirty(false);
         if (notify) {
@@ -5843,11 +6811,15 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     initialHydratedRef.current = true;
     void loadAgentIntoDisplay(preferredTarget, false);
   }, [preferredTarget, loadAgentIntoDisplay]);
+  const readSavedProfile = (name, seq) => loadStoredPack(ctx, name).catch((err) => {
+    if (seq === void 0 || seq === loadSeqRef.current) host2.notifyError(err, "Could not load preset");
+    return null;
+  });
   const selectSavedProfile = async (summary) => {
     const seq = ++loadSeqRef.current;
     initialHydratedRef.current = true;
     setLoadingAgent(false);
-    const loaded = await loadStoredPack(ctx, summary.name);
+    const loaded = await readSavedProfile(summary.name, seq);
     if (loaded && seq === loadSeqRef.current) {
       setHasSource(true);
       setSourcePlugins([]);
@@ -5869,11 +6841,11 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   };
   const handleConfirmSaveProfile = async () => {
     const cleanTitle = saveTitle.trim() || "My routing preset";
-    const slug = slugifyProfileName(cleanTitle);
+    const slug2 = slugifyProfileName(cleanTitle);
     try {
       const toSave = {
         ...pack,
-        name: slug,
+        name: slug2,
         title: cleanTitle,
         description: saveDesc.trim() || pack.description
       };
@@ -5984,6 +6956,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     const sourceInsp = (selectedAgentKey ? inspections.find((i) => i.ok && i.target.key === selectedAgentKey) : void 0) ?? liveSourceInspection ?? (preferredTarget ? inspections.find((i) => i.ok && i.target.key === preferredTarget.key) : void 0);
     const enabling = !pack.scope[plane];
     updatePack((prev) => {
+      if (plane === "fallback_providers") return withFallbackScope(prev, enabling, sourceFallbacks);
       const next = {
         ...prev,
         scope: { ...prev.scope, [plane]: enabling }
@@ -5992,9 +6965,6 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         const raw = sourceInsp?.ok ? sourceInsp.rawConfig : {};
         if (plane === "model" && !next.model) {
           next.model = isPlainObject(raw.model) ? stripSecrets(raw.model) : { provider: "", default: "", reasoning_effort: "" };
-        }
-        if (plane === "fallback_providers" && !next.fallback_providers) {
-          next.fallback_providers = Array.isArray(raw.fallback_providers) ? stripSecrets(raw.fallback_providers) : [];
         }
         if (plane === "providers" && !next.providers) {
           next.providers = isPlainObject(raw.providers) ? sanitizeProviderStubs(raw.providers) : {};
@@ -6023,8 +6993,10 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
     return isPlainObject(rawModel) ? rawModel : void 0;
   }, [activeSourceInspection]);
   const sourceFallbacks = useMemo4(() => {
-    const rawFb = activeSourceInspection?.rawConfig?.fallback_providers;
-    return Array.isArray(rawFb) ? stripSecrets(rawFb) : void 0;
+    if (!activeSourceInspection?.ok) return void 0;
+    const rawFb = activeSourceInspection.rawConfig.fallback_providers ?? [];
+    if (!Array.isArray(rawFb) || rawFb.some((row) => !isPlainObject(row) || typeof row.model !== "string")) return void 0;
+    return stripSecrets(rawFb);
   }, [activeSourceInspection]);
   const sourceProviders = useMemo4(() => {
     const rawProv = activeSourceInspection?.rawConfig?.providers;
@@ -6301,7 +7273,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
                     icon: "export",
                     label: "Export YAML / JSON",
                     onSelect: async () => {
-                      const loaded = await loadStoredPack(ctx, summary.name);
+                      const loaded = await readSavedProfile(summary.name);
                       if (loaded) setExportPack(loaded);
                     }
                   },
