@@ -35,6 +35,7 @@ from .schema import (
     normalize_scope,
     strip_secrets,
     validate_fallback_shape,
+    validate_provider_shape,
 )
 
 
@@ -1197,8 +1198,10 @@ def compute_section_patch(
     else:
         eff_mode = base_mode
 
-    if eff_scope["fallback_providers"]:
-        errors = validate_fallback_shape(pack, eff_mode["fallback_providers"])
+    for section, validate in (("fallback_providers", validate_fallback_shape), ("providers", validate_provider_shape)):
+        if not eff_scope[section]:
+            continue
+        errors = validate(pack, eff_mode[section])
         if errors:
             raise ValueError(f"{errors[0].path}: {errors[0].message}")
 

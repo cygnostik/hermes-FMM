@@ -10,6 +10,8 @@ import importlib.util
 import io
 import json
 import math
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -275,6 +277,130 @@ class TestPluginWiring(unittest.TestCase):
                 code = exc.code if isinstance(exc.code, int) else 1
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_optional_cli_captures_without_moa_and_invalid_preview_feedback(self) -> None:
+        self.fake_cfg._persist(self.fake_cfg.config_path, {
+            "model": {"provider": "custom:lab", "default": "one"},
+            "providers": {"lab": {"api": "https://lab.invalid/v1"}},
+            "moa": {"presets": {}},
+        })
+        with mock.patch.object(writer, "_hermes_config", self.fake_cfg):
+            code, out, err = self._run_cli(["pack", "save", "optional", "--include-model",
+                                            "--include-providers", "--include-fallbacks", "--json"])
+            self.assertEqual(code, 0, out + err)
+            saved = json.loads(out)["pack"]
+            self.assertFalse(saved["scope"]["moa"])
+            self.assertNotIn("moa", saved)
+            self.assertEqual(saved["model"]["default"], "one")
+            self.assertEqual(saved["providers"]["lab"]["api"], "https://lab.invalid/v1")
+            self.assertEqual(saved["fallback_providers"], [])
+            saved["providers"]["lab"] = None
+            source = self.root / "malformed.json"
+            source.write_text(json.dumps(saved), encoding="utf-8")
+            code, out, err = self._run_cli(["diff", str(source), "--mode", "replace"])
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("changes=0", out)
+            self.assertIn("Provider entry", err)
+
+    def test_inspection_and_capture_refuse_unreadable_settings_instead_of_empty_defaults(self) -> None:
+        with mock.patch.object(writer, "_hermes_config", self.fake_cfg):
+            for reader in ("read_user_config_raw", "load_config_readonly"):
+                with self.subTest(reader=reader), mock.patch.object(
+                    self.fake_cfg, reader, side_effect=PermissionError("private fixture")
+                ):
+                    result = self.ctx.rpcs["inspect_profile"]({})
+                    self.assertFalse(result["ok"], result)
+                    self.assertNotIn("private fixture", result["detail"])
+                    code, _, err = self._run_cli(["pack", "save", "unreadable"])
+                    self.assertNotEqual(code, 0)
+                    self.assertNotIn("private fixture", err)
+            self.assertFalse(storage.list_packs(base_dir=self.data_dir))
+
+    def test_failed_snapshot_update_reports_the_write_and_recovery_id_to_cli_and_rpc(self) -> None:
+        storage.save_pack(_sample_pack("backup-check"), base_dir=self.data_dir)
+        with (
+            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
+            mock.patch.object(storage, "update_snapshot_after_mtime", side_effect=OSError("private fixture")),
+        ):
+            code, _, err = self._run_cli(["apply", "backup-check", "--yes"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("written and verified", err)
+            self.assertIn(storage.list_snapshots(base_dir=self.data_dir)[0]["snapshot_id"], err)
+            self.assertNotIn("private fixture", err)
+            result = self.ctx.rpcs["apply_pack"]({"pack_name": "backup-check"})
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["code"], "snapshot_update_failed")
+            self.assertTrue(result["write_verified"])
+            self.assertTrue(storage.get_snapshot(result["snapshot_id"], base_dir=self.data_dir))
+
+    def test_invalid_application_options_are_rejected_by_rpc_and_dashboard(self) -> None:
+        with mock.patch.object(writer, "_hermes_config", self.fake_cfg):
+            for key, value in (("scope", []), ("scope", {"auxiliary": "false"}),
+                               ("merge_mode", "patch"), ("merge_mode", {"auxiliary": "replcae"})):
+                payload = {"pack": _sample_pack(), key: value}
+                with self.subTest(key=key, value=value):
+                    for result in (self.ctx.rpcs["preview_pack"](payload), self.ctx.rpcs["apply_pack"](payload),
+                                   plugin_api.api_preview_pack(payload, base_dir=self.data_dir),
+                                   plugin_api.api_apply_pack(payload, base_dir=self.data_dir)):
+                        self.assertEqual(result.get("code"), "validation_error", result)
+                        self.assertTrue(any(i["path"].startswith(key) for i in result["issues"]))
+        self.assertEqual(self.fake_cfg.write_calls, [])
+        self.assertEqual(storage.list_snapshots(base_dir=self.data_dir), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_cli_export_is_private_for_new_and_existing_files(self) -> None:
+        storage.save_pack(_sample_pack("private"), base_dir=self.data_dir)
+        directory = self.root / "exports"
+        directory.mkdir()
+        directory.chmod(0o750)
+        previous = os.umask(0)
+        try:
+            for fmt in ("yaml", "json"):
+                path = directory / f"copy.{fmt}"
+                command = ["pack", "export", "private", "--format", fmt]
+                code, expected, err = self._run_cli(command)
+                self.assertEqual(code, 0, err)
+                for existing in (False, True):
+                    with self.subTest(fmt=fmt, existing=existing):
+                        if existing:
+                            path.write_text("old", encoding="utf-8")
+                            path.chmod(0o664)
+                        code, _, err = self._run_cli([*command, "--output", str(path)])
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(path.read_text(encoding="utf-8"), expected)
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o750)
+        finally:
+            os.umask(previous)
+
+    def test_failed_cli_export_preserves_existing_file_and_removes_temporary_copy(self) -> None:
+        storage.save_pack(_sample_pack("private"), base_dir=self.data_dir)
+        directory = self.root / "exports"
+        directory.mkdir()
+        path = directory / "copy.yaml"
+        path.write_text("keep this", encoding="utf-8")
+        with mock.patch.object(storage.os, "replace", side_effect=PermissionError("read-only")):
+            code, _, _ = self._run_cli(["pack", "export", "private", "--output", str(path)])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(path.read_text(encoding="utf-8"), "keep this")
+        self.assertEqual(list(directory.iterdir()), [path])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file ownership and links")
+    def test_cli_export_preserves_links_read_only_and_other_users_files(self) -> None:
+        storage.save_pack(_sample_pack("private"), base_dir=self.data_dir)
+        target = self.root / "unrelated"
+        target.write_text("keep this", encoding="utf-8")
+        link = self.root / "copy.yaml"
+        link.symlink_to(target)
+        command = ["pack", "export", "private", "--output"]
+        self.assertNotEqual(self._run_cli([*command, str(link)])[0], 0)
+        self.assertTrue(link.is_symlink())
+        with mock.patch.object(storage.os, "geteuid", return_value=target.stat().st_uid + 1):
+            self.assertNotEqual(self._run_cli([*command, str(target)])[0], 0)
+        target.chmod(0o400)
+        self.assertNotEqual(self._run_cli([*command, str(target)])[0], 0)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep this")
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o400)
+
     def test_cli_pack_diff_apply_rollback_and_rule12_non_tty_refusal(self) -> None:
         with (
             mock.patch.object(writer, "_hermes_config", self.fake_cfg),
@@ -393,11 +519,79 @@ class TestPluginWiring(unittest.TestCase):
             unattended = slash_fn("")
             self.assertIn("Fleet Model Matrix", unattended)
 
+            original = self.fake_cfg.config_path.read_bytes()
+            self.assertIn("No changes made", slash_fn("use slash-pack"))
+            self.assertEqual(self.fake_cfg.config_path.read_bytes(), original)
+            self.assertEqual(storage.list_snapshots(base_dir=self.data_dir), [])
+            question, choices = self.ctx.ask_choice_calls[-1]
+            self.assertEqual(["Cancel", "Apply"], choices)
+            self.assertIn("auxiliary.vision", question)
+            self.assertIn("moa.presets.old", question)
+            self.assertNotIn("sk-live-secret-key", question)
+
+            self.ctx.ask_choice_return = "Apply"
             use_txt = slash_fn("use slash-pack")
             self.assertIn("Applied pack 'slash-pack'", use_txt)
 
+            applied = self.fake_cfg.config_path.read_bytes()
+            self.ctx.ask_choice_return = "Cancel"
+            self.assertIn("No changes made", slash_fn("rollback"))
+            self.assertEqual(self.fake_cfg.config_path.read_bytes(), applied)
+            question, choices = self.ctx.ask_choice_calls[-1]
+            self.assertEqual(["Cancel", "Restore"], choices)
+            self.assertIn("auxiliary.vision", question)
+            self.assertIn("moa.presets.old", question)
+            self.assertNotIn("sk-live-secret-key", question)
+            self.ctx.ask_choice_return = "Restore"
             rb_txt = slash_fn("rollback")
             self.assertIn("Rolled back to snapshot", rb_txt)
+            self.assertEqual(json.loads(original), self.fake_cfg.read_user_config_raw())
+
+    def test_chat_edits_reject_concurrent_changes_and_unavailable_confirmation(self) -> None:
+        slash = self.ctx.commands["fleet-model-matrix"]["handler"]
+        storage.save_pack(_sample_pack("review"), base_dir=self.data_dir)
+        snapshot = storage.create_snapshot("default", {}, ["moa"], base_dir=self.data_dir)
+        path = self.fake_cfg.config_path
+        snapshots = storage.list_snapshots(base_dir=self.data_dir)
+
+        def edit_before_confirmation(question, choices):
+            current = self.fake_cfg.read_user_config_raw()
+            current["edited"] = choices[1]
+            self.fake_cfg._persist(path, current)
+            return choices[1]
+
+        with (
+            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
+            mock.patch.object(writer, "_is_advanced_delegation_active", return_value=True),
+        ):
+            for command in ("use review", f"rollback {snapshot['snapshot_id']}"):
+                with self.subTest(command=command):
+                    before = path.read_bytes()
+                    with mock.patch.object(self.ctx, "ask_choice", side_effect=RuntimeError("offline")):
+                        self.assertIn("No changes made", slash(command))
+                    self.assertEqual(before, path.read_bytes())
+                    with mock.patch.object(self.ctx, "ask_choice", side_effect=edit_before_confirmation):
+                        self.assertIn("changed concurrently", slash(command))
+                    self.assertEqual(self.fake_cfg.write_calls, [])
+                    self.assertEqual(storage.list_snapshots(base_dir=self.data_dir), snapshots)
+
+    def test_chat_restore_cannot_switch_backup_contents_during_confirmation(self) -> None:
+        slash = self.ctx.commands["fleet-model-matrix"]["handler"]
+        snapshot = storage.create_snapshot("default", {}, ["moa"], base_dir=self.data_dir)
+        path = storage._safe_snapshot_path(snapshot["snapshot_id"], base_dir=self.data_dir)
+
+        def replace_snapshot(question, choices):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["touched_sections"] = ["delegation"]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            return "Restore"
+
+        with (
+            mock.patch.object(writer, "_hermes_config", self.fake_cfg),
+            mock.patch.object(self.ctx, "ask_choice", side_effect=replace_snapshot),
+        ):
+            self.assertIn("backup changed", slash("rollback"))
+            self.assertEqual(self.fake_cfg.write_calls, [])
 
     def test_dashboard_plugin_api_pure_python_handlers(self) -> None:
         manifest = json.loads(

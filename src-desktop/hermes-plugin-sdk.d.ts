@@ -273,6 +273,7 @@ declare module '@hermes/plugin-sdk' {
     state: {
       activeSessionId: ReadableAtom<string | null>
       connectionId: ReadableAtom<string | null>
+      focusedSessionOwner?: ReadableAtom<{ connectionId: string; profile: string } | null>
       cwd: ReadableAtom<string>
       gateway: ReadableAtom<string>
       model: ReadableAtom<string>

@@ -35,6 +35,7 @@ import {
   loadTargetGroups,
   previewTargetChanges,
   pushPackToFleet,
+  recoveryNotice,
   saveTargetGroups
 } from '../transport'
 import type {
@@ -53,6 +54,7 @@ interface PushDrawerProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   pack: ModelMatrixPack
+  recoveryOwner: string | null
   inspections: TargetInspection[]
   loadingFleet?: boolean
   sourceAgentKey?: string
@@ -73,6 +75,8 @@ function defaultDecision(selected: boolean): PushTargetDecision {
     providerRemap: {}
   }
 }
+
+type RecoveryNotice = NonNullable<ReturnType<typeof recoveryNotice>>
 
 type Preview = { changes: DiffItem[]; error?: string }
 function renderValue(value: unknown) {
@@ -110,6 +114,7 @@ export function PushDrawer({
   open,
   onOpenChange,
   pack,
+  recoveryOwner,
   inspections,
   loadingFleet = false,
   sourceAgentKey,
@@ -129,7 +134,10 @@ export function PushDrawer({
   const [groups, setGroups] = useState<TargetGroup[]>(() => loadTargetGroups(ctx))
   const [newGroupName, setNewGroupName] = useState('')
   const [running, setRunning] = useState(false)
-  const [outcomes, setOutcomes] = useState<Record<string, PushTargetOutcome>>({})
+  const [run, setRun] = useState<{ owner: string | null; outcomes: Record<string, PushTargetOutcome> }>()
+  const outcomes = run && run.owner === recoveryOwner ? run.outcomes : {}
+  // PushDrawer stays mounted for this workspace, including while its dialog is closed.
+  const [notices, setNotices] = useState<Record<string, RecoveryNotice>>({})
 
   useEffect(() => {
     if (!open) return
@@ -157,10 +165,10 @@ export function PushDrawer({
   )
 
   useEffect(() => {
+    setRun(undefined)
     if (open) {
       setAutoEnablePlugins(false)
       setDecisions({})
-      setOutcomes({})
     }
   }, [open])
 
@@ -333,7 +341,7 @@ export function PushDrawer({
     if (!canApply) return
     const toApply = Object.fromEntries(changed.map(i => [i.target.key, decisions[i.target.key]]))
     setRunning(true)
-    setOutcomes({})
+    setRun(undefined)
     try {
       const results = await pushPackToFleet(
         ctx,
@@ -341,7 +349,14 @@ export function PushDrawer({
         effectivePushPack,
         toApply,
         outcome => {
-          setOutcomes(prev => ({ ...prev, [outcome.targetKey]: outcome }))
+          setRun(prev => ({
+            owner: recoveryOwner,
+            outcomes: { ...prev?.outcomes, [outcome.targetKey]: outcome }
+          }))
+          if (outcome.status !== 'error' || !outcome.snapshotId) return
+          const destination = changed.find(i => i.target.key === outcome.targetKey)?.target
+          const notice = destination && recoveryNotice(recoveryOwner, destination, outcome)
+          if (notice) setNotices(prev => ({ ...prev, [notice.key]: notice }))
         },
         { autoEnablePlugins: effectiveAutoEnable, sourcePlugins }
       )
@@ -488,6 +503,33 @@ export function PushDrawer({
                 <span>Refresh agents</span>
               </Button>
             </div>
+
+            {/* A refresh can remove an unreachable agent from the tree after an uncertain write. */}
+            {Object.values(notices).filter(n => n.owner === recoveryOwner).map(notice => {
+              const target = inspections.find(i => i.target.connectionId === notice.connectionId &&
+                i.target.targetProfile === notice.profile)
+              const current = outcomes[notice.targetKey]
+              const detail = current?.status === 'error' && current.snapshotId === notice.snapshotId && current.message
+              const summary = notice.writeVerified
+                ? 'Settings were written and verified. Check the backup before retrying.'
+                : 'Settings may have changed. Refresh and compare before retrying.'
+              return (
+                <div className="fmm-banner-warn mb-2" key={notice.key} role="alert">
+                  <span>
+                    <strong>{notice.handle}</strong> · {notice.profile} on {notice.machine}
+                    <br />{detail || `${summary} Recovery snapshot ${notice.snapshotId}`}
+                    {!target?.ok || !target.target.reachable ? (
+                      <><br />Original agent unavailable. Reconnect to check or restore the backup.</>
+                    ) : null}
+                  </span>
+                  <Button type="button" size="xs" variant="outline" onClick={() => setNotices(prev => {
+                    const next = { ...prev }
+                    delete next[notice.key]
+                    return next
+                  })}>Dismiss</Button>
+                </div>
+              )
+            })}
 
             {loadingFleet && inspections.length === 0 ? (
               <div className="py-6">
@@ -675,7 +717,8 @@ export function PushDrawer({
                               </Button>
                             ) : null}
                             {/* Outcome Message */}
-                            {outcome?.message && outcome.status !== 'skipped' ? (
+                            {outcome?.message && outcome.status !== 'skipped' &&
+                              !(recoveryOwner && outcome.status === 'error' && outcome.snapshotId) ? (
                               <div className="mt-1.5 pl-7 text-xs text-muted-foreground">
                                 {outcome.message}
                               </div>

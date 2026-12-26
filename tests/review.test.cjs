@@ -111,6 +111,152 @@ test('a failed or unverified direct write never downgrades to CLI', async () => 
   }
 })
 
+test('Tier A readback failures keep the snapshot and warning in the displayed progress message', async () => {
+  const reply = { ok: false, code: 'readback_mismatch', snapshot_id: 'snap_20261226T114002Z_abc123',
+    detail: "Post-write readback mismatch in section 'auxiliary'." }
+  const app = setup(() => reply)
+  const progress = []
+  const [result] = await app.api.pushPackToFleet({}, [app.info], app.pack,
+    { [app.target.key]: app.choice }, event => progress.push(event))
+  assert.equal(result.status, 'error')
+  assert.equal(result.snapshotId, reply.snapshot_id)
+  assert.equal(progress.at(-1), result)
+  assert.ok(result.message.includes(reply.detail))
+  assert.ok(result.message.includes(reply.snapshot_id))
+  assert.match(result.message, /settings may have changed/i)
+  assert.equal(app.calls.length, 1)
+
+  const restored = await app.api.rollbackSnapshot({
+    tier: 'A', profile: 'studio', connection_id: 'one', snapshot_id: reply.snapshot_id
+  }, [{ ...app.target, reachable: true, connectionId: 'one' }])
+  assert.equal(restored.ok, false)
+  assert.match(restored.message, /settings may have changed/i)
+  assert.ok(restored.message.includes(reply.snapshot_id))
+  assert.equal(app.calls.length, 2)
+})
+
+test('readback failures without an ID still warn, ordinary pre-write refusals do not', async () => {
+  const failure = await setup(() => ({ ok: false, code: 'readback_mismatch' })).apply()
+  assert.match(failure.message, /settings may have changed/i)
+  assert.doesNotMatch(failure.message, /undefined|snapshot/i)
+  const refusal = await setup(() => ({ ok: false, code: 'managed_or_locked', detail: 'Locked' })).apply()
+  assert.equal(refusal.message, 'Locked')
+  assert.equal(refusal.snapshotId, undefined)
+})
+
+function cliSource(overrides = {}, finalRevision = 7) {
+  const target = { key: 'one::studio', connectionId: 'one', targetProfile: 'studio', reachable: true,
+    route: { connectionId: 'one', targetProfile: 'studio', mode: 'remote' } }
+  let revisions = 0
+  const writes = []
+  const api = loadTransport({ async requestProfile(route, method, params) {
+    if (method === 'config.get' && params.key === 'mtime') return { mtime: ++revisions === 1 ? 7 : finalRevision }
+    if (method === 'config.get') throw new Error('Timed out')
+    if (method.endsWith('.inspect_profile')) throw new Error('Method not found')
+    if (method !== 'cli.exec' || params.argv[3] !== 'get') {
+      writes.push(method)
+      throw new Error('Unexpected write')
+    }
+    const section = params.argv[4]
+    const reply = overrides[section]
+    if (reply instanceof Error) throw reply
+    if (reply) return reply
+    if (section === 'moa') return { code: 1, output: 'Config key not set: moa' }
+    const values = { delegation: { backend: 'default' }, auxiliary: {}, providers: {},
+      model: 'legacy-model', fallback_providers: [] }
+    return { code: 0, stdout: JSON.stringify(values[section]) }
+  } })
+  return { api, writes, inspect: () => api.inspectTarget(target, { foreground: true, quick: true }) }
+}
+
+test('CLI source reads accept explicit missing keys, model shorthand and empty optional settings', async () => {
+  const inspected = await cliSource().inspect()
+  assert.equal(inspected.ok, true, inspected.error)
+  assert.equal(inspected.rawConfig.model.default, 'legacy-model')
+  assert.equal(Object.hasOwn(inspected.rawConfig, 'moa'), false)
+  assert.deepEqual(inspected.rawConfig.fallback_providers, [])
+  const empty = await cliSource({ model: { code: 0, output: 'null' },
+    fallback_providers: { code: 0, output: 'null' } }).inspect()
+  assert.equal(empty.ok, true, empty.error)
+  assert.equal(empty.rawConfig.model, undefined)
+  assert.equal(empty.rawConfig.fallback_providers, undefined)
+})
+
+test('failed, truncated or mixed-revision CLI reads cannot become a loaded source or push target', async () => {
+  for (const failure of [new Error('private fixture'), { code: 1, output: '' },
+    { code: 1, output: 'Config key not set: providers' }, { code: 0, output: '[]', blocked: true },
+    { code: 0, output: '[]', timed_out: true }, { code: 0, output: '[]', partial: true },
+    { code: 0, output: '[]', profile: 'other' }, { code: 0, output: '[' }, { code: 0, output: '{}' }]) {
+    const app = cliSource({ fallback_providers: failure })
+    const info = await app.inspect()
+    assert.equal(info.ok, false, JSON.stringify(failure))
+    assert.match(info.error, /fallback_providers/)
+    assert.doesNotMatch(info.error, /private fixture/)
+    assert.deepEqual(info.rawConfig, {})
+    const outcome = await app.api.pushPackToTarget({}, info, {}, { selected: true })
+    assert.equal(outcome.status, 'error')
+    assert.deepEqual(app.writes, [])
+  }
+  const changed = await cliSource({}, 8).inspect()
+  assert.equal(changed.ok, false)
+  assert.match(changed.error, /changed/)
+})
+
+test('an explicit inspection error or partial report cannot silently fall back to CLI defaults', async () => {
+  for (const outcome of [{ ok: false, code: 'inspect_error' }, { ok: true, profile: 'studio' },
+    { ok: true, profile: 'studio', delegation: {}, partial: true }]) {
+    const app = setup(method => {
+      if (method.endsWith('.inspect_profile')) return outcome
+      if (method === 'config.get') throw new Error('timeout')
+      return { code: 0, output: '{}' }
+    })
+    const inspected = await app.api.inspectTarget({ ...app.target, reachable: true }, { quick: true })
+    assert.equal(inspected.ok, false)
+    assert.deepEqual(inspected.rawConfig, {})
+    assert.equal(app.calls.filter(call => call.method === 'cli.exec').length, 0)
+  }
+})
+
+test('a verified write with failed backup bookkeeping is not retried or reported as fully synced', async () => {
+  const app = setup(() => ({ ok: false, code: 'snapshot_update_failed', write_verified: true,
+    detail: 'Settings were written and verified, but the backup record could not be updated.', snapshot_id: 'snap_fixture' }))
+  const outcome = await app.apply()
+  assert.equal(app.calls.length, 1)
+  assert.equal(outcome.status, 'error')
+  assert.equal(outcome.writeVerified, true)
+  assert.equal(outcome.snapshotId, 'snap_fixture')
+  assert.match(outcome.message, /written and verified/)
+  assert.match(outcome.message, /snap_fixture/)
+  assert.doesNotMatch(outcome.message, /may have changed/i)
+})
+
+test('session warnings keep separate owners and destinations without retaining settings or RPC text', async () => {
+  const app = setup(() => ({ ok: false, code: 'readback_mismatch', snapshot_id: 'snap_same',
+    detail: 'private fixture' }))
+  const outcome = await app.apply()
+  const make = (owner, machine, profile, snapshotId = outcome.snapshotId) => {
+    const key = [machine, profile].join('::')
+    return app.api.recoveryNotice(owner, {
+      key, connectionId: machine, targetProfile: profile, connectionLabel: 'Lab', handle: '@same',
+      config: { private: 'private fixture' }
+    }, { ...outcome, targetKey: key, snapshotId })
+  }
+  const notice = make('owner1', 'one', 'studio')
+  assert.equal(notice.connectionId, 'one')
+  assert.equal(notice.profile, 'studio')
+  assert.equal(notice.snapshotId, outcome.snapshotId)
+  assert.equal(notice.writeVerified, false)
+  assert.doesNotMatch(JSON.stringify(notice), /private fixture|config|message|detail/)
+  const others = [make('owner2', 'one', 'studio'), make('owner1', 'two', 'studio'),
+    make('owner1', 'one', 'another'), make('owner1', 'one', 'studio', 'snap_later')]
+  assert.equal(new Set([notice, ...others].map(n => n.key)).size, 5)
+  assert.equal(make('owner1', 'one', 'studio').key, notice.key)
+  assert.equal(make(null, 'one', 'studio'), null)
+  assert.equal(app.api.recoveryNotice('owner1', { ...app.target, key: 'two::studio' }, outcome), null)
+  assert.equal(app.api.recoveryNotice('owner1', app.target, { ...outcome, status: 'verified' }), null)
+  assert.equal(app.api.recoveryNotice('owner1', app.target, { ...outcome, snapshotId: undefined }), null)
+})
+
 test('backup discovery includes all agents and keeps matching IDs on different machines', async () => {
   const targets = Array.from({ length: 16 }, (_, n) => ({
     connectionId: String(n), targetProfile: 'studio', reachable: true,

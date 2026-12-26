@@ -134,6 +134,75 @@ class TestWriterRegressions(unittest.TestCase):
             snapshots = storage.list_snapshots(base_dir=self.data_dir)
             self.assertIn(first["snapshot_id"], [item["snapshot_id"] for item in snapshots])
 
+    def test_verified_write_reports_backup_update_failure_and_the_original_snapshot(self) -> None:
+        cfg = RemoteConfig(self.root / "remote-home")
+        before = cfg.read_user_config_raw()
+        with mock.patch.object(writer, "_hermes_config", cfg):
+            with mock.patch.object(storage, "update_snapshot_after_mtime", side_effect=OSError("private fixture")):
+                result = writer.apply_pack_atomic(self.pack, base_dir=self.data_dir)
+            self.assertFalse(result["ok"], result)
+            self.assertTrue(result["write_verified"])
+            self.assertEqual(result["code"], "snapshot_update_failed")
+            self.assertNotIn("private fixture", result["detail"])
+            self.assertEqual(cfg.document["model"]["default"], "new")
+            self.assertEqual(writer.get_config_mtime_token(), result["new_mtime"])
+            backup = storage.get_snapshot(result["snapshot_id"], base_dir=self.data_dir)
+            self.assertEqual(backup["sections"]["model"], before["model"])
+            restored = writer.rollback_from_snapshot(result["snapshot_id"], base_dir=self.data_dir)
+            self.assertTrue(restored["ok"], restored)
+            self.assertEqual(cfg.read_user_config_raw(), before)
+
+    def test_interrupted_acknowledgment_identifies_potential_writes_and_keeps_backup(self) -> None:
+        cfg = RemoteConfig(self.root / "remote-home")
+        before = cfg.read_user_config_raw()
+        persist = cfg._persist
+
+        def interrupted(path: Path, data: dict) -> None:
+            persist(path, data)
+            raise OSError("private fixture")
+
+        with (
+            mock.patch.object(writer, "_hermes_config", cfg),
+            mock.patch.object(cfg, "_persist", side_effect=interrupted),
+        ):
+            result = writer.apply_pack_atomic(self.pack, base_dir=self.data_dir)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["code"], "write_unconfirmed")
+            self.assertNotIn("private fixture", result["detail"])
+            self.assertEqual(cfg.document["model"]["default"], "new")
+            snap_id = result["snapshot_id"]
+            restored = writer.rollback_from_snapshot(snap_id, base_dir=self.data_dir)
+            self.assertFalse(restored["ok"])
+            self.assertEqual(restored["code"], "write_unconfirmed")
+            self.assertEqual(restored["snapshot_id"], snap_id)
+            self.assertEqual(cfg.document, before)
+
+    def test_post_write_revision_failure_keeps_a_recovery_id_on_apply_and_rollback(self) -> None:
+        cfg = RemoteConfig(self.root / "remote-home")
+        before = cfg.read_user_config_raw()
+        version = cfg.backend.version
+        with mock.patch.object(writer, "_hermes_config", cfg):
+            for operation in ("apply", "rollback"):
+                previous = cfg.read_user_config_raw()
+
+                def version_after_write(home: Path) -> tuple:
+                    if cfg.document != previous:
+                        raise OSError("metadata unavailable")
+                    return version(home)
+
+                with mock.patch.object(cfg.backend, "version", side_effect=version_after_write):
+                    if operation == "apply":
+                        result = writer.apply_pack_atomic(self.pack, base_dir=self.data_dir)
+                        snap_id = result["snapshot_id"]
+                    else:
+                        result = writer.rollback_from_snapshot(snap_id, base_dir=self.data_dir)
+                self.assertFalse(result["ok"], result)
+                self.assertTrue(result["write_verified"])
+                self.assertEqual(result["code"], "revision_unavailable")
+                self.assertEqual(result["snapshot_id"], snap_id)
+                self.assertNotIn("new_mtime", result)
+            self.assertEqual(cfg.document, before)
+
     def test_rollback_reports_failed_readback_for_a_section_it_should_remove(self) -> None:
         cfg = RemoteConfig(self.root / "remote-home")
         snap = storage.create_snapshot("default", {}, ["model"], base_dir=self.data_dir)

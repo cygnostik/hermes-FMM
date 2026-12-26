@@ -317,6 +317,7 @@ export interface PushTargetOutcome {
   status: 'pending' | 'running' | 'verified' | 'skipped' | 'conflict' | 'error'
   tier?: 'A' | 'B'
   verified?: boolean
+  writeVerified?: boolean
   message?: string
   snapshotId?: string
   newMtime?: number

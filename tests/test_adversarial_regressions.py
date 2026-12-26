@@ -420,7 +420,7 @@ class TestAdversarialRegressions(unittest.TestCase):
       if (section === 'moa') {
         return { code: 0, blocked: false, output: JSON.stringify({ default_preset: 'default', presets: { default: { enabled: true, reference_models: [{ provider: 'openai-codex', model: 'gpt-6.1-sol', enabled: true }], aggregator: { provider: 'google-ai-ultra', model: 'gemini-4-carbon' } } } }) }
       }
-      return { code: 1, blocked: false, output: '' }
+      return { code: 1, blocked: false, output: 'Config key not set: ' + section }
     }
     return {}
   }
@@ -686,7 +686,7 @@ class TestAdversarialRegressions(unittest.TestCase):
           })
         }
       }
-      return { code: 1, blocked: false, output: '' }
+      return { code: 1, blocked: false, output: 'Config key not set: ' + section }
     }
     return {}
   }
@@ -767,6 +767,7 @@ class TestAdversarialRegressions(unittest.TestCase):
   assert.equal(called.includes('cli.exec'), false)
 
   // 2. Rescue path: if config.get(full) throws/times out, quick mode rescues via throttled cli.exec
+  let explicitMissing = false
   host.requestProfile = async (_r: any, method: string, params: any) => {
     if (method === 'config.get' && params?.key === 'full') throw new Error('Timed out')
     if (method === 'config.get' && params?.key === 'mtime') return { mtime: 100 }
@@ -782,11 +783,17 @@ class TestAdversarialRegressions(unittest.TestCase):
           })
         }
       }
-      return { code: 1, blocked: false, output: '' }
+      return { code: 1, blocked: false, output: explicitMissing ? 'Config key not set: ' + section : '' }
     }
     throw new Error('Method not found')
   }
 
+  const partial = await inspectTarget(target, { foreground: true, quick: true })
+  assert.equal(partial.ok, false)
+  assert.match(partial.error, /auxiliary/)
+  assert.deepEqual(partial.rawConfig, {})
+
+  explicitMissing = true
   const rescued = await inspectTarget(target, { foreground: true, quick: true })
   assert.equal(rescued.ok, true)
   assert.equal(rescued.normalizedDelegation.backend, 'model_map')

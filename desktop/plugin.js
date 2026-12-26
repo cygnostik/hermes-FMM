@@ -834,6 +834,26 @@ function sanitizeProviderStubs(raw) {
   }
   return out;
 }
+function packOptionIssues(scope, mode) {
+  const issues = [];
+  const invalid = (path, reason) => {
+    issues.push({ severity: "error", path, code: "invalid_pack_option", message: `${path} ${reason}` });
+  };
+  if (scope !== void 0 && !isPlainObject(scope)) invalid("scope", "must be a mapping.");
+  if (mode !== void 0 && !isPlainObject(mode)) invalid("merge_mode", "must be a mapping.");
+  for (const key of Object.keys(defaultScope())) {
+    if (isPlainObject(scope) && Object.hasOwn(scope, key) && typeof scope[key] !== "boolean") {
+      invalid(`scope.${key}`, "must be a boolean.");
+    }
+    if (isPlainObject(mode) && Object.hasOwn(mode, key)) {
+      const value = mode[key];
+      if (typeof value !== "string" || !["patch", "replace"].includes(value.trim().toLowerCase())) {
+        invalid(`merge_mode.${key}`, "must be patch or replace.");
+      }
+    }
+  }
+  return issues;
+}
 function routeCollectionIssues(src, scope, mode = {}) {
   const issues = [];
   const invalid = (path, reason, code = "invalid_route_collection") => {
@@ -865,6 +885,7 @@ function routeCollectionIssues(src, scope, mode = {}) {
   const named = (row, path) => {
     if (typeof row.name !== "string" || !row.name.trim()) invalid(`${path}.name`, "is required.");
   };
+  if (scope.model && src.model !== void 0) mapping(src.model, "model");
   if (scope.fallback_providers && (mode.fallback_providers !== "patch" || Object.hasOwn(src, "fallback_providers"))) {
     rows(src.fallback_providers, "fallback_providers", chains);
   }
@@ -922,13 +943,17 @@ function routeCollectionIssues(src, scope, mode = {}) {
 }
 function normalizePack(raw) {
   const src = isPlainObject(raw) ? stripSecrets(raw) : {};
+  const [badOption] = packOptionIssues(src.scope, src.merge_mode);
+  if (badOption) throw new Error(badOption.message);
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const rawScope = isPlainObject(src.scope) ? src.scope : {};
   const rawMerge = isPlainObject(src.merge_mode) ? src.merge_mode : {};
   const scope = {
-    auxiliary: rawScope.auxiliary !== false,
-    delegation: rawScope.delegation !== false,
-    moa: rawScope.moa !== false,
+    // An editor needs defaults to render every tab. They must not become
+    // selected payloads when reopening a sparse CLI preset or import.
+    auxiliary: rawScope.auxiliary !== false && src.auxiliary !== void 0,
+    delegation: rawScope.delegation !== false && src.delegation !== void 0,
+    moa: rawScope.moa !== false && src.moa !== void 0,
     model: Boolean(rawScope.model ?? false),
     fallback_providers: Boolean(rawScope.fallback_providers ?? false),
     providers: Boolean(rawScope.providers ?? false)
@@ -1081,6 +1106,8 @@ function visitRoutes(pack, scope, visit) {
   }
 }
 function validatePack(pack) {
+  const options = packOptionIssues(pack.scope, pack.merge_mode);
+  if (options.length) return options;
   const issues = routeCollectionIssues(pack, pack.scope, pack.merge_mode);
   if (issues.length) return issues;
   if (pack.scope.providers) {
@@ -1359,6 +1386,8 @@ function providerStubsForDiff(raw, patchBase) {
   return result;
 }
 function computeTargetPackView(pack, opts) {
+  const [badOption] = packOptionIssues(pack.scope, pack.merge_mode);
+  if (badOption) throw new Error(badOption.message);
   const cloned = stripSecrets(pack);
   const effectiveScope = cloned.scope;
   if (opts?.skipPlanes) {
@@ -1776,7 +1805,7 @@ function yamlScalar(v) {
   if (typeof v === "boolean" || typeof v === "number") return String(v);
   const s = String(v);
   if (s === "") return '""';
-  if (/^[a-zA-Z0-9_./-]+$/.test(s) && s !== "true" && s !== "false" && s !== "null" && Number.isNaN(Number(s))) {
+  if (/^[a-zA-Z_][a-zA-Z0-9_./-]*$/.test(s) && !/^(true|false|null|yes|no|on|off)$/i.test(s)) {
     return s;
   }
   return JSON.stringify(s);
@@ -1806,7 +1835,7 @@ function toYamlLines(value, indent = 0) {
     if (entries.length === 0) return [`${pad}{}`];
     const lines = [];
     for (const [k, v] of entries) {
-      const keyStr = /^[a-zA-Z0-9_.-]+$/.test(k) ? k : JSON.stringify(k);
+      const keyStr = yamlScalar(k);
       if (Array.isArray(v)) {
         if (v.length === 0) {
           lines.push(`${pad}${keyStr}: []`);
@@ -1928,7 +1957,7 @@ function parseSimpleYaml(text) {
       } else if (idx < lines.length && lines[idx].indent === objIndent && (lines[idx].text.startsWith("- ") || lines[idx].text === "-")) {
         obj[k] = parseBlock(objIndent);
       } else {
-        obj[k] = {};
+        obj[k] = null;
       }
     }
     return obj;
@@ -1972,7 +2001,13 @@ function parsePackText(rawText) {
       parsed = parseSimpleYaml(trimmed);
     }
   }
-  return normalizePack(parsed);
+  if (!isPlainObject(parsed) || typeof parsed.name !== "string" || !PACK_NAME_RE.test(parsed.name.trim()) || parsed.name.includes("..")) throw new Error("Import requires a preset with a valid name.");
+  if (parsed.version !== void 0 && parsed.version !== 1) throw new Error("Pack version must be 1.");
+  const pack = normalizePack(parsed);
+  if (!Object.keys(pack.scope).some((key) => pack.scope[key] && Object.hasOwn(parsed, key))) {
+    throw new Error("No selected section contains settings.");
+  }
+  return pack;
 }
 
 // src-desktop/transport.ts
@@ -2283,10 +2318,11 @@ async function retainRouteSocket(route, options) {
   return typeof res === "function" ? res : () => {
   };
 }
-async function fetchCliJsonConfig(route, options) {
+async function fetchCliJsonConfig(target, options) {
+  const { route } = target;
   const sections = ["delegation", "auxiliary", "moa", "model", "fallback_providers", "providers"];
   const combined = {};
-  let foundAny = false;
+  const failed = /* @__PURE__ */ new Set();
   const routeArg = resolveRouteArg(route);
   let cursor = 0;
   const workers = Array.from({ length: 2 }, async () => {
@@ -2301,26 +2337,29 @@ async function fetchCliJsonConfig(route, options) {
           25e3,
           options
         );
-        const text = typeof res?.output === "string" ? res.output : typeof res?.stdout === "string" ? res.stdout : "";
-        if (res?.blocked || res?.code !== 0 || !text) continue;
-        const raw = text.trim();
-        const objStart = raw.indexOf("{");
-        const arrStart = raw.indexOf("[");
-        let start = -1;
-        if (objStart >= 0 && arrStart >= 0) start = Math.min(objStart, arrStart);
-        else start = Math.max(objStart, arrStart);
-        if (start < 0) continue;
-        const parsed = JSON.parse(raw.slice(start));
-        if (parsed !== null && parsed !== void 0) {
-          combined[section] = parsed;
-          foundAny = true;
-        }
+        requireCompleteTierBRead(res, target);
+        const text = typeof res.output === "string" ? res.output : typeof res.stdout === "string" ? res.stdout : "";
+        const diagnostic = text.trim() || (typeof res.stderr === "string" ? res.stderr.trim() : "");
+        if (res.code === 1 && diagnostic === `Config key not set: ${section}`) continue;
+        if (res.code !== 0) throw new Error("CLI read failed");
+        const value = JSON.parse(text);
+        if (value === null && (section === "model" || section === "fallback_providers")) continue;
+        if (section === "model" && typeof value === "string") {
+          combined.model = { default: value };
+        } else if (section === "fallback_providers" ? Array.isArray(value) : isPlainObject(value)) {
+          combined[section] = value;
+        } else throw new Error("Unexpected section format");
       } catch {
+        failed.add(section);
       }
     }
   });
   await Promise.all(workers);
-  return foundAny ? combined : null;
+  if (failed.size) {
+    const names = sections.filter((key) => failed.has(key)).join(", ");
+    throw new Error(`Incomplete settings from ${target.handle}. Could not read ${names}. Refresh and try again.`);
+  }
+  return Object.keys(combined).length ? combined : null;
 }
 function findPreferredTarget(targets, activeConnId, activeProfile) {
   if (!targets.length) return null;
@@ -2513,61 +2552,40 @@ async function inspectTarget(target, opts) {
     let mtime = typeof mtimeRes?.mtime === "number" ? mtimeRes.mtime : 0;
     let safeConfig = stripSecrets(rawConfig);
     let tierAState = null;
-    const hasPluginRpc = Boolean(
-      pingRes?.ok && pingRes.profile === target.targetProfile
-    );
-    if (hasPluginRpc) {
+    const hasPluginRpc = pingRes?.ok && pingRes.profile === target.targetProfile;
+    const needsRouting = !("auxiliary" in safeConfig || "delegation" in safeConfig || "moa" in safeConfig);
+    if (hasPluginRpc || quick && needsRouting) {
       const candidate = await host.requestProfile(
         routeArg,
         "plugin.fleet-model-matrix.inspect_profile",
         { profile: target.targetProfile },
-        1e4,
+        quick ? 8e3 : 1e4,
         reqOpts
       ).catch(() => null);
-      if (candidate?.ok && candidate.profile === target.targetProfile) {
+      if (candidate?.ok === true && candidate.profile === target.targetProfile) {
+        if (incompleteSettings(candidate, target) || !TIER_B_PLANES.some((key) => Object.hasOwn(candidate, key))) {
+          throw new Error("Incomplete profile settings. Refresh before syncing.");
+        }
         tierAState = candidate;
+        if (typeof candidate.mtime === "number") mtime = candidate.mtime;
+        const sections = {};
+        for (const key of TIER_B_PLANES) {
+          if (candidate[key] !== void 0) sections[key] = candidate[key];
+        }
+        safeConfig = { ...safeConfig, ...stripSecrets(sections) };
+      } else if (hasPluginRpc || candidate?.code === "inspect_error") {
+        throw new Error("The agent did not return its routing settings. Refresh before syncing.");
       }
     }
-    if (hasPluginRpc && !tierAState) {
-      throw new Error("The agent did not return its routing settings. Refresh before syncing.");
-    }
-    if (tierAState) {
-      if (typeof tierAState.mtime === "number") mtime = tierAState.mtime;
-      const tierASections = {};
-      for (const sec of ["auxiliary", "delegation", "moa", "model", "fallback_providers", "providers"]) {
-        if (tierAState[sec] !== void 0) {
-          tierASections[sec] = tierAState[sec];
+    if (!tierAState) {
+      if (fullRes) requireCompleteTierBRead(fullRes, target);
+      if (needsRouting) {
+        const cliCfg = await fetchCliJsonConfig(target, reqOpts);
+        if (!cliCfg) throw new Error(`Could not read routing settings from ${target.handle}.`);
+        if (typeof mtimeRes?.mtime === "number" && await readTierBRevision(target) !== mtime) {
+          throw new Error("Settings changed during the CLI read. Refresh and try again.");
         }
-      }
-      safeConfig = { ...safeConfig, ...stripSecrets(tierASections) };
-    } else if (!("auxiliary" in safeConfig) && !("delegation" in safeConfig) && !("moa" in safeConfig)) {
-      if (quick) {
-        const candidate = await host.requestProfile(
-          routeArg,
-          "plugin.fleet-model-matrix.inspect_profile",
-          { profile: target.targetProfile },
-          8e3,
-          reqOpts
-        ).catch(() => null);
-        if (candidate?.ok && candidate.profile === target.targetProfile) {
-          tierAState = candidate;
-          if (typeof tierAState.mtime === "number") mtime = tierAState.mtime;
-          const tierASections = {};
-          for (const sec of ["auxiliary", "delegation", "moa", "model", "fallback_providers", "providers"]) {
-            if (tierAState[sec] !== void 0) {
-              tierASections[sec] = tierAState[sec];
-            }
-          }
-          safeConfig = { ...safeConfig, ...stripSecrets(tierASections) };
-        }
-      }
-      if (!tierAState && !("auxiliary" in safeConfig) && !("delegation" in safeConfig) && !("moa" in safeConfig)) {
-        const cliCfg = await fetchCliJsonConfig(target.route, reqOpts);
-        if (cliCfg) {
-          safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) };
-        } else {
-          throw new Error(`Could not read config from ${target.handle} (gateway timed out and CLI fallback unavailable).`);
-        }
+        safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) };
       }
     }
     const catalogProviders = (modelOptsRes?.providers ?? []).map((p) => ({
@@ -3521,6 +3539,14 @@ async function readTierBRevision(target) {
   }
   return res.mtime;
 }
+function incompleteSettings(res, target) {
+  return failedPackRpc(res) || res.truncated || res.redacted || res.masked || res.hidden || res.projection || res.projected || res.complete === false || res.profile !== void 0 && res.profile !== target.targetProfile;
+}
+function requireCompleteTierBRead(res, target) {
+  if (incompleteSettings(res, target)) {
+    throw new Error("Tier B requires a complete target config read.");
+  }
+}
 async function readTierBState(target, checkProjection = false) {
   const mtime = await readTierBRevision(target);
   const route = resolveRouteArg(target.route);
@@ -3533,9 +3559,7 @@ async function readTierBState(target, checkProjection = false) {
   );
   const config = res?.config;
   if (!isPlainObject(config)) throw new Error("Target config could not be read.");
-  if (failedPackRpc(res) || res.redacted || res.masked || res.hidden || res.projection || res.projected || res.complete === false || res.profile !== void 0 && res.profile !== target.targetProfile) {
-    throw new Error("Tier B requires a complete target config read.");
-  }
+  requireCompleteTierBRead(res, target);
   if (checkProjection && !TIER_B_PLANES.some((plane) => Object.hasOwn(config, plane))) {
     const legacy = await host.requestProfile(
       route,
@@ -3776,6 +3800,33 @@ async function previewTierA(inspection, proposed, plan) {
   if (rows.length !== result.diff.total_changes) throw new Error("Incomplete change preview. Refresh agents.");
   return rows;
 }
+function tierAWriteFailure(reply, fallback) {
+  const snapshotId = typeof reply?.snapshot_id === "string" ? reply.snapshot_id.trim() : "";
+  if (!snapshotId && reply?.code !== "readback_mismatch") return { message: reply?.detail || fallback };
+  return {
+    snapshotId: snapshotId || void 0,
+    writeVerified: reply?.write_verified === true,
+    message: [
+      reply?.detail,
+      reply?.write_verified ? "Refresh and compare before retrying." : "Settings may have changed. Refresh and compare before retrying.",
+      snapshotId && `Recovery snapshot ${snapshotId}`
+    ].filter(Boolean).join(" ")
+  };
+}
+function recoveryNotice(owner, target, outcome) {
+  if (!owner || outcome.status !== "error" || !outcome.snapshotId || target.key !== outcome.targetKey) return null;
+  return {
+    key: JSON.stringify([owner, target.connectionId, target.targetProfile, outcome.snapshotId]),
+    owner,
+    targetKey: target.key,
+    connectionId: target.connectionId,
+    profile: target.targetProfile,
+    handle: target.handle,
+    machine: target.connectionLabel || target.connectionId,
+    snapshotId: outcome.snapshotId,
+    writeVerified: outcome.writeVerified === true
+  };
+}
 async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
   const target = inspection.target;
   if (!decision.selected) {
@@ -3913,7 +3964,7 @@ async function pushPackToTarget(ctx, inspection, pack, decision, opts) {
           handle: target.handle,
           status: "error",
           tier: "A",
-          message: res?.detail || "The agent did not verify the write. Refresh and compare before retrying."
+          ...tierAWriteFailure(res, "The agent did not verify the write. Refresh and compare before retrying.")
         };
       } catch (err) {
         return {
@@ -4069,7 +4120,7 @@ async function rollbackSnapshot(snapshot, targets) {
       if (res?.ok === true && res.verified === true) {
         return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id}.` };
       }
-      return { ok: false, message: res?.detail || "Target backend did not verify the rollback." };
+      return { ok: false, ...tierAWriteFailure(res, "Target backend did not verify the rollback.") };
     }
     const changes = snapshot.tier_b_changes;
     if (!Array.isArray(changes) || changes.length === 0 || changes.some(
@@ -6106,7 +6157,7 @@ import {
   usePluginI18n
 } from "@hermes/plugin-sdk";
 import { useEffect, useMemo as useMemo3, useState as useState6 } from "react";
-import { jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
+import { Fragment as Fragment3, jsx as jsx6, jsxs as jsxs6 } from "react/jsx-runtime";
 function defaultDecision(selected) {
   return {
     selected,
@@ -6151,6 +6202,7 @@ function PushDrawer({
   open,
   onOpenChange,
   pack,
+  recoveryOwner,
   inspections,
   loadingFleet = false,
   sourceAgentKey,
@@ -6170,7 +6222,9 @@ function PushDrawer({
   const [groups, setGroups] = useState6(() => loadTargetGroups(ctx));
   const [newGroupName, setNewGroupName] = useState6("");
   const [running, setRunning] = useState6(false);
-  const [outcomes, setOutcomes] = useState6({});
+  const [run, setRun] = useState6();
+  const outcomes = run && run.owner === recoveryOwner ? run.outcomes : {};
+  const [notices, setNotices] = useState6({});
   useEffect(() => {
     if (!open) return;
     setCopyMainModel(Boolean(pack.scope.model));
@@ -6191,10 +6245,10 @@ function PushDrawer({
     [effectivePushPack, sourcePlugins]
   );
   useEffect(() => {
+    setRun(void 0);
     if (open) {
       setAutoEnablePlugins(false);
       setDecisions({});
-      setOutcomes({});
     }
   }, [open]);
   useEffect(() => {
@@ -6344,7 +6398,7 @@ function PushDrawer({
     if (!canApply) return;
     const toApply = Object.fromEntries(changed.map((i) => [i.target.key, decisions[i.target.key]]));
     setRunning(true);
-    setOutcomes({});
+    setRun(void 0);
     try {
       const results = await pushPackToFleet(
         ctx,
@@ -6352,7 +6406,14 @@ function PushDrawer({
         effectivePushPack,
         toApply,
         (outcome) => {
-          setOutcomes((prev) => ({ ...prev, [outcome.targetKey]: outcome }));
+          setRun((prev) => ({
+            owner: recoveryOwner,
+            outcomes: { ...prev?.outcomes, [outcome.targetKey]: outcome }
+          }));
+          if (outcome.status !== "error" || !outcome.snapshotId) return;
+          const destination2 = changed.find((i) => i.target.key === outcome.targetKey)?.target;
+          const notice = destination2 && recoveryNotice(recoveryOwner, destination2, outcome);
+          if (notice) setNotices((prev) => ({ ...prev, [notice.key]: notice }));
         },
         { autoEnablePlugins: effectiveAutoEnable, sourcePlugins }
       );
@@ -6458,6 +6519,32 @@ function PushDrawer({
             /* @__PURE__ */ jsx6("span", { children: "Refresh agents" })
           ] })
         ] }),
+        Object.values(notices).filter((n) => n.owner === recoveryOwner).map((notice) => {
+          const target = inspections.find((i) => i.target.connectionId === notice.connectionId && i.target.targetProfile === notice.profile);
+          const current = outcomes[notice.targetKey];
+          const detail = current?.status === "error" && current.snapshotId === notice.snapshotId && current.message;
+          const summary = notice.writeVerified ? "Settings were written and verified. Check the backup before retrying." : "Settings may have changed. Refresh and compare before retrying.";
+          return /* @__PURE__ */ jsxs6("div", { className: "fmm-banner-warn mb-2", role: "alert", children: [
+            /* @__PURE__ */ jsxs6("span", { children: [
+              /* @__PURE__ */ jsx6("strong", { children: notice.handle }),
+              " \xB7 ",
+              notice.profile,
+              " on ",
+              notice.machine,
+              /* @__PURE__ */ jsx6("br", {}),
+              detail || `${summary} Recovery snapshot ${notice.snapshotId}`,
+              !target?.ok || !target.target.reachable ? /* @__PURE__ */ jsxs6(Fragment3, { children: [
+                /* @__PURE__ */ jsx6("br", {}),
+                "Original agent unavailable. Reconnect to check or restore the backup."
+              ] }) : null
+            ] }),
+            /* @__PURE__ */ jsx6(Button6, { type: "button", size: "xs", variant: "outline", onClick: () => setNotices((prev) => {
+              const next = { ...prev };
+              delete next[notice.key];
+              return next;
+            }), children: "Dismiss" })
+          ] }, notice.key);
+        }),
         loadingFleet && inspections.length === 0 ? /* @__PURE__ */ jsx6("div", { className: "py-6", children: /* @__PURE__ */ jsx6(Loader, { label: "Scanning destination agents\u2026" }) }) : null,
         groupedByMachine.map((machine) => {
           const selectableInMachine = machine.items.filter((i) => i.ok);
@@ -6608,7 +6695,7 @@ function PushDrawer({
                     children: "Reset overrides"
                   }
                 ) : null,
-                outcome?.message && outcome.status !== "skipped" ? /* @__PURE__ */ jsx6("div", { className: "mt-1.5 pl-7 text-xs text-muted-foreground", children: outcome.message }) : null
+                outcome?.message && outcome.status !== "skipped" && !(recoveryOwner && outcome.status === "error" && outcome.snapshotId) ? /* @__PURE__ */ jsx6("div", { className: "mt-1.5 pl-7 text-xs text-muted-foreground", children: outcome.message }) : null
               ] }) }, tInfo.key);
             }) })
           ] }, machine.connectionId);
@@ -6631,7 +6718,7 @@ function PushDrawer({
 }
 
 // src-desktop/components/MatrixWorkspace.tsx
-import { Fragment as Fragment3, jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
+import { Fragment as Fragment4, jsx as jsx7, jsxs as jsxs7 } from "react/jsx-runtime";
 var UI_MODE_STORAGE_KEY = "ui_mode";
 var EXACT_SYNC_MERGE = {
   auxiliary: "replace",
@@ -6665,6 +6752,10 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
   const qc = useQueryClient();
   const activeProfile = useValue(host2.state.profile);
   const activeConnId = useValue(host2.state.connectionId);
+  const focus = useValue(
+    host2.state.focusedSessionOwner ?? host2.state.profile
+  );
+  const recoveryOwner = typeof focus === "string" ? JSON.stringify([activeConnId, focus]) : focus?.connectionId && focus.profile ? JSON.stringify([focus.connectionId, focus.profile]) : null;
   const pushOpen = useValue(pushDrawerAtom);
   const [uiMode, setUiModeState] = useState7(
     () => ctx.storage.get(UI_MODE_STORAGE_KEY, "simple") === "advanced" ? "advanced" : "simple"
@@ -7329,7 +7420,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
           }
         )
       ] }) : null,
-      /* @__PURE__ */ jsx7(PanelDetail, { children: !hasSource ? /* @__PURE__ */ jsx7("div", { className: "fmm-banner-info", role: "status", children: loadingAgent || targetsQuery.isFetching ? "Reading agent settings\u2026" : "Choose a connected agent or a saved preset to start. Use Advanced to import a preset." }) : /* @__PURE__ */ jsxs7(Fragment3, { children: [
+      /* @__PURE__ */ jsx7(PanelDetail, { children: !hasSource ? /* @__PURE__ */ jsx7("div", { className: "fmm-banner-info", role: "status", children: loadingAgent || targetsQuery.isFetching ? "Reading agent settings\u2026" : "Choose a connected agent or a saved preset to start. Use Advanced to import a preset." }) : /* @__PURE__ */ jsxs7(Fragment4, { children: [
         /* @__PURE__ */ jsx7("div", { className: "fmm-tabs-bar", children: /* @__PURE__ */ jsx7(Tabs, { onValueChange: (v) => setActiveTab(v), value: activeTab, children: /* @__PURE__ */ jsxs7(TabsList, { children: [
           /* @__PURE__ */ jsx7(TabsTrigger, { value: "primary", children: t("workspace.tabPrimary") }),
           /* @__PURE__ */ jsx7(TabsTrigger, { value: "auxiliary", children: t("workspace.tabAuxiliary") }),
@@ -7603,6 +7694,7 @@ function MatrixWorkspace({ ctx, pushDrawerAtom }) {
         },
         open: pushOpen && hasSource && !loadingAgent,
         pack,
+        recoveryOwner,
         simpleMode: uiMode === "simple",
         sourceAgentKey: selectedAgentKey || void 0,
         sourceFallbacks,

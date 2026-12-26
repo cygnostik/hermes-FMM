@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import stat
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -68,26 +69,30 @@ def _make_user_dir(path: Path) -> Path:
     return path
 
 
+def _atomic_private_write(path: Path, payload: str) -> None:
+    """Publish a complete private file without changing its parent directory."""
+    fd, tmp_name = tempfile.mkstemp(prefix=".fmm-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if os.name == "posix":
+                os.fchmod(fh.fileno(), 0o600)
+            fh.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _atomic_json_write(path: Path, data: Any) -> None:
     _make_user_dir(path.parent)
     if _hermes_atomic_json_write is not None:
         _hermes_atomic_json_write(path, data)
     else:
         payload = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.chmod(tmp_name, 0o600)
-            os.replace(tmp_name, path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        _atomic_private_write(path, payload)
 
 
 def _read_json_or_empty(path: Path) -> dict[str, Any]:
@@ -275,6 +280,23 @@ def export_pack(
             # Valid JSON is valid YAML 1.2 when PyYAML is absent
             return json.dumps(pack, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     raise ValueError(f"Unsupported export format '{fmt}'; expected 'yaml' or 'json'.")
+
+
+def write_pack_export(path: Path, payload: str) -> None:
+    """Keep user-selected output outside the plugin's managed directory policy."""
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        # Replacing a directory entry requires less access than writing its file.
+        if not stat.S_ISREG(existing.st_mode):
+            raise ValueError("Choose a regular file for the pack export.")
+        if os.name == "posix" and existing.st_uid != os.geteuid():
+            raise PermissionError("The existing export file belongs to another user.")
+        if not (existing.st_mode & stat.S_IWUSR) or not os.access(path, os.W_OK):
+            raise PermissionError("The existing export file is read-only.")
+    _atomic_private_write(path, payload)
 
 
 def import_pack(

@@ -141,6 +141,13 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const qc = useQueryClient()
   const activeProfile = useValue(host.state.profile)
   const activeConnId = useValue(host.state.connectionId)
+  // A multiplexed gateway can focus another machine's identically named profile.
+  const focus = useValue<string | { connectionId: string; profile: string } | null>(
+    host.state.focusedSessionOwner ?? host.state.profile
+  )
+  const recoveryOwner = typeof focus === 'string'
+    ? JSON.stringify([activeConnId, focus])
+    : focus?.connectionId && focus.profile ? JSON.stringify([focus.connectionId, focus.profile]) : null
   const pushOpen = useValue(pushDrawerAtom)
 
   const [uiMode, setUiModeState] = useState<UiMode>(() =>
@@ -1190,6 +1197,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         }}
         open={pushOpen && hasSource && !loadingAgent}
         pack={pack}
+        recoveryOwner={recoveryOwner}
         simpleMode={uiMode === 'simple'}
         sourceAgentKey={selectedAgentKey || undefined}
         sourceFallbacks={sourceFallbacks}

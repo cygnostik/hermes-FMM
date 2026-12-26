@@ -92,12 +92,13 @@ async function retainRouteSocket(
 }
 
 async function fetchCliJsonConfig(
-  route: PluginProfileRoute,
+  target: FleetTarget,
   options?: { spawnPriority?: 'background' | 'foreground' }
 ): Promise<Record<string, unknown> | null> {
+  const { route } = target
   const sections = ['delegation', 'auxiliary', 'moa', 'model', 'fallback_providers', 'providers'] as const
   const combined: Record<string, unknown> = {}
-  let foundAny = false
+  const failed = new Set<PlaneKey>()
   const routeArg = resolveRouteArg(route)
 
   // Throttle CLI spawns to max 2 concurrent so we never saturate the gateway RPC worker pool
@@ -107,40 +108,39 @@ async function fetchCliJsonConfig(
       const section = sections[cursor]
       cursor += 1
       try {
-        const res = await host.requestProfile<{
-          code?: number
-          output?: string
-          stdout?: string
-          blocked?: boolean
-        }>(
+        const res = await host.requestProfile<Record<string, unknown>>(
           routeArg,
           'cli.exec',
           { argv: ['-p', route.targetProfile, 'config', 'get', section, '--json'] },
           25_000,
           options
         )
-        const text = typeof res?.output === 'string' ? res.output : typeof res?.stdout === 'string' ? res.stdout : ''
-        if (res?.blocked || res?.code !== 0 || !text) continue
-        const raw = text.trim()
-        const objStart = raw.indexOf('{')
-        const arrStart = raw.indexOf('[')
-        let start = -1
-        if (objStart >= 0 && arrStart >= 0) start = Math.min(objStart, arrStart)
-        else start = Math.max(objStart, arrStart)
-        if (start < 0) continue
-        const parsed = JSON.parse(raw.slice(start))
-        if (parsed !== null && parsed !== undefined) {
-          combined[section] = parsed
-          foundAny = true
-        }
+        requireCompleteTierBRead(res, target)
+        const text = typeof res.output === 'string' ? res.output : typeof res.stdout === 'string' ? res.stdout : ''
+        // Hermes distinguishes an unset key from other exit-1 errors on stderr.
+        // cli.exec joins stdout and stderr, while older gateways return them separately.
+        const diagnostic = text.trim() || (typeof res.stderr === 'string' ? res.stderr.trim() : '')
+        if (res.code === 1 && diagnostic === `Config key not set: ${section}`) continue
+        if (res.code !== 0) throw new Error('CLI read failed')
+        const value: unknown = JSON.parse(text)
+        if (value === null && (section === 'model' || section === 'fallback_providers')) continue
+        if (section === 'model' && typeof value === 'string') {
+          combined.model = { default: value }
+        } else if (section === 'fallback_providers' ? Array.isArray(value) : isPlainObject(value)) {
+          combined[section] = value
+        } else throw new Error('Unexpected section format')
       } catch {
-        // Section may be unset or CLI unavailable
+        failed.add(section)
       }
     }
   })
   await Promise.all(workers)
 
-  return foundAny ? combined : null
+  if (failed.size) {
+    const names = sections.filter(key => failed.has(key)).join(', ')
+    throw new Error(`Incomplete settings from ${target.handle}. Could not read ${names}. Refresh and try again.`)
+  }
+  return Object.keys(combined).length ? combined : null
 }
 
 export function findPreferredTarget(
@@ -432,70 +432,43 @@ export async function inspectTarget(
       advanced_delegation_active?: boolean
     }
     let tierAState: TierAInspectResult | null = null
-    const hasPluginRpc = Boolean(
-      pingRes?.ok && pingRes.profile === target.targetProfile
-    )
-    if (hasPluginRpc) {
-      const candidate = await host
-        .requestProfile<TierAInspectResult>(
-          routeArg,
-          'plugin.fleet-model-matrix.inspect_profile',
-          { profile: target.targetProfile },
-          10_000,
-          reqOpts
-        )
-        .catch(() => null)
-      if (candidate?.ok && candidate.profile === target.targetProfile) {
+    const hasPluginRpc = pingRes?.ok && pingRes.profile === target.targetProfile
+    const needsRouting = !('auxiliary' in safeConfig || 'delegation' in safeConfig || 'moa' in safeConfig)
+    if (hasPluginRpc || (quick && needsRouting)) {
+      const candidate = await host.requestProfile<TierAInspectResult & { code?: string }>(
+        routeArg,
+        'plugin.fleet-model-matrix.inspect_profile',
+        { profile: target.targetProfile },
+        quick ? 8_000 : 10_000,
+        reqOpts
+      ).catch(() => null)
+      if (candidate?.ok === true && candidate.profile === target.targetProfile) {
+        if (incompleteSettings(candidate, target) || !TIER_B_PLANES.some(key => Object.hasOwn(candidate, key))) {
+          throw new Error('Incomplete profile settings. Refresh before syncing.')
+        }
         tierAState = candidate
+        if (typeof candidate.mtime === 'number') mtime = candidate.mtime
+        const sections: Record<string, unknown> = {}
+        for (const key of TIER_B_PLANES) {
+          if (candidate[key] !== undefined) sections[key] = candidate[key]
+        }
+        safeConfig = { ...safeConfig, ...stripSecrets(sections) }
+      } else if (hasPluginRpc || candidate?.code === 'inspect_error') {
+        throw new Error('The agent did not return its routing settings. Refresh before syncing.')
       }
     }
 
-    if (hasPluginRpc && !tierAState) {
-      throw new Error('The agent did not return its routing settings. Refresh before syncing.')
-    }
-    if (tierAState) {
-      if (typeof tierAState.mtime === 'number') mtime = tierAState.mtime
-      const tierASections: Record<string, unknown> = {}
-      for (const sec of ['auxiliary', 'delegation', 'moa', 'model', 'fallback_providers', 'providers'] as const) {
-        if (tierAState[sec] !== undefined) {
-          tierASections[sec] = tierAState[sec]
+    if (!tierAState) {
+      if (fullRes) requireCompleteTierBRead(fullRes, target)
+      if (needsRouting) {
+        const cliCfg = await fetchCliJsonConfig(target, reqOpts)
+        if (!cliCfg) throw new Error(`Could not read routing settings from ${target.handle}.`)
+        if (typeof mtimeRes?.mtime === 'number' && await readTierBRevision(target) !== mtime) {
+          throw new Error('Settings changed during the CLI read. Refresh and try again.')
         }
-      }
-      safeConfig = { ...safeConfig, ...stripSecrets(tierASections) }
-    } else if (!('auxiliary' in safeConfig) && !('delegation' in safeConfig) && !('moa' in safeConfig)) {
-      // Fallback: if config.get(full) failed or omitted routing sections, try Tier-A inspect_profile (in quick mode) then CLI
-      if (quick) {
-        const candidate = await host
-          .requestProfile<TierAInspectResult>(
-            routeArg,
-            'plugin.fleet-model-matrix.inspect_profile',
-            { profile: target.targetProfile },
-            8_000,
-            reqOpts
-          )
-          .catch(() => null)
-        if (candidate?.ok && candidate.profile === target.targetProfile) {
-          tierAState = candidate
-          if (typeof tierAState.mtime === 'number') mtime = tierAState.mtime
-          const tierASections: Record<string, unknown> = {}
-          for (const sec of ['auxiliary', 'delegation', 'moa', 'model', 'fallback_providers', 'providers'] as const) {
-            if (tierAState[sec] !== undefined) {
-              tierASections[sec] = tierAState[sec]
-            }
-          }
-          safeConfig = { ...safeConfig, ...stripSecrets(tierASections) }
-        }
-      }
-      if (!tierAState && !('auxiliary' in safeConfig) && !('delegation' in safeConfig) && !('moa' in safeConfig)) {
-        const cliCfg = await fetchCliJsonConfig(target.route, reqOpts)
-        if (cliCfg) {
-          safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
-        } else {
-          throw new Error(`Could not read config from ${target.handle} (gateway timed out and CLI fallback unavailable).`)
-        }
+        safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
       }
     }
-
     const catalogProviders = (modelOptsRes?.providers ?? []).map(p => ({
       slug: p.slug,
       name: p.name,
@@ -1673,6 +1646,17 @@ async function readTierBRevision(target: FleetTarget): Promise<number> {
   return res.mtime
 }
 
+function incompleteSettings(res: Record<string, unknown>, target: FleetTarget) {
+  return failedPackRpc(res) || res.truncated || res.redacted || res.masked || res.hidden || res.projection ||
+    res.projected || res.complete === false || (res.profile !== undefined && res.profile !== target.targetProfile)
+}
+
+function requireCompleteTierBRead(res: Record<string, unknown>, target: FleetTarget) {
+  if (incompleteSettings(res, target)) {
+    throw new Error('Tier B requires a complete target config read.')
+  }
+}
+
 async function readTierBState(target: FleetTarget, checkProjection = false): Promise<{
   config: Record<string, unknown>
   mtime: number
@@ -1684,10 +1668,7 @@ async function readTierBState(target: FleetTarget, checkProjection = false): Pro
   )
   const config = res?.config
   if (!isPlainObject(config)) throw new Error('Target config could not be read.')
-  if (failedPackRpc(res) || res.redacted || res.masked || res.hidden || res.projection || res.projected ||
-      res.complete === false || (res.profile !== undefined && res.profile !== target.targetProfile)) {
-    throw new Error('Tier B requires a complete target config read.')
-  }
+  requireCompleteTierBRead(res, target)
   if (checkProjection && !TIER_B_PLANES.some(plane => Object.hasOwn(config, plane))) {
     // Empty legacy configs and the new presentation-only full projection can look alike.
     // The legacy provider getter identifies the full-config backend without exporting secrets.
@@ -1968,6 +1949,41 @@ async function previewTierA(inspection: TargetInspection, proposed: ModelMatrixP
   return rows
 }
 
+type TierAWriteReply = {
+  ok?: boolean
+  verified?: boolean
+  write_verified?: boolean
+  code?: string
+  detail?: string
+  snapshot_id?: string
+}
+
+function tierAWriteFailure(reply: TierAWriteReply | undefined, fallback: string) {
+  const snapshotId = typeof reply?.snapshot_id === 'string' ? reply.snapshot_id.trim() : ''
+  if (!snapshotId && reply?.code !== 'readback_mismatch') return { message: reply?.detail || fallback }
+  return {
+    snapshotId: snapshotId || undefined,
+    writeVerified: reply?.write_verified === true,
+    message: [
+      reply?.detail,
+      reply?.write_verified ? 'Refresh and compare before retrying.' : 'Settings may have changed. Refresh and compare before retrying.',
+      snapshotId && `Recovery snapshot ${snapshotId}`
+    ].filter(Boolean).join(' ')
+  }
+}
+
+// Session notices are identifiers only. Never retain the inspection, config,
+// RPC detail or backup contents after the push dialog closes.
+export function recoveryNotice(owner: string | null, target: FleetTarget, outcome: PushTargetOutcome) {
+  if (!owner || outcome.status !== 'error' || !outcome.snapshotId || target.key !== outcome.targetKey) return null
+  return {
+    key: JSON.stringify([owner, target.connectionId, target.targetProfile, outcome.snapshotId]),
+    owner, targetKey: target.key, connectionId: target.connectionId, profile: target.targetProfile,
+    handle: target.handle, machine: target.connectionLabel || target.connectionId,
+    snapshotId: outcome.snapshotId, writeVerified: outcome.writeVerified === true
+  }
+}
+
 export async function pushPackToTarget(
   ctx: PluginContext,
   inspection: TargetInspection,
@@ -2063,13 +2079,8 @@ export async function pushPackToTarget(
     // Try Tier-A atomic plugin RPC first
     if (inspection.tier === 'A') {
       try {
-        const res = await host.requestProfile<{
-          ok?: boolean
-          code?: string
-          detail?: string
+        const res = await host.requestProfile<TierAWriteReply & {
           new_mtime?: number
-          snapshot_id?: string
-          verified?: boolean
           verified_diff?: { total_changes?: number }
         }>(
           routeArg,
@@ -2115,7 +2126,7 @@ export async function pushPackToTarget(
           handle: target.handle,
           status: 'error',
           tier: 'A',
-          message: res?.detail || 'The agent did not verify the write. Refresh and compare before retrying.'
+          ...tierAWriteFailure(res, 'The agent did not verify the write. Refresh and compare before retrying.')
         }
       } catch (err) {
         return {
@@ -2277,7 +2288,7 @@ export async function rollbackSnapshot(
   try {
     release = await retainRouteSocket(target.route, TIER_B_FOREGROUND)
     if (snapshot.tier === 'A') {
-      const res = await host.requestProfile<{ ok?: boolean; detail?: string; verified?: boolean }>(
+      const res = await host.requestProfile<TierAWriteReply>(
         resolveRouteArg(target.route),
         'plugin.fleet-model-matrix.rollback_snapshot',
         { profile: target.targetProfile, snapshot_id: snapshot.snapshot_id },
@@ -2287,7 +2298,7 @@ export async function rollbackSnapshot(
       if (res?.ok === true && res.verified === true) {
         return { ok: true, message: `Restored ${target.handle} from ${snapshot.snapshot_id}.` }
       }
-      return { ok: false, message: res?.detail || 'Target backend did not verify the rollback.' }
+      return { ok: false, ...tierAWriteFailure(res, 'Target backend did not verify the rollback.') }
     }
 
     const changes = snapshot.tier_b_changes

@@ -24,7 +24,7 @@ except ImportError:
     _hermes_config = None  # type: ignore[assignment]
 
 PLUGIN_ID = "fleet-model-matrix"
-PLUGIN_VERSION = "1.1.2"
+PLUGIN_VERSION = "1.1.3"
 NON_INTERACTIVE_REFUSAL = (
     "Refusing interactive prompt in non-interactive mode; pass --yes."
 )
@@ -47,6 +47,15 @@ def _json_safe(obj: Any) -> Any:
 
 def _emit_json(payload: Any) -> None:
     print(json.dumps(_json_safe(payload), indent=2, ensure_ascii=False, allow_nan=False))
+
+
+def _write_error_text(result: Mapping[str, Any], prefix: str, *, chat: bool = False) -> str:
+    detail = str(result.get("detail") or result.get("code") or "Unknown error")
+    snapshot = result.get("snapshot_id")
+    if not snapshot:
+        return f"{prefix}: {detail}" if chat or not result.get("detail") else detail
+    warning = "" if result.get("write_verified") else " Settings may have changed."
+    return f"{detail}{warning} Compare settings before retrying. Recovery snapshot {snapshot}"
 
 
 def _resolve_base_dir(ctx: Any) -> Path | None:
@@ -358,6 +367,37 @@ def _format_status_text(state: Mapping[str, Any], profile_name: str) -> str:
     return "\n".join(lines)
 
 
+def _confirm_chat_change(
+    ctx: PluginContext, profile_name: str, action: str, source: str, preview: Mapping[str, Any]
+) -> str | None:
+    """Return a refusal message unless this slash-command user approves the reviewed paths."""
+    if not preview.get("ok"):
+        detail = preview.get("detail") or preview.get("managed_error") or preview.get("code")
+        return f"Preview failed. {detail or 'No changes made.'}"
+    diff, revision = preview["diff"], preview["mtime"]
+    if isinstance(revision, bool) or not isinstance(revision, (float, int)) or not math.isfinite(revision):
+        return "No changes made. The profile revision is unavailable."
+    lines = [
+        f"{action} {source} on profile {profile_name!r} (revision {revision})?",
+        f"Sections: {', '.join(diff['sections'])}",
+    ]
+    for kind, symbol in (("added", "+"), ("changed", "~"), ("removed", "-")):
+        lines.extend(f"{symbol} {item['path']!r}" for item in diff[kind])
+    if not diff["total_changes"]:
+        lines.append("No routing path changes.")
+    lines.extend(f"Warning: {warning['message']}" for warning in preview.get("warnings", []))
+    question = "\n".join(lines)
+    try:
+        choice = ctx.ask_choice(question, ["Cancel", action])
+    except Exception:
+        choice = None
+    if choice != action:
+        return f"{question}\nNo changes made. Confirmation was cancelled or unavailable."
+    if _get_profile_name(ctx) != profile_name:
+        return "No changes made. The active profile changed. Preview again."
+    return None
+
+
 def register(ctx: PluginContext) -> None:
     """Register Gateway RPCs, CLI tree, slash command, and bundled skill."""
 
@@ -410,12 +450,10 @@ def register(ctx: PluginContext) -> None:
         base_dir = _resolve_base_dir(ctx)
         try:
             pack_obj = _resolve_pack_from_params(params, base_dir=base_dir)
-            merge_mode = params.get("merge_mode")
-            scope = params.get("scope")
             res = writer.preview_pack_application(
                 pack_obj,
-                merge_mode=merge_mode if isinstance(merge_mode, Mapping) else None,
-                scope=scope if isinstance(scope, Mapping) else None,
+                merge_mode=params.get("merge_mode"),
+                scope=params.get("scope"),
             )
             return _json_safe(res)
         except FileNotFoundError as exc:
@@ -433,13 +471,11 @@ def register(ctx: PluginContext) -> None:
         base_dir = _resolve_base_dir(ctx)
         try:
             pack_obj = _resolve_pack_from_params(params, base_dir=base_dir)
-            merge_mode = params.get("merge_mode")
-            scope = params.get("scope")
             res = writer.apply_pack_atomic(
                 pack_obj,
                 expected_mtime=params.get("expected_mtime"),
-                merge_mode=merge_mode if isinstance(merge_mode, Mapping) else None,
-                scope=scope if isinstance(scope, Mapping) else None,
+                merge_mode=params.get("merge_mode"),
+                scope=params.get("scope"),
                 dry_run=bool(params.get("dry_run", False)),
                 snapshot_label=str(params.get("snapshot_label") or ""),
                 profile_name=_get_profile_name(ctx),
@@ -746,7 +782,7 @@ def register(ctx: PluginContext) -> None:
                     )
                     out_path = str(getattr(args, "output", "") or "").strip()
                     if out_path:
-                        Path(out_path).write_text(exported, encoding="utf-8")
+                        storage.write_pack_export(Path(out_path), exported)
                         print(f"Exported pack '{args.name}' to {out_path}.")
                     else:
                         print(exported, end="")
@@ -802,6 +838,8 @@ def register(ctx: PluginContext) -> None:
                 )
                 if json_mode:
                     _emit_json(res)
+                elif not res.get("ok"):
+                    print(res.get("detail") or res.get("managed_error") or "Preview failed.", file=sys.stderr)
                 else:
                     diff = res.get("diff", {})
                     print(
@@ -844,7 +882,7 @@ def register(ctx: PluginContext) -> None:
                     _emit_json(res)
                 elif not res.get("ok"):
                     print(
-                        res.get("detail") or f"Apply failed: {res.get('code')}",
+                        _write_error_text(res, "Apply failed"),
                         file=sys.stderr,
                     )
                 elif dry_run:
@@ -899,7 +937,7 @@ def register(ctx: PluginContext) -> None:
                     )
                 else:
                     print(
-                        res.get("detail") or f"Rollback failed: {res.get('code')}",
+                        _write_error_text(res, "Rollback failed"),
                         file=sys.stderr,
                     )
                 if not res.get("ok"):
@@ -990,8 +1028,13 @@ def register(ctx: PluginContext) -> None:
             pack_name = tokens[1].strip()
             try:
                 pack_obj = storage.get_pack(pack_name, base_dir=base_dir)
+                preview = writer.preview_pack_application(pack_obj)
+                refusal = _confirm_chat_change(ctx, profile_name, "Apply", f"pack {pack_name!r}", preview)
+                if refusal:
+                    return refusal
                 res = writer.apply_pack_atomic(
                     pack_obj,
+                    expected_mtime=preview["mtime"],
                     profile_name=profile_name,
                     max_snapshots=max_snapshots,
                     base_dir=base_dir,
@@ -999,7 +1042,7 @@ def register(ctx: PluginContext) -> None:
             except Exception as exc:
                 return f"Failed to apply pack '{pack_name}': {exc}"
             if not res.get("ok"):
-                return f"Failed to apply pack '{pack_name}': {res.get('detail') or res.get('code')}"
+                return _write_error_text(res, f"Failed to apply pack '{pack_name}'", chat=True)
             return (
                 f"Applied pack '{pack_name}' (snapshot={res.get('snapshot_id')}, "
                 f"new_mtime={res.get('new_mtime')}). {res.get('active_session_notice', '')}"
@@ -1013,11 +1056,20 @@ def register(ctx: PluginContext) -> None:
                     if not snaps:
                         return "No rollback snapshots available."
                     snap_id = str(snaps[0]["snapshot_id"])
-                res = writer.rollback_from_snapshot(snap_id, profile_name=profile_name, base_dir=base_dir)
+                preview = writer.rollback_from_snapshot(
+                    snap_id, profile_name=profile_name, base_dir=base_dir, dry_run=True
+                )
+                refusal = _confirm_chat_change(ctx, profile_name, "Restore", f"backup {snap_id!r}", preview)
+                if refusal:
+                    return refusal
+                res = writer.rollback_from_snapshot(
+                    snap_id, profile_name=profile_name, base_dir=base_dir,
+                    expected_mtime=preview["mtime"], expected_snapshot=preview["snapshot"],
+                )
             except Exception as exc:
                 return f"Rollback failed: {exc}"
             if not res.get("ok"):
-                return f"Rollback failed: {res.get('detail') or res.get('code')}"
+                return _write_error_text(res, "Rollback failed", chat=True)
             return f"Rolled back to snapshot '{snap_id}' (new_mtime={res.get('new_mtime')})."
 
         return (

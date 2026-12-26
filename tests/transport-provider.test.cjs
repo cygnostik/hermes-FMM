@@ -129,6 +129,19 @@ test('Tier B confirms empty defaults against the full target, including indirect
   }
 })
 
+test('Tier B refuses a partial inspection and push even with complete-looking unbound routes', async () => {
+  const before = { auxiliary: { vision: codex } }
+  const app = fixture('B', before, { auxiliary: { vision: google } }, undefined, { partial: true })
+  const inspection = await app.inspect()
+  assert.equal(inspection.ok, false)
+  assert.match(inspection.error, /complete target config/)
+  await assert.rejects(app.preview(), /Invalid target route or revision/)
+  const direct = fixture('B', before, { auxiliary: { vision: google } }, undefined, { partial: true })
+  assert.equal((await direct.apply()).status, 'error')
+  app.assertNoWrites()
+  direct.assertNoWrites()
+})
+
 test('Tier B never treats an explicitly projected config or other empty shapes as proven defaults', async () => {
   for (const [extra, meta] of [[{ api_key: '' }, { redacted: true }], [{ headers: {} }, { partial: true }],
     [{ api_key: ' ' }], [{ api_key: null }], [{ headers: [] }], [{ headers: { Authorization: '' } }],

@@ -165,6 +165,14 @@ class TestValidateGate(unittest.TestCase):
         self.assertEqual(entry["version"], manifest["version"])
         self.assertEqual(entry["requires_hermes"], manifest["requires_hermes"])
         self.assertIn("Disclosure —", entry["description"])
+        media_root = f"{entry['repo']}/releases/download/v{manifest['version']}/"
+        self.assertEqual(entry["image"], media_root + "catalog-banner-1200x600.webp")
+        self.assertEqual(entry["screenshots"], [
+            media_root + name for name in (
+                "01-matrix-overview-dark.png", "02-fleet-diff-preview.png",
+                "03-moa-and-delegation-editor.png", "04-light-theme.png",
+            )
+        ])
         caps = entry["capabilities"]
         self.assertEqual(caps.get("provides_tools"), manifest["provides_tools"])
         self.assertEqual(caps.get("provides_hooks"), manifest["provides_hooks"])
@@ -194,8 +202,9 @@ class TestValidateGate(unittest.TestCase):
 
         catalog_path = PLUGIN_ROOT / "plugin-catalog" / "fleet-model-matrix.yaml"
         if catalog_path.is_file():
-            catalog_text = catalog_path.read_text(encoding="utf-8")
-            self.assertIn("/docs/screenshots/catalog-banner-1200x600.png", catalog_text)
+            webp = (shots_dir / "catalog-banner-1200x600.webp").read_bytes()
+            self.assertEqual(webp[:4], b"RIFF")
+            self.assertEqual(webp[8:12], b"WEBP")
 
         try:
             from PIL import Image  # type: ignore[import-untyped]
@@ -205,7 +214,8 @@ class TestValidateGate(unittest.TestCase):
         # Shared Hermes Marketplace safe band surviving 360x180 card, 1134x359 wide-hero,
         # 900x359 medium-hero, and 390x194 narrow-hero centered object-fit: cover crops.
         safe_left, safe_top, safe_right, safe_bottom = 60, 130, 1140, 470
-        im = Image.open(shots_dir / "catalog-banner-1200x600.png").convert("RGB")
+        im = Image.open(shots_dir / "catalog-banner-1200x600.webp").convert("RGB")
+        self.assertEqual(im.size, (1200, 600))
         w, h = im.size
         px = im.load()
         fg_rows = [y for y in range(h) if any(max(px[x, y]) > 65 for x in range(w))]

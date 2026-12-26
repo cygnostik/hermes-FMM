@@ -124,14 +124,73 @@ class RouteRecovery(unittest.TestCase):
         self.assertEqual(storage.get_pack("recovery", self.data), saved)
         self.assertEqual(self.cfg.config_path.read_bytes(), original)
 
-    def assert_refused_before_normalization(self, incoming, **overrides):
+    def assert_refused_before_normalization(self, incoming, path="fallback_providers", **overrides):
         with mock.patch.object(writer, "normalize_pack", wraps=writer.normalize_pack) as normalize:
             for result in (writer.preview_pack_application(incoming, **overrides),
                            writer.apply_pack_atomic(incoming, dry_run=True, base_dir=self.data, **overrides),
                            writer.apply_pack_atomic(incoming, base_dir=self.data, **overrides)):
                 self.assertFalse(result["ok"], result)
-                self.assertTrue(any(i["path"].startswith("fallback_providers") for i in result["issues"]))
+                self.assertTrue(any(i["path"].startswith(path) for i in result["issues"]), result)
             normalize.assert_not_called()
+        self.assertEqual(self.cfg.write_calls, [])
+        self.assertEqual(storage.list_snapshots(base_dir=self.data), [])
+
+    def test_provider_replace_rejects_partial_or_implicit_clears_before_normalization(self):
+        before = {"providers": {"lab": {"api": A}}, "auxiliary": {"vision": {"timeout": 20}}}
+        self.cfg._persist(self.cfg.config_path, before)
+        saved = storage.save_pack(pack(**before), base_dir=self.data)
+        for fields in ({}, {"providers": None}, {"providers": []},
+                       {"providers": {"lab": None, "other": {"api": B}}}):
+            with self.subTest(fields=fields):
+                incoming = pack(auxiliary={"vision": {"timeout": 45}}, **fields)
+                incoming["scope"]["providers"] = True
+                incoming["merge_mode"] = {"providers": "replace"}
+                with self.assertRaisesRegex(ValueError, "providers"):
+                    storage.import_pack(json.dumps(incoming), overwrite=True, base_dir=self.data)
+                with self.assertRaisesRegex(ValueError, "providers"):
+                    compute_section_patch(before, incoming)
+                self.assert_refused_before_normalization(incoming, "providers")
+        self.assertEqual(storage.get_pack("recovery", self.data), saved)
+        self.assertEqual(self.cfg.read_user_config_raw(), before)
+        snap = self.apply(pack(providers={}), merge_mode={"providers": "replace"})
+        self.assertEqual(self.cfg.read_user_config_raw(), {**before, "providers": {}})
+        self.assertTrue(writer.rollback_from_snapshot(snap, base_dir=self.data)["verified"])
+        self.assertEqual(self.cfg.read_user_config_raw(), before)
+
+    def test_invalid_scope_and_null_sections_cannot_clear_selected_settings(self):
+        before = {"auxiliary": {"vision": {"timeout": 20}}, "delegation": {"fallback_providers": [ROW]}}
+        self.cfg._persist(self.cfg.config_path, before)
+        for section in ("auxiliary", "delegation", "moa", "model"):
+            with self.subTest(section=section):
+                self.assert_refused_before_normalization(pack(**{section: None}), section,
+                                                         merge_mode={section: "replace"})
+        for malformed in (ROW, [ROW, False]):
+            self.assert_refused_before_normalization(pack(delegation={"fallback_providers": malformed}),
+                                                     "delegation.fallback_providers")
+        for flag in ("false", 0, None):
+            incoming = pack(auxiliary={})
+            incoming["scope"]["auxiliary"] = flag
+            self.assert_refused_before_normalization(incoming, "scope.auxiliary", merge_mode={"auxiliary": "replace"})
+        self.assertEqual(self.cfg.read_user_config_raw(), before)
+
+    def test_newly_selected_model_and_provider_are_previewed_written_and_restorable(self):
+        before = {"model": MODEL, "providers": {"lab": {"api": A}}}
+        after = {"model": {**MODEL, "default": "new"}, "providers": {"lab": {"api": B}}}
+        self.cfg._persist(self.cfg.config_path, before)
+        incoming = {**pack(), **after}
+        selected = pack(**after)["scope"]
+        snapshot_id = self.apply(incoming, scope=selected)
+        self.assertEqual(self.cfg.read_user_config_raw(), after)
+        self.assertEqual(storage.get_snapshot(snapshot_id, self.data)["touched_sections"], ["model", "providers"])
+        self.assertFalse(any(incoming["scope"].values()))
+        self.assertTrue(writer.rollback_from_snapshot(snapshot_id, base_dir=self.data)["verified"])
+        self.assertEqual(self.cfg.read_user_config_raw(), before)
+
+    def test_no_selected_payload_does_not_create_unrestorable_backup(self):
+        self.cfg._persist(self.cfg.config_path, {"model": MODEL})
+        for result in (writer.preview_pack_application(pack()), writer.apply_pack_atomic(pack(), base_dir=self.data)):
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["issues"][0]["code"], "empty_scope")
         self.assertEqual(self.cfg.write_calls, [])
         self.assertEqual(storage.list_snapshots(base_dir=self.data), [])
 

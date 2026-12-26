@@ -90,6 +90,15 @@ test('Tier B preflights every inverse before restoring even an unrelated first C
   await refused(app)
 })
 
+test('Tier B refuses an otherwise exact rollback read marked partial', async () => {
+  const app = redirect()
+  await push(app)
+  app.read = () => ({ config: structuredClone(app.config), partial: true })
+  await refused(app)
+  app.read = undefined
+  assert.equal((await app.rollback()).ok, true)
+})
+
 test('Tier B refuses projected or incomplete recovery reads even if the written stub is visible', async () => {
   const app = redirect()
   await push(app)

@@ -58,6 +58,7 @@ The screenshots show the plugin in a test shell with sample agents and settings.
 - **Install and enable required plugins** starts off. Turning it on for a push allows Hermes to enable existing plugins or download catalog plugins on those destinations. Hermes can require additional consent. If activation fails, resolve it in Hermes Market before retrying. For model-provider plugins, Matrix checks the requested provider ID on the destination. An enabled plugin is not proof that the provider registered or that you are signed in. If Hermes can’t confirm registration, update Matrix on both ends and check the provider on that agent before retrying.
 - Presets, exports and backups filter recognized credential fields. References such as `${ENV_VAR}` can remain. Configure credentials on each destination. If a provider or endpoint change would reuse an existing key, resolve the credential conflict there before retrying. Review custom headers, URLs and free-text notes before sharing a preset.
 - The Python plugin stores presets and backups in profile-specific plugin data. It retains 25 backups per profile by default. Changes are verified per agent. A failure on one agent does not undo successful changes on others.
+- After a failed push, reopen the push dialog in the same Matrix workspace to see the reported backup ID. The warning lasts until you dismiss it or leave the workspace. Server backups stay on the original machine. That machine and profile must be online to check or restore them.
 - Some older gateways support a limited CLI fallback. Its preview is an estimate, and individual settings may be written separately. It requires complete, profile-specific settings. If Hermes only provides a partial view, install the Python plugin on the destination. Desktop keeps fallback backups locally and refuses to restore legacy backups without enough information to verify them.
 
 ## Command line
@@ -79,11 +80,19 @@ hermes fleet-model-matrix rollback --list
 hermes fleet-model-matrix rollback <snapshot_id>
 ```
 
-Use `--mode replace` for a full replacement of the selected routing sections. In chat, `/fleet-model-matrix status` shows the active settings and `/fleet-model-matrix presets` lists saved packs.
+Use `--mode replace` for a full replacement of the selected routing sections. In chat, `/fleet-model-matrix status` shows the active settings and `/fleet-model-matrix presets` lists saved packs. Run `/fleet-model-matrix use <pack>` or `/fleet-model-matrix rollback [snapshot_id]` to review the affected paths and confirm the change. Without a confirmation prompt, chat leaves the profile unchanged.
+
+## Changes in 1.1.3
+
+Preview and apply reject incomplete provider rows and inconsistent section selections before changing settings. The CLI can capture settings from a fresh profile with no Mixture of Agents section. Desktop preserves the difference between a missing section and an explicit replacement.
+
+Chat checks the reviewed profile revision before applying or restoring settings. Desktop rejects partial settings from older gateways during inspection.
 
 ## Tested versions
 
-We retested **Fleet Model Matrix 1.1.2** on macOS (Apple silicon) on December 23, 2026.
+**Fleet Model Matrix 1.1.3** passed Hermes validation and plugin registration on 1.1.1 and on [development revision a482b7a](https://github.com/NousResearch/hermes-agent/tree/a482b7af419695dd4b0e8c2d6ad5eb61a1d650c7). Tests cover chat confirmation, changed settings between preview and apply, incomplete gateway responses and restoring earlier settings in an isolated profile.
+
+Earlier checks for **Fleet Model Matrix 1.1.2** on macOS (Apple silicon), December 23, 2026, included the following runs.
 
 - **[Hermes Agent 1.1.0](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.0)** with Python 3.14.9: a clean local install and an upgrade from **Fleet Model Matrix 1.1.0** both passed. Saved presets survived the upgrade. We verified preview, dry-run, apply, backup creation and settings after restart. Incomplete or conflicting routes were rejected without changing settings.
 - **Hermes Agent development build `1.0.8+2111.gdaa5815.dirty`**: we checked provider switching, including two providers with the same model ID. In a separate Desktop test, we saved and reopened presets to check the provider, model, custom address and API mode.

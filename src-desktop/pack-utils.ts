@@ -800,6 +800,29 @@ export function sanitizeProviderStubs(raw: unknown): ModelMatrixPack['providers'
   return out
 }
 
+// A quoted "false" is truthy in JavaScript and Python. Refuse ambiguous
+// selections and merge modes before either runtime can silently change intent.
+function packOptionIssues(scope: unknown, mode: unknown): ValidationIssue[] {
+  const issues: ValidationIssue[] = []
+  const invalid = (path: string, reason: string) => {
+    issues.push({ severity: 'error', path, code: 'invalid_pack_option', message: `${path} ${reason}` })
+  }
+  if (scope !== undefined && !isPlainObject(scope)) invalid('scope', 'must be a mapping.')
+  if (mode !== undefined && !isPlainObject(mode)) invalid('merge_mode', 'must be a mapping.')
+  for (const key of Object.keys(defaultScope())) {
+    if (isPlainObject(scope) && Object.hasOwn(scope, key) && typeof scope[key] !== 'boolean') {
+      invalid(`scope.${key}`, 'must be a boolean.')
+    }
+    if (isPlainObject(mode) && Object.hasOwn(mode, key)) {
+      const value = mode[key]
+      if (typeof value !== 'string' || !['patch', 'replace'].includes(value.trim().toLowerCase())) {
+        invalid(`merge_mode.${key}`, 'must be patch or replace.')
+      }
+    }
+  }
+  return issues
+}
+
 // Inspect selected collections before the editor normalizers can filter rows,
 // supply a default preset, or turn a malformed replacement into an empty one.
 // Preview and push can also receive raw packs, after per-target scope skips.
@@ -839,6 +862,7 @@ function routeCollectionIssues(
   }
 
   // An omitted patch is a no-op. Replace (the default) requires explicit intent.
+  if (scope.model && src.model !== undefined) mapping(src.model, 'model')
   if (scope.fallback_providers && (mode.fallback_providers !== 'patch' || Object.hasOwn(src, 'fallback_providers'))) {
     rows(src.fallback_providers, 'fallback_providers', chains)
   }
@@ -897,14 +921,18 @@ function routeCollectionIssues(
 
 export function normalizePack(raw: unknown): ModelMatrixPack {
   const src = isPlainObject(raw) ? stripSecrets(raw) : {}
+  const [badOption] = packOptionIssues(src.scope, src.merge_mode)
+  if (badOption) throw new Error(badOption.message)
   const now = new Date().toISOString()
   const rawScope = isPlainObject(src.scope) ? src.scope : {}
   const rawMerge = isPlainObject(src.merge_mode) ? src.merge_mode : {}
 
   const scope: PackScope = {
-    auxiliary: rawScope.auxiliary !== false,
-    delegation: rawScope.delegation !== false,
-    moa: rawScope.moa !== false,
+    // An editor needs defaults to render every tab. They must not become
+    // selected payloads when reopening a sparse CLI preset or import.
+    auxiliary: rawScope.auxiliary !== false && src.auxiliary !== undefined,
+    delegation: rawScope.delegation !== false && src.delegation !== undefined,
+    moa: rawScope.moa !== false && src.moa !== undefined,
     model: Boolean(rawScope.model ?? false),
     fallback_providers: Boolean(rawScope.fallback_providers ?? false),
     providers: Boolean(rawScope.providers ?? false)
@@ -1093,6 +1121,8 @@ function visitRoutes(
 }
 
 export function validatePack(pack: ModelMatrixPack): ValidationIssue[] {
+  const options = packOptionIssues(pack.scope, pack.merge_mode)
+  if (options.length) return options
   const issues = routeCollectionIssues(pack, pack.scope, pack.merge_mode)
   if (issues.length) return issues
   if (pack.scope.providers) {
@@ -1389,6 +1419,8 @@ export function computeTargetPackView(
   pack: ModelMatrixPack,
   opts?: { skipPlanes?: Partial<Record<PlaneKey, boolean>>; keepDefaultDelegation?: boolean; providerRemap?: Record<string, string> }
 ): { pack: ModelMatrixPack; effectiveScope: PackScope } {
+  const [badOption] = packOptionIssues(pack.scope, pack.merge_mode)
+  if (badOption) throw new Error(badOption.message)
   // Raw inspections can enter here before normalization. Scrub the whole
   // pack so masks and model credentials never reach a target-specific view.
   const cloned = stripSecrets(pack)
@@ -1905,7 +1937,8 @@ function yamlScalar(v: unknown): string {
   if (typeof v === 'boolean' || typeof v === 'number') return String(v)
   const s = String(v)
   if (s === '') return '""'
-  if (/^[a-zA-Z0-9_./-]+$/.test(s) && s !== 'true' && s !== 'false' && s !== 'null' && Number.isNaN(Number(s))) {
+  // PyYAML also interprets yes/no, on/off and ISO dates as non-string values.
+  if (/^[a-zA-Z_][a-zA-Z0-9_./-]*$/.test(s) && !/^(true|false|null|yes|no|on|off)$/i.test(s)) {
     return s
   }
   return JSON.stringify(s)
@@ -1936,7 +1969,7 @@ function toYamlLines(value: unknown, indent = 0): string[] {
     if (entries.length === 0) return [`${pad}{}`]
     const lines: string[] = []
     for (const [k, v] of entries) {
-      const keyStr = /^[a-zA-Z0-9_.-]+$/.test(k) ? k : JSON.stringify(k)
+      const keyStr = yamlScalar(k)
       if (Array.isArray(v)) {
         if (v.length === 0) {
           lines.push(`${pad}${keyStr}: []`)
@@ -2074,7 +2107,8 @@ function parseSimpleYaml(text: string): unknown {
       } else if (idx < lines.length && lines[idx].indent === objIndent && (lines[idx].text.startsWith('- ') || lines[idx].text === '-')) {
         obj[k] = parseBlock(objIndent)
       } else {
-        obj[k] = {}
+        // A blank YAML value is null. Only explicit {} means an empty map.
+        obj[k] = null
       }
     }
     return obj
@@ -2122,5 +2156,12 @@ export function parsePackText(rawText: string): ModelMatrixPack {
       parsed = parseSimpleYaml(trimmed)
     }
   }
-  return normalizePack(parsed)
+  if (!isPlainObject(parsed) || typeof parsed.name !== 'string' || !PACK_NAME_RE.test(parsed.name.trim()) ||
+      parsed.name.includes('..')) throw new Error('Import requires a preset with a valid name.')
+  if (parsed.version !== undefined && parsed.version !== 1) throw new Error('Pack version must be 1.')
+  const pack = normalizePack(parsed)
+  if (!(Object.keys(pack.scope) as PlaneKey[]).some(key => pack.scope[key] && Object.hasOwn(parsed, key))) {
+    throw new Error('No selected section contains settings.')
+  }
+  return pack
 }

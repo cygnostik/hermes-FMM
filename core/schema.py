@@ -1407,6 +1407,11 @@ def validate_delegation(raw: Any) -> list[ValidationIssue]:
             )
         )
 
+    # None means inherit here. A malformed list must never normalize to
+    # inheritance or quietly lose one of its fallback routes.
+    if raw.get("fallback_providers") is not None:
+        issues.extend(validate_fallback_shape(raw, "patch", path="delegation.fallback_providers"))
+
     backends = raw.get("backends")
     if backends is not None:
         if not isinstance(backends, Mapping):
@@ -2089,18 +2094,34 @@ def normalize_merge_mode(merge_mode: Mapping[str, Any] | None) -> dict[str, str]
     return out
 
 
-def validate_fallback_shape(pack: Mapping[str, Any], mode: str) -> list[ValidationIssue]:
+def validate_fallback_shape(
+    pack: Mapping[str, Any], mode: str, *, path: str = "fallback_providers"
+) -> list[ValidationIssue]:
     """Only an explicit list can replace the chain; an omitted patch is a no-op."""
     if mode == "patch" and "fallback_providers" not in pack:
         return []
     entries = pack.get("fallback_providers")
     if not isinstance(entries, list):
-        return [ValidationIssue("error", "fallback_providers",
+        return [ValidationIssue("error", path,
                                 "fallback_providers must be a list. Use [] to clear it in Replace mode.",
                                 "invalid_fallback_providers")]
-    return [ValidationIssue("error", f"fallback_providers[{idx}]",
+    return [ValidationIssue("error", f"{path}[{idx}]",
                             "fallback_providers entry must be a mapping.", "invalid_fallback_entry")
             for idx, entry in enumerate(entries) if not isinstance(entry, Mapping)]
+
+
+def validate_provider_shape(pack: Mapping[str, Any], mode: str) -> list[ValidationIssue]:
+    """A replacement must be explicit. Never drop an invalid row and replace with the rest."""
+    if mode == "patch" and "providers" not in pack:
+        return []
+    providers = pack.get("providers")
+    if not isinstance(providers, Mapping):
+        return [ValidationIssue("error", "providers",
+                                "providers must be a mapping. Use {} to clear it in Replace mode.",
+                                "invalid_providers_type")]
+    return [ValidationIssue("error", f"providers.{slug}", "Provider entry must be a mapping.",
+                            "invalid_provider_entry")
+            for slug, stub in providers.items() if not isinstance(stub, Mapping)]
 
 
 def normalize_pack(raw: Any) -> dict[str, Any]:
@@ -2221,7 +2242,7 @@ def validate_pack(raw: Any) -> list[ValidationIssue]:
                 issues.append(ValidationIssue("error", ".".join(path), "Invalid credential reference.", "invalid_key_env"))
 
     raw_scope = raw.get("scope")
-    if raw_scope is not None and not isinstance(raw_scope, Mapping):
+    if "scope" in raw and not isinstance(raw_scope, Mapping):
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -2230,10 +2251,15 @@ def validate_pack(raw: Any) -> list[ValidationIssue]:
                 code="invalid_scope_type",
             )
         )
+    elif isinstance(raw_scope, Mapping):
+        for key in SCOPE_KEYS:
+            if key in raw_scope and not isinstance(raw_scope[key], bool):
+                issues.append(ValidationIssue("error", f"scope.{key}",
+                                              f"scope.{key} must be a boolean.", "invalid_scope_value"))
     scope = normalize_scope(raw_scope if isinstance(raw_scope, Mapping) else None)
 
     raw_mode = raw.get("merge_mode")
-    if raw_mode is not None:
+    if "merge_mode" in raw:
         if not isinstance(raw_mode, Mapping):
             issues.append(
                 ValidationIssue(
@@ -2254,6 +2280,11 @@ def validate_pack(raw: Any) -> list[ValidationIssue]:
                             code="invalid_merge_mode_value",
                         )
                     )
+
+    for section in ("auxiliary", "delegation", "moa", "model"):
+        if scope[section] and section in raw and raw[section] is None:
+            issues.append(ValidationIssue("error", section, f"{section} must be a mapping.",
+                                          f"invalid_{section}_type"))
 
     if scope["auxiliary"] or ("auxiliary" in raw and raw["auxiliary"] is not None):
         issues.extend(validate_auxiliary(raw.get("auxiliary")))
@@ -2321,17 +2352,9 @@ def validate_pack(raw: Any) -> list[ValidationIssue]:
                         )
                     )
 
-    if scope["providers"] and "providers" in raw and raw["providers"] is not None:
-        if not isinstance(raw["providers"], Mapping):
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    path="providers",
-                    message="providers must be a mapping.",
-                    code="invalid_providers_type",
-                )
-            )
-        else:
+    if scope["providers"]:
+        issues.extend(validate_provider_shape(raw, normalize_merge_mode(raw_mode)["providers"]))
+        if isinstance(raw.get("providers"), Mapping):
             _validate_finite_numbers(raw["providers"], "providers", issues)
 
     return issues
@@ -2357,8 +2380,8 @@ def capture_pack_from_config(
         normalize_moa(raw_moa_cfg) if isinstance(raw_moa_cfg, Mapping) else {}
     )
     has_moa_presets = bool(norm_moa_cfg.get("presets"))
-    scope_is_default = scope is None or eff_scope == DEFAULT_SCOPE
-    if scope_is_default and not has_moa_presets:
+    # Optional CLI capture flags do not create a usable MoA preset.
+    if not has_moa_presets:
         eff_scope["moa"] = False
 
     raw_pack: dict[str, Any] = {

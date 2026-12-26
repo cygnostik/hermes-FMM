@@ -75,6 +75,56 @@ test('normalization rejects invalid replacement intent, including default replac
   }
 })
 
+test('scope and mode errors are rejected before import, storage, preview, or writes', async () => {
+  const app = fixture()
+  for (const fields of [
+    { scope: { ...scope, fallback_providers: 'false' } },
+    { scope: { ...scope, auxiliary: 0 } },
+    { merge_mode: { fallback_providers: 'merge' } },
+    { merge_mode: 'patch' }
+  ]) {
+    const malformed = pack({ fallback_providers: [], ...fields })
+    for (const format of ['json', 'yaml']) {
+      assert.throws(() => parsePackText(serializePack(malformed, format)), /scope|merge_mode/)
+    }
+    await assert.rejects(app.save(malformed), /scope|merge_mode/)
+    await assert.rejects(app.preview(malformed), /scope|merge_mode/)
+    assert.equal((await app.push(malformed)).status, 'error')
+  }
+  assert.deepEqual(app.writes, [])
+  assert.deepEqual(app.config, before)
+})
+
+test('plain YAML nulls and invalid documents are never imported as default presets or empty provider maps', () => {
+  for (const invalid of ['[]', 'null', 'just text', '{}', 'name: invalid name', 'name: ok\nversion: 2']) {
+    assert.throws(() => parsePackText(invalid), /name|version/)
+  }
+  const header = 'name: one\nscope:\n  providers: true\nmerge_mode:\n  providers: replace\n'
+  for (const value of ['providers:', 'providers:\n  demo:']) {
+    assert.throws(() => parsePackText(header + value), /providers/)
+  }
+  assert.deepEqual(parsePackText(header + 'providers: {}').providers, {})
+})
+
+test('YAML strings that PyYAML would convert to booleans or dates stay quoted', () => {
+  const body = pack({ name: 'on', title: 'False', description: '2026-12-09',
+    fallback_providers: [{ provider: 'yes', model: 'no' }] })
+  const yaml = serializePack(body, 'yaml')
+  for (const value of ['on', 'False', '2026-12-09', 'yes', 'no']) assert.ok(yaml.includes(JSON.stringify(value)))
+  const reread = parsePackText(yaml)
+  assert.equal(reread.name, body.name)
+  assert.deepEqual(reread.fallback_providers, body.fallback_providers)
+})
+
+test('a sparse import or CLI preset never selects editor defaults for omitted sections', async () => {
+  const raw = { name: 'shape', scope: { model: true }, model: { provider: 'custom:demo', default: 'one' } }
+  for (const value of [parsePackText(JSON.stringify(raw)), await fixture(raw, true).load()]) {
+    assert.deepEqual(Object.keys(value.scope).filter(key => value.scope[key]), ['model'])
+    assert.deepEqual(value.model, raw.model)
+  }
+  assert.throws(() => parsePackText('name: empty'), /No selected section/)
+})
+
 test('raw save rejects before RPC or either mirror, and bad stored bodies cannot reopen as clears', async () => {
   for (const fields of bad) {
     const raw = pack(fields)

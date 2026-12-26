@@ -133,12 +133,10 @@ def api_preview_pack(
         raise ValueError("Request body must be a JSON object.")
     shared_dir, legacy_dir = _storage_roots(base_dir)
     pack = _resolve_pack_arg(payload, base_dir=shared_dir, legacy_dir=legacy_dir)
-    merge_mode = payload.get("merge_mode")
-    scope = payload.get("scope")
     res = writer.preview_pack_application(
         pack,
-        merge_mode=merge_mode if isinstance(merge_mode, Mapping) else None,
-        scope=scope if isinstance(scope, Mapping) else None,
+        merge_mode=payload.get("merge_mode"),
+        scope=payload.get("scope"),
     )
     return _json_safe(res)
 
@@ -151,8 +149,6 @@ def api_apply_pack(
         raise ValueError("Request body must be a JSON object.")
     shared_dir, legacy_dir = _storage_roots(base_dir)
     pack = _resolve_pack_arg(payload, base_dir=shared_dir, legacy_dir=legacy_dir)
-    merge_mode = payload.get("merge_mode")
-    scope = payload.get("scope")
     expected_mtime = payload.get("expected_mtime")
     max_snapshots_raw = payload.get("max_snapshots", 25)
     max_snapshots = (
@@ -163,8 +159,8 @@ def api_apply_pack(
     res = writer.apply_pack_atomic(
         pack,
         expected_mtime=expected_mtime,
-        merge_mode=merge_mode if isinstance(merge_mode, Mapping) else None,
-        scope=scope if isinstance(scope, Mapping) else None,
+        merge_mode=payload.get("merge_mode"),
+        scope=payload.get("scope"),
         dry_run=bool(payload.get("dry_run", False)),
         snapshot_label=str(payload.get("snapshot_label") or ""),
         profile_name=_dashboard_profile_name(),
