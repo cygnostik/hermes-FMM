@@ -325,6 +325,7 @@ declare module '@hermes/plugin-sdk' {
     name: string
     aliases?: string[]
     auth_type?: string
+    authenticated?: boolean
     configured?: boolean
     models?: Array<string | { id: string; label?: string }>
     capabilities?: Record<string, { reasoning_efforts?: string[]; daybreak?: boolean; service_tiers?: string[] }>

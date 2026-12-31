@@ -33,6 +33,7 @@ import {
   evaluateTargetPreflight,
   inspectTarget,
   loadTargetGroups,
+  previewProviderAccess,
   previewTargetChanges,
   pushPackToFleet,
   recoveryNotice,
@@ -43,6 +44,7 @@ import type {
   AgentPluginRow,
   FallbackProviderEntry,
   ModelMatrixPack,
+  ProviderAccessPlan,
   PushTargetDecision,
   PushTargetOutcome,
   TargetGroup,
@@ -58,6 +60,7 @@ interface PushDrawerProps {
   inspections: TargetInspection[]
   loadingFleet?: boolean
   sourceAgentKey?: string
+  sourceInspection?: TargetInspection
   sourceMainModel?: Record<string, unknown>
   sourceFallbacks?: FallbackProviderEntry[]
   sourcePlugins: AgentPluginRow[]
@@ -71,14 +74,13 @@ function defaultDecision(selected: boolean): PushTargetDecision {
   return {
     selected,
     skipPlanes: {},
-    keepDefaultDelegation: false,
-    providerRemap: {}
+    keepDefaultDelegation: false
   }
 }
 
 type RecoveryNotice = NonNullable<ReturnType<typeof recoveryNotice>>
 
-type Preview = { changes: DiffItem[]; error?: string }
+type Preview = { changes: DiffItem[]; error?: string; accessPlan?: ProviderAccessPlan }
 function renderValue(value: unknown) {
   if (value === undefined || value === null || value === '') return 'Unset'
   if (typeof value !== 'object') return String(value)
@@ -88,6 +90,7 @@ function renderValue(value: unknown) {
 function ChangeList({ preview, fallback }: { preview?: Preview; fallback: boolean }) {
   if (!preview) return <div className="fmm-preview-note">Comparing settings…</div>
   if (preview.error) return <div role="alert" className="fmm-banner-danger">{preview.error}</div>
+  if (!preview.changes.length && preview.accessPlan) return null
   if (!preview.changes.length) return <div className="fmm-preview-note">No changes</div>
   return (
     <details className="fmm-change-list">
@@ -118,6 +121,7 @@ export function PushDrawer({
   inspections,
   loadingFleet = false,
   sourceAgentKey,
+  sourceInspection,
   sourceMainModel,
   sourceFallbacks,
   sourcePlugins,
@@ -238,8 +242,15 @@ export function PushDrawer({
     [inspections, decisions])
   const selectedCount = selection.length
   const blocked = selection.some(i => preflightMap.get(i.target.key)?.some(v => v.severity === 'error'))
-  const request = useMemo(() => ({ selection, pack: effectivePushPack, decisions }),
-    [selection, effectivePushPack, decisions])
+  // Consent belongs only to this open review, live source and exact set of
+  // destinations and settings. A refresh or selection change invalidates it.
+  const review = useMemo(() => ({ selection, pack: effectivePushPack, decisions, sourceInspection, open }),
+    [selection, effectivePushPack, decisions, sourceInspection, open])
+  const [approved, setApproved] = useState<typeof review>()
+  const canLink = !!sourceInspection?.ok && selection.some(i => i.target.key !== sourceInspection.target.key &&
+    preflightMap.get(i.target.key)?.some(issue => issue.canLinkAccess))
+  const copyAccess = canLink && approved === review
+  const request = useMemo(() => ({ ...review, copyAccess }), [review, copyAccess])
   const [comparison, setComparison] = useState<{ request: typeof request; byKey: Record<string, Preview> }>()
   const previews = comparison?.request === request ? comparison.byKey : {}
   useEffect(() => {
@@ -253,7 +264,11 @@ export function PushDrawer({
         const key = inspection.target.key
         let preview: Preview
         try {
-          preview = { changes: await previewTargetChanges(inspection, request.pack, request.decisions[key]) }
+          const changes = await previewTargetChanges(inspection, request.pack, request.decisions[key])
+          const needsAccess = request.copyAccess && key !== request.sourceInspection?.target.key
+          const accessPlan = await previewProviderAccess(needsAccess, request.sourceInspection,
+            inspection, request.pack, request.decisions[key])
+          preview = { changes, accessPlan }
         } catch (error) {
           preview = { changes: [], error: error instanceof Error ? error.message : 'Could not compare settings.' }
         }
@@ -269,8 +284,10 @@ export function PushDrawer({
     const preview = previews[i.target.key]
     return preview && !preview.error
   })
-  const changed = selection.filter(i => previews[i.target.key]?.changes.length)
+  const changed = selection.filter(i => previews[i.target.key]?.changes.length || previews[i.target.key]?.accessPlan)
   const canApply = !running && ready && changed.length > 0
+  const missingAccess = selection.some(i => preflightMap.get(i.target.key)?.some(issue =>
+    issue.code === 'missing_credentials' && !previews[i.target.key]?.accessPlan?.providers.includes(issue.provider ?? '')))
 
   const toggleTarget = (key: string, checked: boolean) => {
     setDecisions(prev => ({
@@ -339,7 +356,9 @@ export function PushDrawer({
 
   const executePush = async () => {
     if (!canApply) return
-    const toApply = Object.fromEntries(changed.map(i => [i.target.key, decisions[i.target.key]]))
+    const toApply = Object.fromEntries(changed.map(i => [i.target.key, {
+      ...decisions[i.target.key], accessPlan: previews[i.target.key]?.accessPlan
+    }]))
     setRunning(true)
     setRun(undefined)
     try {
@@ -375,6 +394,7 @@ export function PushDrawer({
       setDecisions({})
       onPushCompleted()
     } finally {
+      setApproved(undefined)
       setRunning(false)
     }
   }
@@ -392,9 +412,9 @@ export function PushDrawer({
         </DialogHeader>
 
         <ScrollArea className="fmm-push-scroll">
-          {/* Required Plugins Auto-Enable */}
-          {requiredPlugins.length > 0 ? (
-              <div className="fmm-flat-group mb-4">
+          {requiredPlugins.length > 0 || sourceInspection?.ok ? (
+            <div className="fmm-flat-group mb-4">
+              {requiredPlugins.length > 0 ? (
                 <div className="fmm-flat-row">
                   <div className="w-full">
                     <ToggleRow
@@ -406,7 +426,21 @@ export function PushDrawer({
                     />
                   </div>
                 </div>
-              </div>
+              ) : null}
+              {sourceInspection?.ok ? (
+                <div className="fmm-flat-row">
+                  <div className="w-full">
+                    <ToggleRow
+                      checked={copyAccess}
+                      label="Copy missing provider access for this push"
+                      description="Copy missing API keys, shared 1Password links, or default login inheritance from this machine. Existing keys stay in place."
+                      disabled={running || !canLink}
+                      onChange={checked => setApproved(checked ? review : undefined)}
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
           {/* Optional Primary Agent Model & Fallbacks Copy (Simple Mode) */}
@@ -567,7 +601,10 @@ export function PushDrawer({
                     {machine.items.map(insp => {
                       const tInfo = insp.target
                       const dec = decisions[tInfo.key] ?? defaultDecision(false)
-                      const issues = preflightMap.get(tInfo.key) ?? []
+                      const preview = previews[tInfo.key]
+                      const link = preview?.accessPlan
+                      const issues = (preflightMap.get(tInfo.key) ?? []).filter(issue =>
+                        !issue.canLinkAccess || !(link?.providers.includes(issue.provider ?? '') || (copyAccess && preview?.error)))
                       const outcome = outcomes[tInfo.key]
                       const isSource = tInfo.key === sourceAgentKey
 
@@ -641,7 +678,15 @@ export function PushDrawer({
                               </div>
                             </div>
 
-                            {/* Actionable blockers / credential remaps only */}
+                            {dec.selected && !blocked && link ? (
+                              <div className="fmm-preview-note">
+                                {link.mechanism === 'env'
+                                  ? 'Copy API key'
+                                  : link.mechanism === 'vault'
+                                    ? 'Link via 1Password'
+                                    : 'Enable default login'}: {link.providers.join(', ')}
+                              </div>
+                            ) : null}
                             {dec.selected && issues.length > 0 ? (
                               <div className="mt-2 space-y-1.5 pl-7">
                                 {issues.map((issue, idx) => (
@@ -675,31 +720,6 @@ export function PushDrawer({
                                           Skip {issue.canSkipPlane}
                                         </Button>
                                       ) : null}
-                                      {issue.code === 'missing_credentials' && issue.provider ? (
-                                        <Select disabled={running}
-                                          onValueChange={newProv =>
-                                            setDecisions(prev => ({
-                                              ...prev,
-                                              [tInfo.key]: {
-                                                ...dec,
-                                                providerRemap: { ...dec.providerRemap, [issue.provider!]: newProv }
-                                              }
-                                            }))
-                                          }
-                                          value={dec.providerRemap[issue.provider] ?? ''}
-                                        >
-                                          <SelectTrigger className="w-48" size="sm">
-                                            <SelectValue placeholder="Remap provider…" />
-                                          </SelectTrigger>
-                                          <SelectContent>
-                                            {insp.authenticatedProviders.map(ap => (
-                                              <SelectItem key={ap} value={ap}>
-                                                Use {ap}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectContent>
-                                        </Select>
-                                      ) : null}
                                     </div>
                                   </div>
                                 ))}
@@ -709,8 +729,7 @@ export function PushDrawer({
                             {dec.selected && !blocked ? (
                               <ChangeList preview={previews[tInfo.key]} fallback={insp.tier === 'B'} />
                             ) : null}
-                            {dec.selected && (dec.keepDefaultDelegation || Object.keys(dec.skipPlanes).length ||
-                              Object.keys(dec.providerRemap).length) ? (
+                            {dec.selected && (dec.keepDefaultDelegation || Object.keys(dec.skipPlanes).length) ? (
                               <Button disabled={running} size="xs" variant="ghost" type="button"
                                 onClick={() => setDecisions(prev => ({ ...prev, [tInfo.key]: defaultDecision(true) }))}>
                                 Reset overrides
@@ -746,6 +765,7 @@ export function PushDrawer({
             {running ? 'Applying settings…' : blocked ? 'Resolve errors before applying.'
               : !selectedCount ? 'Select at least one destination.'
                 : !ready ? 'Check the preview for each selected agent.'
+                  : !changed.length && missingAccess ? 'Model settings match. Check provider access.'
                   : !changed.length ? 'All selected agents match.'
                     : selectedCount === 1 ? '1 agent will be updated.'
                       : `${changed.length} of ${selectedCount} agents will be updated.`}
@@ -755,7 +775,7 @@ export function PushDrawer({
           </Button>
           <Button disabled={!canApply} onClick={executePush} type="button">
             <Codicon name={running ? 'loading' : 'cloud-upload'} size="0.85rem" spinning={running} />
-            <span>{running ? t('push.pushing') : changed.length ? `Apply to ${changed.length} agent${changed.length === 1 ? '' : 's'}` : t('push.runPush')}</span>
+            <span>{running ? t('push.pushing') : ready && changed.length ? `Apply to ${changed.length} agent${changed.length === 1 ? '' : 's'}` : t('push.runPush')}</span>
           </Button>
         </DialogFooter>
       </DialogContent>

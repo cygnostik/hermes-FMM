@@ -144,62 +144,20 @@ test('readback failures without an ID still warn, ordinary pre-write refusals do
   assert.equal(refusal.snapshotId, undefined)
 })
 
-function cliSource(overrides = {}, finalRevision = 7) {
-  const target = { key: 'one::studio', connectionId: 'one', targetProfile: 'studio', reachable: true,
-    route: { connectionId: 'one', targetProfile: 'studio', mode: 'remote' } }
-  let revisions = 0
-  const writes = []
-  const api = loadTransport({ async requestProfile(route, method, params) {
-    if (method === 'config.get' && params.key === 'mtime') return { mtime: ++revisions === 1 ? 7 : finalRevision }
-    if (method === 'config.get') throw new Error('Timed out')
+test('a timeout never turns a merged config get result into a source or push target', async () => {
+  const app = setup(method => {
+    if (method === 'config.get') throw new Error('private fixture')
     if (method.endsWith('.inspect_profile')) throw new Error('Method not found')
-    if (method !== 'cli.exec' || params.argv[3] !== 'get') {
-      writes.push(method)
-      throw new Error('Unexpected write')
-    }
-    const section = params.argv[4]
-    const reply = overrides[section]
-    if (reply instanceof Error) throw reply
-    if (reply) return reply
-    if (section === 'moa') return { code: 1, output: 'Config key not set: moa' }
-    const values = { delegation: { backend: 'default' }, auxiliary: {}, providers: {},
-      model: 'legacy-model', fallback_providers: [] }
-    return { code: 0, stdout: JSON.stringify(values[section]) }
-  } })
-  return { api, writes, inspect: () => api.inspectTarget(target, { foreground: true, quick: true }) }
-}
-
-test('CLI source reads accept explicit missing keys, model shorthand and empty optional settings', async () => {
-  const inspected = await cliSource().inspect()
-  assert.equal(inspected.ok, true, inspected.error)
-  assert.equal(inspected.rawConfig.model.default, 'legacy-model')
-  assert.equal(Object.hasOwn(inspected.rawConfig, 'moa'), false)
-  assert.deepEqual(inspected.rawConfig.fallback_providers, [])
-  const empty = await cliSource({ model: { code: 0, output: 'null' },
-    fallback_providers: { code: 0, output: 'null' } }).inspect()
-  assert.equal(empty.ok, true, empty.error)
-  assert.equal(empty.rawConfig.model, undefined)
-  assert.equal(empty.rawConfig.fallback_providers, undefined)
-})
-
-test('failed, truncated or mixed-revision CLI reads cannot become a loaded source or push target', async () => {
-  for (const failure of [new Error('private fixture'), { code: 1, output: '' },
-    { code: 1, output: 'Config key not set: providers' }, { code: 0, output: '[]', blocked: true },
-    { code: 0, output: '[]', timed_out: true }, { code: 0, output: '[]', partial: true },
-    { code: 0, output: '[]', profile: 'other' }, { code: 0, output: '[' }, { code: 0, output: '{}' }]) {
-    const app = cliSource({ fallback_providers: failure })
-    const info = await app.inspect()
-    assert.equal(info.ok, false, JSON.stringify(failure))
-    assert.match(info.error, /fallback_providers/)
-    assert.doesNotMatch(info.error, /private fixture/)
-    assert.deepEqual(info.rawConfig, {})
-    const outcome = await app.api.pushPackToTarget({}, info, {}, { selected: true })
-    assert.equal(outcome.status, 'error')
-    assert.deepEqual(app.writes, [])
-  }
-  const changed = await cliSource({}, 8).inspect()
-  assert.equal(changed.ok, false)
-  assert.match(changed.error, /changed/)
+    if (method === 'cli.exec') return { code: 0, output: '{}' }
+    throw new Error('Unexpected write')
+  })
+  const info = await app.api.inspectTarget({ ...app.target, reachable: true }, { foreground: true, quick: true })
+  assert.equal(info.ok, false)
+  assert.match(info.error, /Fleet Model Matrix/)
+  assert.doesNotMatch(info.error, /private fixture/)
+  assert.deepEqual(info.rawConfig, {})
+  assert.equal((await app.api.pushPackToTarget({}, info, app.pack, app.choice)).status, 'error')
+  assert.ok(app.calls.every(c => c.method === 'config.get' || c.method.endsWith('.inspect_profile')))
 })
 
 test('an explicit inspection error or partial report cannot silently fall back to CLI defaults', async () => {

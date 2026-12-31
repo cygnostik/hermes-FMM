@@ -4,7 +4,7 @@
 
 One of your Hermes agents has the vision model you want. Six others still use the old one. Load the first agent, compare the settings on each destination, and apply the changes you want. You can keep each agent's main chat model and credentials in place.
 
-Fleet Model Matrix works with local profiles and machines you already connect to through Hermes. Save a combination of settings as a **preset** to reuse it later. A preset doesn't create another Hermes profile.
+Fleet Model Matrix works with local profiles and machines you already connect to through Hermes. Save a combination of settings as a **preset** to reuse it later. A preset doesn't create another Hermes profile. Each model keeps its provider. A runtime example such as the stock Mixture of Agents preset is excluded unless explicitly saved. Re-capture older packs that include unwanted defaults.
 
 ## Install
 
@@ -18,7 +18,7 @@ In Hermes Desktop or the web app, open **Hermes Market → Installed**, enable *
 
 ## Check an existing preset after changing providers
 
-Earlier versions could show the new provider and model but keep the old endpoint or API mode. Updating the plugin does not rewrite saved presets or settings already applied.
+Earlier versions could show the new provider and model but keep the old endpoint or API mode. Updating the plugin does not rewrite saved presets or settings already applied. If a gateway only shares display settings, enable or update Matrix on that agent and refresh. Matrix won't guess at saved routes from the runtime defaults in `hermes config get`.
 
 Before using an affected agent, check its current settings as well as the preset. Select the model under the intended provider again, save the preset, and reopen it. Compare the **provider and model together** on one destination. Check that the endpoint and API mode belong to that provider or use its defaults. If you use a custom gateway, verify its address yourself. Never move an existing credential to a different endpoint to clear a warning.
 
@@ -56,7 +56,12 @@ The screenshots show the plugin in a test shell with sample agents and settings.
 
 - Fleet Model Matrix reads model settings and plugin availability from connected agents through Hermes. It writes selected sections on the destinations you choose. It runs on demand, with no background sync.
 - **Install and enable required plugins** starts off. Turning it on for a push allows Hermes to enable existing plugins or download catalog plugins on those destinations. Hermes can require additional consent. If activation fails, resolve it in Hermes Market before retrying. For model-provider plugins, Matrix checks the requested provider ID on the destination. An enabled plugin is not proof that the provider registered or that you are signed in. If Hermes can’t confirm registration, update Matrix on both ends and check the provider on that agent before retrying.
-- Presets, exports and backups filter recognized credential fields. References such as `${ENV_VAR}` can remain. Configure credentials on each destination. If a provider or endpoint change would reuse an existing key, resolve the credential conflict there before retrying. Review custom headers, URLs and free-text notes before sharing a preset.
+- **Copy missing provider access** is off by default and applies to one review. It requires the updated Matrix plugin on the destination and a live source on the same machine. Existing credentials are never replaced, and no keys or vault references enter packs, exports, logs, or Desktop. Changing the selection resets the option, and model rollback does not undo copied access or plugin installation.
+  - **Local API keys:** Copies missing bundled provider API keys from the source profile to the destination via Hermes's public credential writer.
+  - **Shared 1Password references:** When both profiles share the same explicitly configured 1Password account, links an existing `op://` reference into the destination's `config.yaml`.
+  - **OAuth / subscription logins:** Normal Hermes profiles already inherit root `~/.hermes/auth.json` logins automatically and require no extra step. For a bare isolated profile with `auth.inherit_default_logins: false`, opting in can re-enable default login inheritance when that provider is signed in on `default` without copying refresh tokens.
+  - Matrix verifies the destination's authentication status through Hermes after copying; this is not a paid test call to the vendor.
+- Presets, exports and backups filter recognized credential fields. References such as `${ENV_VAR}` can remain. If a provider or endpoint change would reuse an existing key, resolve the credential conflict there before retrying. Review custom headers, URLs and free-text notes before sharing a preset.
 - The Python plugin stores presets and backups in profile-specific plugin data. It retains 25 backups per profile by default. Changes are verified per agent. A failure on one agent does not undo successful changes on others.
 - After a failed push, reopen the push dialog in the same Matrix workspace to see the reported backup ID. The warning lasts until you dismiss it or leave the workspace. Server backups stay on the original machine. That machine and profile must be online to check or restore them.
 - Some older gateways support a limited CLI fallback. Its preview is an estimate, and individual settings may be written separately. It requires complete, profile-specific settings. If Hermes only provides a partial view, install the Python plugin on the destination. Desktop keeps fallback backups locally and refuses to restore legacy backups without enough information to verify them.
@@ -81,6 +86,12 @@ hermes fleet-model-matrix rollback <snapshot_id>
 ```
 
 Use `--mode replace` for a full replacement of the selected routing sections. In chat, `/fleet-model-matrix status` shows the active settings and `/fleet-model-matrix presets` lists saved packs. Run `/fleet-model-matrix use <pack>` or `/fleet-model-matrix rollback [snapshot_id]` to review the affected paths and confirm the change. Without a confirmation prompt, chat leaves the profile unchanged.
+
+## Changes in 1.1.4
+
+- Preserves exact saved routes and providers across capture, save, preview, and apply without injecting stock `DEFAULT_CONFIG` MoA OpenRouter presets.
+- Recognizes inherited Hermes authentication (including default OAuth logins and shared credential pools) via profile-scoped `model.options`, and adds an opt-in per-push switch to copy missing local API keys, link shared 1Password references, or re-enable default login inheritance on bare isolated profiles on the same machine.
+- Resolves one connection/profile owner for local preset storage and routed `list_packs`, `get_pack`, `save_pack`, and `delete_pack` calls, rejecting server replies whose owner identity cannot be established.
 
 ## Changes in 1.1.3
 

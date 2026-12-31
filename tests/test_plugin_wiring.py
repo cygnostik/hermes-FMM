@@ -165,6 +165,7 @@ class TestPluginWiring(unittest.TestCase):
         expected_rpcs = {
             "ping",
             "inspect_profile",
+            "provider_access",
             "preview_pack",
             "apply_pack",
             "list_packs",
@@ -277,6 +278,34 @@ class TestPluginWiring(unittest.TestCase):
                 code = exc.code if isinstance(exc.code, int) else 1
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_capture_excludes_runtime_defaults_but_keeps_identical_explicit_providers(self) -> None:
+        preset = {"reference_models": [{"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"}],
+                  "aggregator": {"provider": "openrouter", "model": "anthropic/claude-opus-4.8"}}
+        explicit = {"model": {"provider": "custom:desk", "default": "local"},
+                    "auxiliary": {"vision": {"provider": "custom:desk", "model": "vision"}}}
+        with mock.patch.object(writer, "_hermes_config", self.fake_cfg), mock.patch.object(
+            self.fake_cfg, "load_config_readonly", return_value={**explicit, "moa": {"presets": {"default": preset}}}
+        ):
+            for saved in (False, True):
+                with self.subTest(saved=saved):
+                    if saved:
+                        explicit["moa"] = {"presets": {"default": preset}}
+                    self.fake_cfg._persist(self.fake_cfg.config_path, explicit)
+                    inspected = self.ctx.rpcs["inspect_profile"]({"profile": "default"})
+                    self.assertTrue(inspected["ok"], inspected)
+                    self.assertEqual(inspected["routing_layer"], "user")
+                    self.assertEqual(bool(inspected["moa"]["presets"]), saved)
+                    self.assertEqual(inspected["model"]["provider"], "custom:desk")
+                    self.assertEqual(inspected["auxiliary"]["vision"]["provider"], "custom:desk")
+                    code, out, err = self._run_cli(["pack", "save", f"local-{int(saved)}", "--json"])
+                    self.assertEqual(code, 0, err)
+                    pack = json.loads(out)["pack"]
+                    self.assertEqual(pack["scope"]["moa"], saved)
+                    if saved:
+                        self.assertEqual(pack["moa"]["presets"]["default"]["aggregator"]["provider"], "openrouter")
+                    else:
+                        self.assertNotIn("moa", pack)
+
     def test_optional_cli_captures_without_moa_and_invalid_preview_feedback(self) -> None:
         self.fake_cfg._persist(self.fake_cfg.config_path, {
             "model": {"provider": "custom:lab", "default": "one"},
@@ -303,7 +332,7 @@ class TestPluginWiring(unittest.TestCase):
 
     def test_inspection_and_capture_refuse_unreadable_settings_instead_of_empty_defaults(self) -> None:
         with mock.patch.object(writer, "_hermes_config", self.fake_cfg):
-            for reader in ("read_user_config_raw", "load_config_readonly"):
+            for reader in ("read_user_config_raw", "read"):
                 with self.subTest(reader=reader), mock.patch.object(
                     self.fake_cfg, reader, side_effect=PermissionError("private fixture")
                 ):
@@ -715,6 +744,8 @@ class TestPluginWiring(unittest.TestCase):
             self.assertFalse(mismatch["ok"])
             self.assertEqual(mismatch["code"], "profile_mismatch")
             self.assertEqual(mismatch["profile"], "citadel")
+            access = real_like_ctx.rpcs["provider_access"]({"profile": "default", "action": "link"})
+            self.assertEqual(access["code"], "profile_mismatch")
 
 
 if __name__ == "__main__":

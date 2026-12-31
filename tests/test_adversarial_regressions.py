@@ -383,11 +383,11 @@ class TestAdversarialRegressions(unittest.TestCase):
 """
         )
 
-    def test_ts_inspect_cli_output_ctx_files_text_and_profile_guard(self) -> None:
-        """Verify Tier-B cli.exec output field, real ctx.files readText/writeText/trash, and cross-profile Tier-A rejection."""
+    def test_ts_inspect_user_settings_ctx_files_text_and_profile_guard(self) -> None:
+        """Verify Tier-B user layer, real ctx.files readText/writeText/trash, and cross-profile Tier-A rejection."""
         _run_ts_probe(
             """
-  // 1. Cross-profile Tier-A ping/inspect_profile mismatch must fall back to Tier-B cli.exec (output field)
+  // 1. Cross-profile Tier-A ping/inspect_profile mismatch must use only the full user-layer reply
   const target: any = {
     key: 'local::default',
     connectionId: 'local',
@@ -406,23 +406,15 @@ class TestAdversarialRegressions(unittest.TestCase):
       return { ok: true, profile: 'citadel' }
     }
     if (method === 'config.get' && params?.key === 'mtime') return { mtime: 77 }
-    if (method === 'config.get' && params?.key === 'full') return { config: { model: { provider: 'google-ai-ultra', default: 'gemini-4-hydrogen' } } }
+    if (method === 'config.get' && params?.key === 'full') return { config: {
+      model: { provider: 'google-ai-ultra', default: 'gemini-4-hydrogen' },
+      auxiliary: { compression: { provider: 'openai-codex', model: 'gpt-6-luna-900k', reasoning_effort: 'minimal' } },
+      delegation: { backend: 'model_map', backends: { model_map: { default: 'Sol', options: [
+        { name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }] } } }
+    } }
     if (method === 'model.options') return { providers: [{ slug: 'openai-codex', configured: true }] }
     if (method === 'runtime.describe') return { plugins: ['advanced-delegation'] }
-    if (method === 'cli.exec') {
-      const section = params?.argv?.[4]
-      if (section === 'auxiliary') {
-        return { code: 0, blocked: false, output: JSON.stringify({ compression: { provider: 'openai-codex', model: 'gpt-6-luna-900k', reasoning_effort: 'minimal' } }) }
-      }
-      if (section === 'delegation') {
-        return { code: 0, blocked: false, output: JSON.stringify({ backend: 'model_map', backends: { model_map: { default: 'Sol', options: [{ name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }] } } }) }
-      }
-      if (section === 'moa') {
-        return { code: 0, blocked: false, output: JSON.stringify({ default_preset: 'default', presets: { default: { enabled: true, reference_models: [{ provider: 'openai-codex', model: 'gpt-6.1-sol', enabled: true }], aggregator: { provider: 'google-ai-ultra', model: 'gemini-4-carbon' } } } }) }
-      }
-      return { code: 1, blocked: false, output: 'Config key not set: ' + section }
-    }
-    return {}
+    throw new Error('Unexpected request')
   }
 
   const insp = await inspectTarget(target, { foreground: true })
@@ -640,7 +632,7 @@ class TestAdversarialRegressions(unittest.TestCase):
         )
 
     def test_ts_tier_b_fetches_fallback_providers_and_validates_entries(self) -> None:
-        """Tier-B cli.exec inspection must fetch fallback_providers & providers, and validatePack must validate fallback entries."""
+        """Tier-B inspection must fetch fallback_providers & providers, and validatePack must validate fallback entries."""
         _run_ts_probe(
             """
   const target: any = {
@@ -662,33 +654,16 @@ class TestAdversarialRegressions(unittest.TestCase):
       throw err
     }
     if (method === 'config.get' && params?.key === 'mtime') return { mtime: 88 }
-    if (method === 'config.get' && params?.key === 'full') return { config: {} }
+    if (method === 'config.get' && params?.key === 'full') return { config: {
+      fallback_providers: [
+        { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+        { provider: 'nous', model: 'deepseek/deepseek-v4-pro-0813' }
+      ],
+      providers: { 'custom-lan': { base_url: 'http://127.0.0.1:8000/v1', api_key: 'sk-secret-strip', key_env: 'LAN_KEY' } }
+    } }
     if (method === 'model.options') return { providers: [{ slug: 'openai-codex', configured: true }] }
     if (method === 'runtime.describe') return { plugins: [] }
-    if (method === 'cli.exec') {
-      const section = params?.argv?.[4]
-      if (section === 'fallback_providers') {
-        return {
-          code: 0,
-          blocked: false,
-          output: JSON.stringify([
-            { provider: 'openai-codex', model: 'gpt-6.2-sol' },
-            { provider: 'nous', model: 'deepseek/deepseek-v4-pro-0813' }
-          ])
-        }
-      }
-      if (section === 'providers') {
-        return {
-          code: 0,
-          blocked: false,
-          output: JSON.stringify({
-            'custom-lan': { base_url: 'http://127.0.0.1:8000/v1', api_key: 'sk-secret-strip', key_env: 'LAN_KEY' }
-          })
-        }
-      }
-      return { code: 1, blocked: false, output: 'Config key not set: ' + section }
-    }
-    return {}
+    throw new Error('Unexpected request')
   }
 
   const insp = await inspectTarget(target, { foreground: true })
@@ -715,8 +690,8 @@ class TestAdversarialRegressions(unittest.TestCase):
 """
         )
 
-    def test_ts_quick_inspect_skips_slow_probes_and_rescues_timeout_via_cli(self) -> None:
-        """quick: true must load model_map routing using only config.get without calling model.options, and rescue config.get failure via cli.exec."""
+    def test_ts_quick_inspect_skips_slow_probes_and_rescues_timeout_via_owner(self) -> None:
+        """quick: true must load model_map routing using only config.get without calling model.options, and rescue config.get failure via the owning inspector."""
         _run_ts_probe(
             """
   const target: any = {
@@ -766,34 +741,25 @@ class TestAdversarialRegressions(unittest.TestCase):
   assert.equal(called.includes('model.options'), false)
   assert.equal(called.includes('cli.exec'), false)
 
-  // 2. Rescue path: if config.get(full) throws/times out, quick mode rescues via throttled cli.exec
-  let explicitMissing = false
+  // 2. On timeout, require a complete user-layer response from the owner.
+  let partialRead = true
   host.requestProfile = async (_r: any, method: string, params: any) => {
     if (method === 'config.get' && params?.key === 'full') throw new Error('Timed out')
     if (method === 'config.get' && params?.key === 'mtime') return { mtime: 100 }
-    if (method === 'cli.exec') {
-      const section = params?.argv?.[4]
-      if (section === 'delegation') {
-        return {
-          code: 0,
-          blocked: false,
-          output: JSON.stringify({
-            backend: 'model_map',
-            backends: { model_map: { default: 'Sol', options: [{ name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }] } }
-          })
-        }
-      }
-      return { code: 1, blocked: false, output: explicitMissing ? 'Config key not set: ' + section : '' }
+    if (method.endsWith('.inspect_profile')) return {
+      ok: true, profile: 'default', partial: partialRead, routing_layer: 'user', mtime: 100,
+      delegation: { backend: 'model_map', backends: { model_map: { default: 'Sol', options: [
+        { name: 'Sol', description: 'Primary', provider: 'openai-codex', model: 'gpt-6.1-sol' }] } } }
     }
     throw new Error('Method not found')
   }
 
   const partial = await inspectTarget(target, { foreground: true, quick: true })
   assert.equal(partial.ok, false)
-  assert.match(partial.error, /auxiliary/)
+  assert.match(partial.error, /Incomplete/)
   assert.deepEqual(partial.rawConfig, {})
 
-  explicitMissing = true
+  partialRead = false
   const rescued = await inspectTarget(target, { foreground: true, quick: true })
   assert.equal(rescued.ok, true)
   assert.equal(rescued.normalizedDelegation.backend, 'model_map')

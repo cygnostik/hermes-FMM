@@ -97,9 +97,9 @@ test('auto-enable toggles only the backing key, installs by catalog, then proves
   assert.ok(app.calls.every(c => c.dest === route))
 })
 
-test('remaps and plane skips determine proof; enabled model plugins still require registration and credentials', async () => {
-  const incoming = pack({ model: model('openai-codex'), fallback_providers: [fallback(claude)] })
-  const app = fixture(incoming, { effective: 'gemini', decision: { providerRemap: { 'openai-codex': 'gemini' }, skipPlanes: { fallback_providers: true } } })
+test('saved routes and plane skips determine proof; enabled model plugins still require registration and credentials', async () => {
+  const incoming = pack({ model: model('gemini'), fallback_providers: [fallback(claude)] })
+  const app = fixture(incoming, { effective: 'gemini', decision: { skipPlanes: { fallback_providers: true } } })
   assert.deepEqual(app.warnings(), ['gemini'])
   assert.equal((await app.push()).status, 'verified')
   assert.deepEqual(app.mutations(), [])

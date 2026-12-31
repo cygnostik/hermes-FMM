@@ -40,6 +40,7 @@ from .diff_engine import (
     compute_section_patch,
     preserve_target_secrets_on_sections,
 )
+from .routes import iter_routes
 from .schema import (
     AUX_GLOBAL_KEYS,
     AUX_PLUGIN_TASK_RE,
@@ -269,15 +270,42 @@ def _read_config_for_write(cfg_mod: Any, config_path: Path) -> dict[str, Any]:
     return current
 
 
-def _read_effective_or_empty() -> dict[str, Any]:
-    cfg_mod = _require_config_module()
+def _read_effective_or_empty(cfg_mod: Any, config_path: Path) -> dict[str, Any]:
+    # Match Desktop: effective user settings include managed overlays, not the
+    # runtime defaults injected by load_config_readonly() (notably MoA routes).
     try:
-        eff = cfg_mod.load_config_readonly()
+        if hasattr(cfg_mod, "ConfigStore"):
+            eff = cfg_mod.ConfigStore.for_path(config_path).read(
+                "effective", on_error="raise", readonly=True, backup=False
+            )
+        else:
+            # Older hosts only expose a raw user read to plugins. Never fall
+            # back to a merged read or guess through managed overrides.
+            if cfg_mod.is_managed():
+                raise RuntimeError("Update Hermes to inspect managed profile settings.")
+            eff = cfg_mod.read_user_config_raw(config_path)
     except FileNotFoundError:
         return {}
     if not isinstance(eff, Mapping):
         raise RuntimeError("Could not read the effective profile settings.")
     return dict(eff)
+
+
+def _inspect_moa(raw: Any) -> dict[str, Any]:
+    """Match Hermes preset selection without seeding its runtime examples."""
+    src = dict(raw) if isinstance(raw, Mapping) else {}
+    presets = src.get("presets")
+    if isinstance(presets, Mapping) and presets:
+        # Without a selector Hermes chooses the first, not necessarily 'default'.
+        if not str(src.get("default_preset") or "").strip():
+            src["default_preset"] = next(iter(presets))
+    elif not presets:
+        # Allow legacy flat routes beside an empty map, but not empty placeholders.
+        if src.get("reference_models") or src.get("aggregator"):
+            src.pop("presets", None)
+        else:
+            src["presets"] = {}
+    return normalize_moa(src)
 
 
 def inspect_profile_state() -> dict[str, Any]:
@@ -289,7 +317,7 @@ def inspect_profile_state() -> dict[str, Any]:
 
     try:
         version = _config_version(cfg_mod, config_path)
-        effective = _read_effective_or_empty()
+        effective = _read_effective_or_empty(cfg_mod, config_path)
         raw = _read_raw_config(cfg_mod, config_path)
         if _config_version(cfg_mod, config_path) != version:
             raise RuntimeError("Profile settings changed during inspection. Refresh and try again.")
@@ -308,9 +336,15 @@ def inspect_profile_state() -> dict[str, Any]:
         and AUX_PLUGIN_TASK_RE.match(str(k))
     )
 
-    norm_aux = normalize_auxiliary(raw_aux, include_builtin_defaults=True)
+    norm_aux = normalize_auxiliary(raw_aux)
+    # Legacy option normalization forces Codex for Daybreak. Never let that
+    # manufacture a provider or replace a saved one before pack validation.
+    for path, option in iter_routes({"delegation": merged.get("delegation")}):
+        if (len(path) > 1 and path[-2] == "options" and option.get("daybreak") is True
+                and str(option.get("provider") or "").strip() != "openai-codex"):
+            raise RuntimeError("Daybreak requires an explicit openai-codex provider in the saved model map.")
     norm_del = normalize_delegation(merged.get("delegation", {}))
-    norm_moa = normalize_moa(merged.get("moa", {}))
+    norm_moa = _inspect_moa(merged.get("moa"))
 
     model_summary: dict[str, Any] = {}
     if isinstance(merged.get("model"), Mapping):
@@ -318,6 +352,9 @@ def inspect_profile_state() -> dict[str, Any]:
         for k in ("default", "provider", "base_url", "api_mode", "reasoning_effort", "service_tier"):
             if k in m:
                 model_summary[k] = copy.deepcopy(m[k])
+    elif isinstance(merged.get("model"), str):
+        # Match Desktop: retain a legacy model ID for explicit provider selection.
+        model_summary["default"] = merged["model"]
 
     fallback_providers = (
         strip_secrets(list(merged["fallback_providers"]))
@@ -335,6 +372,7 @@ def inspect_profile_state() -> dict[str, Any]:
     ]
 
     payload: dict[str, Any] = {
+        "routing_layer": "user",
         "auxiliary": norm_aux,
         "plugin_aux_tasks": plugin_aux_tasks,
         "delegation": norm_del,
@@ -551,7 +589,9 @@ def _write_and_verify(
 ) -> dict[str, Any]:
     """Keep the recovery ID through a lost acknowledgment or failed bookkeeping."""
     try:
-        _update_config(cfg_mod, config_path, before=before, after=after, replace=replace)
+        # A backend can normalize its write argument in place. Keep the reviewed
+        # document independent so readback still catches provider substitutions.
+        _update_config(cfg_mod, config_path, before=before, after=copy.deepcopy(after), replace=replace)
     except _ConfigRevisionConflict:
         raise
     except Exception:

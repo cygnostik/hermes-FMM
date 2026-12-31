@@ -53,6 +53,7 @@ import {
   withFallbackScope
 } from '../pack-utils'
 import {
+  currentPackOwnerKey,
   deleteStoredPack,
   discoverFleetTargets,
   fetchAgentPluginInventory,
@@ -196,8 +197,9 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   const [deleteTargetName, setDeleteTargetName] = useState<string | null>(null)
   const [restoreTarget, setRestoreTarget] = useState<RollbackSnapshot | null>(null)
 
+  const packOwnerKey = currentPackOwnerKey()
   const packsQuery = useQuery({
-    queryKey: ['fmm-packs'],
+    queryKey: ['fmm-packs', packOwnerKey],
     queryFn: () => listStoredPacks(ctx)
   })
 
@@ -478,11 +480,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
   }, [snapshotsQuery.data, searchText])
 
   const toggleScope = (plane: PlaneKey, jumpToPrimaryOnEnable = false) => {
-    const sourceInsp =
-      (selectedAgentKey ? inspections.find(i => i.ok && i.target.key === selectedAgentKey) : undefined) ??
-      liveSourceInspection ??
-      (preferredTarget ? inspections.find(i => i.ok && i.target.key === preferredTarget.key) : undefined)
-
+    const sourceInsp = activeSourceInspection
     const enabling = !pack.scope[plane]
     updatePack(prev => {
       if (plane === 'fallback_providers') return withFallbackScope(prev, enabling, sourceFallbacks)
@@ -525,14 +523,10 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
     () => targets.find(tgt => tgt.key === selectedAgentKey) ?? null,
     [targets, selectedAgentKey]
   )
-  const activeSourceInspection = useMemo(() => {
-    return selectedAgentKey
-      ? inspections.find(i => i.ok && i.target.key === selectedAgentKey) ??
-        (liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey
-          ? liveSourceInspection
-          : undefined)
-      : liveSourceInspection
-  }, [selectedAgentKey, inspections, liveSourceInspection])
+  // Destination refreshes can include legacy runtime defaults. Optional
+  // planes must come from the same source read as the loaded settings.
+  const activeSourceInspection = liveSourceInspection?.ok && liveSourceInspection.target.key === selectedAgentKey
+    ? liveSourceInspection : undefined
 
   const sourceMainModel = useMemo(() => {
     const rawModel = activeSourceInspection?.rawConfig?.model
@@ -1200,6 +1194,7 @@ export function MatrixWorkspace({ ctx, pushDrawerAtom }: MatrixWorkspaceProps) {
         recoveryOwner={recoveryOwner}
         simpleMode={uiMode === 'simple'}
         sourceAgentKey={selectedAgentKey || undefined}
+        sourceInspection={activeSourceInspection}
         sourceFallbacks={sourceFallbacks}
         sourceMainModel={sourceMainModel}
         sourcePlugins={sourcePlugins}

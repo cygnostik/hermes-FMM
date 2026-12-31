@@ -12,6 +12,7 @@ import {
   buildFlattenedMoaFields,
   buildStructuralDiff,
   collectPackProviders,
+  collectPackProviderUses,
   computeTargetPackView,
   deepClone,
   defaultScope,
@@ -37,6 +38,7 @@ import type {
   PackSummary,
   PlaneKey,
   PreflightIssue,
+  ProviderAccessPlan,
   PushTargetDecision,
   PushTargetOutcome,
   RequiredPluginSpec,
@@ -91,56 +93,10 @@ async function retainRouteSocket(
   return typeof res === 'function' ? res : () => {}
 }
 
-async function fetchCliJsonConfig(
-  target: FleetTarget,
-  options?: { spawnPriority?: 'background' | 'foreground' }
-): Promise<Record<string, unknown> | null> {
-  const { route } = target
-  const sections = ['delegation', 'auxiliary', 'moa', 'model', 'fallback_providers', 'providers'] as const
-  const combined: Record<string, unknown> = {}
-  const failed = new Set<PlaneKey>()
-  const routeArg = resolveRouteArg(route)
-
-  // Throttle CLI spawns to max 2 concurrent so we never saturate the gateway RPC worker pool
-  let cursor = 0
-  const workers = Array.from({ length: 2 }, async () => {
-    while (cursor < sections.length) {
-      const section = sections[cursor]
-      cursor += 1
-      try {
-        const res = await host.requestProfile<Record<string, unknown>>(
-          routeArg,
-          'cli.exec',
-          { argv: ['-p', route.targetProfile, 'config', 'get', section, '--json'] },
-          25_000,
-          options
-        )
-        requireCompleteTierBRead(res, target)
-        const text = typeof res.output === 'string' ? res.output : typeof res.stdout === 'string' ? res.stdout : ''
-        // Hermes distinguishes an unset key from other exit-1 errors on stderr.
-        // cli.exec joins stdout and stderr, while older gateways return them separately.
-        const diagnostic = text.trim() || (typeof res.stderr === 'string' ? res.stderr.trim() : '')
-        if (res.code === 1 && diagnostic === `Config key not set: ${section}`) continue
-        if (res.code !== 0) throw new Error('CLI read failed')
-        const value: unknown = JSON.parse(text)
-        if (value === null && (section === 'model' || section === 'fallback_providers')) continue
-        if (section === 'model' && typeof value === 'string') {
-          combined.model = { default: value }
-        } else if (section === 'fallback_providers' ? Array.isArray(value) : isPlainObject(value)) {
-          combined[section] = value
-        } else throw new Error('Unexpected section format')
-      } catch {
-        failed.add(section)
-      }
-    }
-  })
-  await Promise.all(workers)
-
-  if (failed.size) {
-    const names = sections.filter(key => failed.has(key)).join(', ')
-    throw new Error(`Incomplete settings from ${target.handle}. Could not read ${names}. Refresh and try again.`)
-  }
-  return Object.keys(combined).length ? combined : null
+// `hermes config get` includes runtime defaults, so it cannot establish
+// which routes a user chose. Accept a full user-layer read or its owner RPC.
+function incompleteProfile(target: FleetTarget) {
+  return new Error(`Hermes did not return the complete target config for ${target.handle}. Enable or update Fleet Model Matrix on that agent, then refresh.`)
 }
 
 export function findPreferredTarget(
@@ -342,75 +298,26 @@ export async function inspectTarget(
 
   const release = await retainRouteSocket(target.route, reqOpts)
   try {
-    const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = quick
-      ? await Promise.all([
-          host
-            .requestProfile<{ config?: Record<string, unknown> }>(
-              routeArg,
-              'config.get',
-              { key: 'full' },
-              fullTimeout,
-              reqOpts
-            )
-            .catch(() => null),
-          host
-            .requestProfile<{ mtime?: number }>(routeArg, 'config.get', { key: 'mtime' }, 10_000, reqOpts)
-            .catch(() => null),
-          Promise.resolve(null as ModelOptionsResult | null),
-          Promise.resolve(null as { capabilities?: string[]; plugins?: unknown } | null),
-          Promise.resolve(
-            null as {
-              ok?: boolean
-              profile?: string
-              advanced_delegation_active?: boolean
-              supports_file_tooling?: boolean
-            } | null
-          )
-        ])
-      : await Promise.all([
-          host.requestProfile<{ config?: Record<string, unknown> }>(
-            routeArg,
-            'config.get',
-            { key: 'full' },
-            fullTimeout,
-            reqOpts
-          ),
-          host
-            .requestProfile<{ mtime?: number }>(routeArg, 'config.get', { key: 'mtime' }, 10_000, reqOpts)
-            .catch(() => null),
-          host
-            .requestProfile<ModelOptionsResult>(
-              routeArg,
-              'model.options',
-              { explicit_only: true },
-              optsTimeout,
-              reqOpts
-            )
-            .catch(() => null),
-          host
-            .requestProfile<{ capabilities?: string[]; plugins?: unknown }>(
-              routeArg,
-              'runtime.describe',
-              {},
-              5_000,
-              reqOpts
-            )
-            .catch(() => null),
-          host
-            .requestProfile<{
-              ok?: boolean
-              profile?: string
-              advanced_delegation_active?: boolean
-              supports_file_tooling?: boolean
-            }>(
-              routeArg,
-              'plugin.fleet-model-matrix.ping',
-              { profile: target.targetProfile },
-              5_000,
-              reqOpts
-            )
-            .catch(() => null)
-        ])
+    const profile = target.targetProfile
+    const [fullRes, mtimeRes, modelOptsRes, runtimeRes, pingRes] = await Promise.all([
+      host.requestProfile<{ config?: Record<string, unknown> }>(
+        routeArg, 'config.get', { key: 'full', profile }, fullTimeout, reqOpts
+      ).catch(() => null),
+      host.requestProfile<{ mtime?: number }>(
+        routeArg, 'config.get', { key: 'mtime', profile }, 10_000, reqOpts
+      ).catch(() => null),
+      quick ? null : host.requestProfile<ModelOptionsResult & Record<string, unknown>>(
+        // Ask the addressed profile about usable access, not the UI's short
+        // list of explicitly configured picker entries. Include signed-out rows.
+        routeArg, 'model.options', { profile, include_unconfigured: true }, optsTimeout, reqOpts
+      ).catch(() => null),
+      quick ? null : host.requestProfile<{ capabilities?: string[]; plugins?: unknown }>(
+        routeArg, 'runtime.describe', {}, 5_000, reqOpts
+      ).catch(() => null),
+      quick ? null : host.requestProfile<{
+        ok?: boolean; profile?: string; advanced_delegation_active?: boolean; supports_file_tooling?: boolean
+      }>(routeArg, 'plugin.fleet-model-matrix.ping', { profile }, 5_000, reqOpts).catch(() => null)
+    ])
 
     const rawConfig = isPlainObject(fullRes?.config) ? fullRes.config : {}
     let mtime = typeof mtimeRes?.mtime === 'number' ? mtimeRes.mtime : 0
@@ -421,6 +328,7 @@ export async function inspectTarget(
       ok?: boolean
       profile?: string
       mtime?: number
+      routing_layer?: string
       auxiliary?: unknown
       delegation?: Record<string, unknown> & { advanced_delegation_active?: boolean }
       moa?: unknown
@@ -433,8 +341,8 @@ export async function inspectTarget(
     }
     let tierAState: TierAInspectResult | null = null
     const hasPluginRpc = pingRes?.ok && pingRes.profile === target.targetProfile
-    const needsRouting = !('auxiliary' in safeConfig || 'delegation' in safeConfig || 'moa' in safeConfig)
-    if (hasPluginRpc || (quick && needsRouting)) {
+    const needsRouting = !TIER_B_PLANES.some(key => Object.hasOwn(safeConfig, key))
+    if (hasPluginRpc || needsRouting) {
       const candidate = await host.requestProfile<TierAInspectResult & { code?: string }>(
         routeArg,
         'plugin.fleet-model-matrix.inspect_profile',
@@ -446,39 +354,42 @@ export async function inspectTarget(
         if (incompleteSettings(candidate, target) || !TIER_B_PLANES.some(key => Object.hasOwn(candidate, key))) {
           throw new Error('Incomplete profile settings. Refresh before syncing.')
         }
+        // Pre-fix inspectors exported runtime presets. They may own a target
+        // write, but their settings are never an authoritative source pack.
+        if (quick && candidate.routing_layer !== 'user') throw incompleteProfile(target)
         tierAState = candidate
         if (typeof candidate.mtime === 'number') mtime = candidate.mtime
         const sections: Record<string, unknown> = {}
         for (const key of TIER_B_PLANES) {
           if (candidate[key] !== undefined) sections[key] = candidate[key]
         }
-        safeConfig = { ...safeConfig, ...stripSecrets(sections) }
-      } else if (hasPluginRpc || candidate?.code === 'inspect_error') {
+        safeConfig = stripSecrets(sections)
+      } else if (hasPluginRpc || candidate?.ok || candidate?.code === 'inspect_error') {
         throw new Error('The agent did not return its routing settings. Refresh before syncing.')
       }
     }
 
     if (!tierAState) {
       if (fullRes) requireCompleteTierBRead(fullRes, target)
+      if (!fullRes || !isPlainObject(fullRes.config)) throw incompleteProfile(target)
       if (needsRouting) {
-        const cliCfg = await fetchCliJsonConfig(target, reqOpts)
-        if (!cliCfg) throw new Error(`Could not read routing settings from ${target.handle}.`)
-        if (typeof mtimeRes?.mtime === 'number' && await readTierBRevision(target) !== mtime) {
-          throw new Error('Settings changed during the CLI read. Refresh and try again.')
-        }
-        safeConfig = { ...safeConfig, ...stripSecrets(cliCfg) }
+        // An empty legacy profile is valid as a destination, not as a source.
+        if (quick || !(await hasFullConfigBackend(target))) throw incompleteProfile(target)
       }
+      if (typeof safeConfig.model === 'string') safeConfig.model = { default: safeConfig.model }
     }
-    const catalogProviders = (modelOptsRes?.providers ?? []).map(p => ({
+    const rows = modelOptsRes && !incompleteSettings(modelOptsRes, target) && Array.isArray(modelOptsRes.providers)
+      ? modelOptsRes.providers.filter(p => typeof p?.slug === 'string' && p.slug) : []
+    const catalogProviders = rows.map(p => ({
       slug: p.slug,
       name: p.name,
       aliases: p.aliases,
-      configured: p.configured,
+      configured: p.authenticated ?? p.configured,
       auth_type: p.auth_type
     }))
 
     const authenticatedProviders = catalogProviders
-      .filter(p => p.configured !== false)
+      .filter(p => p.configured === true)
       .map(p => p.slug)
 
     const pluginsCfg = isPlainObject(rawConfig.plugins) ? rawConfig.plugins : {}
@@ -514,6 +425,7 @@ export async function inspectTarget(
       normalizedMoa: normalizeMoa(safeConfig.moa),
       authenticatedProviders,
       catalogProviders,
+      providerCatalogUnavailable: !quick && !catalogProviders.length,
       advancedDelegationActive,
       availableProfilesOnMachine: [],
       managedError:
@@ -920,17 +832,23 @@ export function evaluateTargetPreflight(
   }
 
   // 1. Provider credentials check via catalogProviderMatches
-  const usedProviders = collectPackProviders(effectivePack, effectiveScope)
-  if (inspection.catalogProviders.length > 0) {
-    for (const providerId of usedProviders) {
+  const usedProviders = collectPackProviderUses(effectivePack, effectiveScope)
+  if (inspection.catalogProviders.length > 0 || inspection.providerCatalogUnavailable) {
+    for (const [providerId, path] of usedProviders) {
       // Enabling a plugin does not configure the provider's credentials.
-      const match = inspection.catalogProviders.find(cp => catalogProviderMatches(cp, providerId))
-      if (!match || match.configured === false) {
+      const matches = inspection.catalogProviders.filter(cp => catalogProviderMatches(cp, providerId))
+      const match = matches.length === 1 ? matches[0] : undefined
+      if (match?.configured !== true) {
         issues.push({
           severity: 'warning',
           code: 'missing_credentials',
           provider: providerId,
-          message: `Provider "${providerId}" is not configured/authenticated on ${inspection.target.handle}.`
+          canLinkAccess: linkCandidate(inspection, providerId),
+          message: match?.auth_type && match.auth_type !== 'api_key'
+            ? `${path} uses "${providerId}". Sign in on ${inspection.target.handle} to use that provider.`
+            : match
+            ? `${path} uses "${providerId}". Set up this provider on ${inspection.target.handle} before using it.`
+            : `${path} uses "${providerId}". Hermes could not confirm access on ${inspection.target.handle}.`
         })
       }
     }
@@ -1077,11 +995,58 @@ function normalizePackSummary(raw: unknown): PackSummary | null {
   }
 }
 
-// Only local/default (including pre-atom hosts) owns the legacy paths.
+// Resolve one connection/profile pair for both local preset storage and routed
+// preset RPC calls so focusing agent B while gateway A is active never mixes
+// their presets. Only local/default owns legacy storage paths.
 function packOwner() {
+  const focused = host.state?.focusedSessionOwner?.get?.()
+  if (focused && typeof focused.connectionId === 'string' && focused.connectionId &&
+      typeof focused.profile === 'string' && focused.profile) {
+    return { connectionId: focused.connectionId, profile: focused.profile }
+  }
   const connectionId = host.state?.connectionId?.get() ?? 'local'
   const profile = host.state?.profile?.get() ?? 'default'
   return { connectionId, profile }
+}
+
+export function currentPackOwnerKey() {
+  const owner = packOwner()
+  return `${owner.connectionId}::${owner.profile}`
+}
+
+function isActiveGatewayOwner(owner: { connectionId: string; profile: string }) {
+  const connectionId = host.state?.connectionId?.get() ?? 'local'
+  const profile = host.state?.profile?.get() ?? 'default'
+  return owner.connectionId === connectionId && owner.profile === profile
+}
+
+async function resolveOwnerPackRoute(owner: { connectionId: string; profile: string }): Promise<PluginProfileRoute | null> {
+  try {
+    const routes = typeof host.profileRoutes === 'function' ? await host.profileRoutes() : []
+    return Array.isArray(routes)
+      ? routes.find(r => r.connectionId === owner.connectionId && r.targetProfile === owner.profile) ?? null
+      : null
+  } catch {
+    return null
+  }
+}
+
+async function requestOwnerPackRpc(
+  owner: { connectionId: string; profile: string },
+  method: string,
+  params: Record<string, unknown>
+): Promise<{ reply: unknown; available: boolean }> {
+  const payload = { ...params, profile: owner.profile }
+  const route = await resolveOwnerPackRoute(owner)
+  if (route && typeof host.requestProfile === 'function') {
+    const reply = await host.requestProfile(resolveRouteArg(route), method, payload, 8_000)
+    return { reply, available: true }
+  }
+  if (isActiveGatewayOwner(owner) && typeof host.request === 'function') {
+    const reply = await host.request(method, payload, 8_000)
+    return { reply, available: true }
+  }
+  return { reply: null, available: false }
 }
 
 function validPackName(name: string) {
@@ -1090,10 +1055,11 @@ function validPackName(name: string) {
 
 async function packFiles() {
   const owner = packOwner()
+  const activeGateway = isActiveGatewayOwner(owner)
   const check = () => {
     if (!settingsMatch(owner, packOwner())) throw new Error('Active connection or profile changed. Refresh presets.')
   }
-  const legacy = owner.connectionId === 'local' && owner.profile === 'default'
+  const legacy = activeGateway && owner.connectionId === 'local' && owner.profile === 'default'
   let prefix = ''
   if (!legacy) {
     // Fixed ASCII length, independent of Unicode, case, separators and ID length.
@@ -1103,7 +1069,7 @@ async function packFiles() {
   }
   check()
   return {
-    check, legacy,
+    owner, activeGateway, check, legacy,
     index: legacy ? PACKS_INDEX_FILE : `${prefix}packs-index.json`,
     file(name: string) {
       if (!validPackName(name)) throw new Error('Invalid preset name.')
@@ -1112,9 +1078,14 @@ async function packFiles() {
       return `${prefix}pack--${name}.json`
     },
     trusted(reply: unknown): reply is Record<string, unknown> {
-      return isPlainObject(reply) && (reply.ok === true || reply.ok === undefined) && !reply.code && !failedPackRpc(reply) &&
-        [reply.profile, reply.targetProfile, reply.target_profile].every(v => v == null || v === owner.profile) &&
-        [reply.connectionId, reply.connection_id].every(v => v == null || v === owner.connectionId)
+      if (!isPlainObject(reply) || (reply.ok !== true && reply.ok !== undefined) || reply.code || failedPackRpc(reply)) {
+        return false
+      }
+      // Reject replies whose owner identity cannot be established.
+      const profiles = [reply.profile, reply.targetProfile, reply.target_profile].filter(v => v != null)
+      if (profiles.length === 0 || !profiles.every(v => v === owner.profile)) return false
+      const conns = [reply.connectionId, reply.connection_id].filter(v => v != null)
+      return conns.every(v => v === owner.connectionId)
     }
   }
 }
@@ -1191,8 +1162,8 @@ export async function listStoredPacks(ctx: PluginContext): Promise<PackSummary[]
   const { index: merged, invalid } = await localPackIndex(ctx, paths)
   paths.check()
   try {
-    const res = await host.request('plugin.fleet-model-matrix.list_packs', {}, 8_000)
-    if (paths.trusted(res) && Array.isArray(res.packs)) {
+    const { reply: res, available } = await requestOwnerPackRpc(paths.owner, 'plugin.fleet-model-matrix.list_packs', {})
+    if (available && paths.trusted(res) && Array.isArray(res.packs)) {
       for (const raw of res.packs) {
         const item = normalizePackSummary(raw)
         if (!item || !validPackName(item.name)) continue
@@ -1214,17 +1185,29 @@ export async function loadStoredPack(ctx: PluginContext, name: string): Promise<
   const local = await localPack(ctx, paths, name)
   paths.check()
   let res: unknown
+  let available = false
   try {
-    res = await host.request('plugin.fleet-model-matrix.get_pack', { name }, 8_000)
+    const out = await requestOwnerPackRpc(paths.owner, 'plugin.fleet-model-matrix.get_pack', { name })
+    res = out.reply
+    available = out.available
   } catch (err) {
     paths.check()
-    // The dashboard API has no connection/profile routing.
-    if (paths.legacy && typeof ctx.rest === 'function' && (typeof host.request !== 'function' || packRpcUnavailable(err))) {
-      try { res = await ctx.rest(`/packs/${encodeURIComponent(name)}`) } catch { /* Optional API. */ }
+    // The dashboard API has no connection/profile routing — only active local/default may use it.
+    if (paths.legacy && paths.activeGateway && typeof ctx.rest === 'function' && packRpcUnavailable(err)) {
+      try {
+        res = await ctx.rest(`/packs/${encodeURIComponent(name)}`)
+        available = true
+      } catch { /* Optional API. */ }
     }
   }
+  if (!available && paths.legacy && paths.activeGateway && typeof ctx.rest === 'function') {
+    try {
+      res = await ctx.rest(`/packs/${encodeURIComponent(name)}`)
+      available = true
+    } catch { /* Optional API. */ }
+  }
   paths.check()
-  const remote = paths.trusted(res) && namedPack(res.pack, name) ? res.pack : null
+  const remote = available && paths.trusted(res) && namedPack(res.pack, name) ? res.pack : null
   if (!remote || (local && revision(local) > revision(remote))) return local ? normalizePack(local) : null
   const server = normalizePack(remote)
   if (!local || (remote.created_at && local.created_at && remote.created_at !== local.created_at)) return server
@@ -1236,15 +1219,18 @@ export async function loadStoredPack(ctx: PluginContext, name: string): Promise<
 // rejection, ambiguous result or wrong owner must leave both mirrors intact.
 async function mutateStoredPack(paths: PackFiles, method: 'save_pack' | 'delete_pack', params: Record<string, unknown>) {
   paths.check()
-  if (typeof host.request !== 'function') return
   let reply: unknown
+  let available = false
   try {
-    reply = await host.request(`plugin.fleet-model-matrix.${method}`, params, 8_000)
+    const out = await requestOwnerPackRpc(paths.owner, `plugin.fleet-model-matrix.${method}`, params)
+    reply = out.reply
+    available = out.available
   } catch (err) {
     paths.check()
     if (!packRpcUnavailable(err)) throw err
     return
   }
+  if (!available) return
   paths.check()
   if (!paths.trusted(reply) || reply.ok !== true) {
     throw new Error(isPlainObject(reply) && typeof reply.detail === 'string' ? reply.detail : 'Preset change was not confirmed.')
@@ -1653,8 +1639,17 @@ function incompleteSettings(res: Record<string, unknown>, target: FleetTarget) {
 
 function requireCompleteTierBRead(res: Record<string, unknown>, target: FleetTarget) {
   if (incompleteSettings(res, target)) {
-    throw new Error('Tier B requires a complete target config read.')
+    throw incompleteProfile(target)
   }
+}
+
+// Only the legacy full-config backend supports this getter. A display-only
+// gateway must not be confused with an empty writable profile.
+async function hasFullConfigBackend(target: FleetTarget) {
+  const res = await host.requestProfile<Record<string, unknown>>(
+    resolveRouteArg(target.route), 'config.get', { key: 'provider', profile: target.targetProfile }, 15_000, TIER_B_FOREGROUND
+  ).catch(() => null)
+  return res && !incompleteSettings(res, target) && typeof res.provider === 'string'
 }
 
 async function readTierBState(target: FleetTarget, checkProjection = false): Promise<{
@@ -1669,14 +1664,8 @@ async function readTierBState(target: FleetTarget, checkProjection = false): Pro
   const config = res?.config
   if (!isPlainObject(config)) throw new Error('Target config could not be read.')
   requireCompleteTierBRead(res, target)
-  if (checkProjection && !TIER_B_PLANES.some(plane => Object.hasOwn(config, plane))) {
-    // Empty legacy configs and the new presentation-only full projection can look alike.
-    // The legacy provider getter identifies the full-config backend without exporting secrets.
-    const legacy = await host.requestProfile<{ provider?: unknown }>(
-      route, 'config.get', { key: 'provider', profile: target.targetProfile }, 15_000, TIER_B_FOREGROUND
-    ).catch(() => null)
-    if (typeof legacy?.provider !== 'string') throw new Error('Tier B requires a complete target config read.')
-  }
+  if (checkProjection && !TIER_B_PLANES.some(plane => Object.hasOwn(config, plane)) &&
+      !(await hasFullConfigBackend(target))) throw incompleteProfile(target)
   if (await readTierBRevision(target) !== mtime) throw new Error('Target config changed during readback. Refresh and retry.')
   return { config, mtime }
 }
@@ -1984,6 +1973,102 @@ export function recoveryNotice(owner: string | null, target: FleetTarget, outcom
   }
 }
 
+// An access plan belongs to one review only. Never attach it to a model pack,
+// preset, backup, saved group or an unselected agent.
+function linkCandidate(info: TargetInspection, id: string) {
+  const rows = info.catalogProviders.filter(p => catalogProviderMatches(p, id))
+  // An absent, ambiguous or signed-in row is not proof of a missing credential.
+  if (rows.length !== 1 || rows[0].configured !== false) return false
+  if (!rows[0].auth_type || rows[0].auth_type === 'api_key') return true
+  const auth = info.rawConfig?.auth
+  return !!auth && typeof auth === 'object' && (auth as Record<string, unknown>).inherit_default_logins === false
+}
+
+function validAccessMechanism(value: unknown): value is 'env' | 'vault' | 'inherit' {
+  return value === 'env' || value === 'vault' || value === 'inherit'
+}
+
+function missingProviders(info: TargetInspection, pack: ModelMatrixPack, choice: PushTargetDecision) {
+  const view = computeTargetPackView(pack, choice)
+  return collectPackProviders(view.pack, view.effectiveScope).filter(id => linkCandidate(info, id))
+}
+
+function accessTarget(info: TargetInspection) {
+  const t = info.target
+  return info.ok && info.tier === 'A' && t.route?.connectionId === t.connectionId &&
+    t.route.targetProfile === t.targetProfile && t.key === `${t.connectionId}::${t.targetProfile}` &&
+    Number.isFinite(info.mtime) && info.mtime > 0
+}
+
+async function accessRpc(info: TargetInspection, plan: ProviderAccessPlan, action: 'preview' | 'link', expected: number) {
+  const target = info.target
+  const result = await host.requestProfile<Record<string, unknown>>(
+    resolveRouteArg(target.route), 'plugin.fleet-model-matrix.provider_access', {
+      action, profile: target.targetProfile, source: plan.source, providers: [...plan.providers],
+      source_mtime: plan.sourceMtime, expected_mtime: expected,
+      ...(action === 'link' ? { mechanism: plan.mechanism } : {})
+    }, action === 'link' ? 45_000 : 15_000, TIER_B_FOREGROUND
+  ).catch(() => null)
+  const mechanism = result?.mechanism
+  if (!validAccessMechanism(mechanism) || (plan.mechanism && mechanism !== plan.mechanism) ||
+      !result || result.ok !== true || result.profile !== target.targetProfile || result.source !== plan.source ||
+      result.action !== action || incompleteSettings(result, target) || typeof result.mtime !== 'number' ||
+      !Number.isFinite(result.mtime) || result.mtime <= 0 || (action === 'preview' && result.mtime !== expected) ||
+      JSON.stringify(result.providers) !== JSON.stringify(plan.providers)) {
+    throw new Error(action === 'preview'
+      ? `Cannot copy access for ${plan.providers.join(', ')} to ${target.handle}. Make sure the source profile has a local API key or shared 1Password reference on this machine, or turn off access copying to sync models only.`
+      : `Could not verify provider access on ${target.handle}. Refresh before retrying.`)
+  }
+  return { mtime: result.mtime, mechanism } as const
+}
+
+export async function previewProviderAccess(enabled: boolean, source: TargetInspection | undefined,
+  info: TargetInspection, pack: ModelMatrixPack, decision: PushTargetDecision): Promise<ProviderAccessPlan | undefined> {
+  if (!enabled || !decision.selected) return
+  const providers = missingProviders(info, pack, decision)
+  if (!providers.length) return
+  if (!source?.ok || !accessTarget(info) || source.target.key === info.target.key ||
+      source.target.connectionId !== info.target.connectionId || source.target.route?.connectionId !== info.target.connectionId ||
+      source.target.route.targetProfile !== source.target.targetProfile ||
+      source.target.key !== `${source.target.connectionId}::${source.target.targetProfile}` ||
+      !Number.isFinite(source.mtime) || source.mtime <= 0) {
+    throw new Error('Load a different live source on this machine and enable the updated Matrix plugin on the destination.')
+  }
+  const plan = { source: source.target.targetProfile, sourceMtime: source.mtime,
+    targetKey: info.target.key, targetMtime: info.mtime, providers }
+  const { mechanism } = await accessRpc(info, plan, 'preview', info.mtime)
+  return { ...plan, mechanism }
+}
+
+function checkAccessPlan(plan: ProviderAccessPlan, info: TargetInspection, pack: ModelMatrixPack, decision: PushTargetDecision) {
+  if (!validAccessMechanism(plan.mechanism) ||
+      !decision.selected || !accessTarget(info) || info.target.key !== plan.targetKey || info.mtime !== plan.targetMtime ||
+      info.target.targetProfile === plan.source || !plan.providers.length ||
+      JSON.stringify(missingProviders(info, pack, decision)) !== JSON.stringify(plan.providers)) {
+    throw new Error('The reviewed provider list or destination changed. Refresh and review again.')
+  }
+}
+
+export async function applyProviderAccess(plan: ProviderAccessPlan, info: TargetInspection,
+  pack: ModelMatrixPack, decision: PushTargetDecision, expected: number) {
+  checkAccessPlan(plan, info, pack, decision)
+  if (!Number.isFinite(expected) || expected <= 0) throw new Error('Missing revision for provider access.')
+  return (await accessRpc(info, plan, 'link', expected)).mtime
+}
+
+async function verifyAccess(target: FleetTarget, plan: ProviderAccessPlan) {
+  // Saving a reference does not guarantee the destination resolved it. Ask
+  // that exact profile again, without fetching catalogs from external vendors.
+  const reply = await host.requestProfile<ModelOptionsResult & Record<string, unknown>>(
+    resolveRouteArg(target.route), 'model.options', { profile: target.targetProfile, include_unconfigured: true },
+    15_000, TIER_B_FOREGROUND
+  ).catch(() => null)
+  if (!reply || incompleteSettings(reply, target) || !Array.isArray(reply.providers) || !plan.providers.every(id => {
+    const rows = reply.providers.filter(p => p?.slug === id)
+    return rows.length === 1 && rows[0].authenticated === true
+  })) throw new Error('Provider access was not verified. Reload the agent and check access before retrying.')
+}
+
 export async function pushPackToTarget(
   ctx: PluginContext,
   inspection: TargetInspection,
@@ -2025,7 +2110,13 @@ export async function pushPackToTarget(
         message: 'Target config changed since preview. Refresh and retry.' }
     }
     let plan = planTarget(targetPack, live.config, inspection.tier)
-    if (inspection.tier === 'A' && plan.moved) await previewTierA(inspection, targetPack, plan)
+    const access = decision.accessPlan
+    if (access) {
+      checkAccessPlan(access, inspection, pack, decision)
+      await accessRpc(inspection, access, 'preview', inspection.mtime)
+    }
+    const reviewed = inspection.tier === 'A' && (plan.moved || access)
+      ? await previewTierA(inspection, targetPack, plan) : undefined
 
     let enabledPlugins: string[] = []
     if (opts?.autoEnablePlugins === true) {
@@ -2076,29 +2167,60 @@ export async function pushPackToTarget(
     const syncedMsg =
       enabledPlugins.length > 0 ? `Synced (enabled ${enabledPlugins.join(', ')})` : 'Synced'
 
+    // Only change access after model routing has been verified. Access-only
+    // pushes must not rewrite a matching model or create a spurious backup.
+    if (access && reviewed?.length === 0) {
+      const newMtime = await applyProviderAccess(access, inspection, pack, decision, expectedMtime)
+      await verifyAccess(target, access)
+      return { targetKey: target.key, handle: target.handle, tier: 'A', status: 'verified', verified: true,
+        newMtime, enabledPlugins, verifiedChanges: 0,
+        message: `Hermes reports authenticated: ${access.providers.join(', ')}.` }
+    }
+
     // Try Tier-A atomic plugin RPC first
     if (inspection.tier === 'A') {
       try {
+        // When provider access is opted in, validate access BEFORE applying
+        // model changes in one server-side step. No secrets enter the pack.
+        const atomicAccess = access && validAccessMechanism(access.mechanism) ? access : undefined
+        const write = {
+          pack: rpcPack(targetPack), merge_mode: targetPack.merge_mode, scope: effectiveScope,
+          snapshot_label: `Pre-push: ${targetPack.title || targetPack.name}`
+        }
         const res = await host.requestProfile<TierAWriteReply & {
           new_mtime?: number
+          access_verified?: boolean
           verified_diff?: { total_changes?: number }
         }>(
           routeArg,
-          'plugin.fleet-model-matrix.apply_pack',
+          atomicAccess ? 'plugin.fleet-model-matrix.provider_access' : 'plugin.fleet-model-matrix.apply_pack',
           {
-            profile: target.targetProfile,
-            pack: rpcPack(targetPack),
-            expected_mtime: expectedMtime,
-            merge_mode: targetPack.merge_mode,
-            scope: effectiveScope,
-            dry_run: false,
-            snapshot_label: `Pre-push: ${targetPack.title || targetPack.name}`
+            profile: target.targetProfile, expected_mtime: expectedMtime,
+            ...(atomicAccess ? {
+              action: 'apply', mechanism: atomicAccess.mechanism, source: atomicAccess.source,
+              source_mtime: atomicAccess.sourceMtime, providers: [...atomicAccess.providers], write
+            } : { ...write, dry_run: false })
           },
           45_000,
           { spawnPriority: 'foreground' }
         )
 
         if (res?.ok && res.verified === true) {
+          let newMtime = res.new_mtime
+          if (access) {
+            try {
+              if (atomicAccess) {
+                if (res.access_verified !== true) throw new Error('Access copy not verified')
+              } else {
+                newMtime = await applyProviderAccess(access, inspection, pack, decision, newMtime ?? 0)
+              }
+              await verifyAccess(target, access)
+            } catch {
+              return { targetKey: target.key, handle: target.handle, tier: 'A', status: 'error',
+                snapshotId: res.snapshot_id, enabledPlugins, newMtime, writeVerified: true,
+                message: 'Model settings saved. Provider access was not verified. Refresh before retrying.' }
+            }
+          }
           return {
             targetKey: target.key,
             handle: target.handle,
@@ -2106,10 +2228,10 @@ export async function pushPackToTarget(
             tier: 'A',
             verified: true,
             snapshotId: res.snapshot_id,
-            newMtime: res.new_mtime,
+            newMtime,
             verifiedChanges: res.verified_diff?.total_changes ?? 0,
             enabledPlugins,
-            message: syncedMsg
+            message: access ? `${syncedMsg}. Hermes reports authenticated: ${access.providers.join(', ')}.` : syncedMsg
           }
         }
         if (res?.code === 'revision_conflict') {

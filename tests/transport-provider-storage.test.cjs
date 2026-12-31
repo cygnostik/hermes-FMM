@@ -18,7 +18,7 @@ function store(local, remote, host = {}) {
     files: { readText: async (_, k) => ({ ok: files.has(k), text: files.get(k) }),
       writeText: async (_, k, v) => { files.set(k, v); return { ok: true } },
       trash: async (_, k) => ({ ok: files.delete(k) }) } }
-  const api = loadTransport({ request: async method => method.endsWith('list_packs') ? { ok: true, packs: [remote] } : { ok: true, pack: remote }, ...host })
+  const api = loadTransport({ request: async method => method.endsWith('list_packs') ? { ok: true, profile: 'default', packs: [remote] } : { ok: true, profile: 'default', pack: remote }, ...host })
   return { cached, ctx, files, list: () => api.listStoredPacks(ctx), load: (name = 'sample') => api.loadStoredPack(ctx, name),
     save: value => api.saveStoredPack(ctx, value), remove: (name = 'sample') => api.deleteStoredPack(ctx, name) }
 }
@@ -257,7 +257,7 @@ test('only confirmed mutations can replace an offline copy, and wrong-owner read
 
 test('a confirmed deletion is not resurrected by a failed native trash or stale disk index', async () => {
   const app = store(pack('old', older), null, { request: async method => {
-    if (method.endsWith('delete_pack')) return { ok: true, deleted: true }
+    if (method.endsWith('delete_pack')) return { ok: true, profile: 'default', deleted: true }
     throw Error('Gateway disconnected')
   } })
   app.ctx.files.writeText = app.ctx.files.trash = async () => ({ ok: false })
@@ -281,7 +281,7 @@ test('last-used preset names belong to their connection and profile, not the sha
 
 test('save sends portable routes only; local bindings survive a confirmed compatible reply', async () => {
   const sent = []
-  const app = store(null, null, { request: async (_, params) => { sent.push(params.pack); return { ok: true, pack: params.pack } } })
+  const app = store(null, null, { request: async (_, params) => { sent.push(params.pack); return { ok: true, profile: 'default', pack: params.pack } } })
   const local = pack('bindings', older, { scope: { model: true, providers: true, delegation: false, auxiliary: false, moa: false },
     model: { provider: 'custom:lab', default: 'one', api_key: '${DESKTOP_KEY}', api_key_env: 'DESKTOP_ALIAS',
       extra_body: { key_env: '***', access_token: 'fixture-private' } },

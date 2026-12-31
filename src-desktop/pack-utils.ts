@@ -656,14 +656,19 @@ export function normalizeMoaFanout(raw: unknown): string {
 export function defaultMoaPreset(): MoaPreset {
   return {
     enabled: true,
-    reference_models: [{ provider: 'openai-codex', model: 'gpt-6.1-sol', reasoning_effort: 'high', enabled: true }],
-    aggregator: { provider: 'google-ai-ultra', model: 'gemini-4-carbon', reasoning_effort: 'high' },
+    reference_models: [{ provider: '', model: '', reasoning_effort: '', enabled: true }],
+    aggregator: { provider: '', model: '', reasoning_effort: '' },
     reference_temperature: null,
     aggregator_temperature: null,
     reference_timeout: null,
     degraded_reference_policy: 'loud',
     fanout: 'user_turn'
   }
+}
+
+function hasFlatMoa(src: Record<string, unknown>): boolean {
+  return (Array.isArray(src.reference_models) && src.reference_models.length > 0) ||
+    (isPlainObject(src.aggregator) && Object.keys(src.aggregator).length > 0)
 }
 
 export function normalizeMoa(raw: unknown): MoaConfig {
@@ -733,18 +738,18 @@ export function normalizeMoa(raw: unknown): MoaConfig {
     }
   }
 
-  if (Object.keys(presets).length === 0) {
-    // Construct default from top-level flattened fields if present
+  if (!Object.keys(presets).length && hasFlatMoa(src)) {
+    // Legacy flattened presets must not acquire suggested editor routes.
     const refs = Array.isArray(src.reference_models)
       ? src.reference_models.filter(isPlainObject).map(r => ({
           ...routeOverrides(r),
           provider: typeof r.provider === 'string' ? r.provider.trim() : '',
           model: typeof r.model === 'string' ? r.model.trim() : '',
-          reasoning_effort: (typeof r.reasoning_effort === 'string' ? r.reasoning_effort : '') as ReasoningEffortValue,
+          reasoning_effort: (r.reasoning_effort === false ? 'none' : typeof r.reasoning_effort === 'string' ? r.reasoning_effort : '') as ReasoningEffortValue,
           enabled: r.enabled !== false
         }))
-      : defaultMoaPreset().reference_models
-    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : defaultMoaPreset().aggregator
+      : []
+    const rawAgg = isPlainObject(src.aggregator) ? src.aggregator : {}
     presets.default = {
       enabled: src.enabled !== false,
       reference_models: refs,
@@ -752,7 +757,7 @@ export function normalizeMoa(raw: unknown): MoaConfig {
         ...routeOverrides(rawAgg),
         provider: typeof rawAgg.provider === 'string' ? rawAgg.provider.trim() : '',
         model: typeof rawAgg.model === 'string' ? rawAgg.model.trim() : '',
-        reasoning_effort: (typeof rawAgg.reasoning_effort === 'string' ? rawAgg.reasoning_effort : 'high') as ReasoningEffortValue
+        reasoning_effort: (rawAgg.reasoning_effort === false ? 'none' : typeof rawAgg.reasoning_effort === 'string' ? rawAgg.reasoning_effort : '') as ReasoningEffortValue
       },
       reference_temperature:
         typeof src.reference_temperature === 'number' ? src.reference_temperature : null,
@@ -768,7 +773,7 @@ export function normalizeMoa(raw: unknown): MoaConfig {
   const defaultPreset =
     typeof src.default_preset === 'string' && presetNames.includes(src.default_preset)
       ? src.default_preset
-      : presetNames[0]
+      : presetNames[0] ?? ''
   const activePreset =
     typeof src.active_preset === 'string' && presetNames.includes(src.active_preset) ? src.active_preset : ''
 
@@ -993,11 +998,11 @@ export function createBlankPack(name = 'fleet-pack', title = 'New Model Matrix P
     name,
     title,
     description: 'Modular Auxiliary, Delegation model_map, and MoA routing bundle.',
-    scope: defaultScope(),
+    scope: { ...defaultScope(), moa: false },
     merge_mode: defaultMergeMode(),
     auxiliary: {},
     delegation: { backend: 'default', backends: { model_map: { default: '', active_preset: '', options: [], presets: [] }, profile_routes: { default: '', profiles: [] } } },
-    moa: {}
+    moa: { presets: {} }
   })
 }
 
@@ -1025,13 +1030,13 @@ export function capturePackFromConfig(
   }
 ): ModelMatrixPack {
   const rawMoa = isPlainObject(config.moa) ? config.moa : {}
-  const hasMoaPresets =
-    (isPlainObject(rawMoa.presets) && Object.keys(rawMoa.presets).length > 0) ||
-    (Array.isArray(rawMoa.reference_models) && rawMoa.reference_models.length > 0)
+  const hasNamed = isPlainObject(rawMoa.presets) && Object.keys(rawMoa.presets).length > 0
+  const hasFlat = hasFlatMoa(rawMoa)
   const scope: PackScope = {
     ...defaultScope(),
-    moa: hasMoaPresets,
-    ...opts.scope
+    ...opts.scope,
+    // As in CLI capture, selecting all sections cannot create an absent preset.
+    moa: (hasNamed || hasFlat) && (opts.scope?.moa ?? true)
   }
   const merge_mode: PackMergeMode = {
     ...defaultMergeMode(),
@@ -1047,7 +1052,8 @@ export function capturePackFromConfig(
     merge_mode,
     auxiliary: config.auxiliary,
     delegation: config.delegation,
-    moa: config.moa,
+    // Hermes also accepts a saved flat preset alongside an empty named map.
+    moa: hasFlat && !hasNamed && isPlainObject(rawMoa.presets) ? { ...rawMoa, presets: undefined } : config.moa,
     model: scope.model ? config.model : undefined,
     // Only a source capture knows that an absent setting means no configured fallbacks.
     fallback_providers: scope.fallback_providers ? config.fallback_providers ?? [] : undefined,
@@ -1417,7 +1423,7 @@ function providerStubsForDiff(raw: unknown, patchBase?: Record<string, Record<st
 
 export function computeTargetPackView(
   pack: ModelMatrixPack,
-  opts?: { skipPlanes?: Partial<Record<PlaneKey, boolean>>; keepDefaultDelegation?: boolean; providerRemap?: Record<string, string> }
+  opts?: { skipPlanes?: Partial<Record<PlaneKey, boolean>>; keepDefaultDelegation?: boolean }
 ): { pack: ModelMatrixPack; effectiveScope: PackScope } {
   const [badOption] = packOptionIssues(pack.scope, pack.merge_mode)
   if (badOption) throw new Error(badOption.message)
@@ -1438,19 +1444,10 @@ export function computeTargetPackView(
   if (opts?.keepDefaultDelegation && effectiveScope.delegation) {
     cloned.delegation.backend = 'default'
   }
-  const remap = opts?.providerRemap
-  if (remap && Object.keys(remap).length > 0) {
-    visitRoutes(cloned, effectiveScope, (kind, route) => {
-      if (typeof route.provider !== 'string' || !Object.hasOwn(remap, route.provider)) return
-      const pick = explicitRoute(remap[route.provider], kind === 'model' ? route.default : route.model)
-      if (!pick) return
-      if (route.reasoning_effort !== undefined) {
-        pick.reasoning_effort = clampThinkingEffort(pick.provider, pick.model, route.reasoning_effort)
-      }
-      const next = bindRoute(kind, route, pick)
-      for (const key of Object.keys(route)) delete route[key]
-      Object.assign(route, next)
-    })
+  // Older open drawers may still submit a provider-only override. Refuse
+  // rather than detaching a model from the account the user selected.
+  if (opts && 'providerRemap' in opts && isPlainObject(opts.providerRemap) && Object.keys(opts.providerRemap).length) {
+    throw new Error('Provider overrides are no longer supported. Refresh to review the original model and provider.')
   }
   return { pack: cloned, effectiveScope }
 }
@@ -1843,13 +1840,11 @@ export function buildStructuralDiff(
 
   // Plane C: moa (symmetric canonical comparison on both sides!)
   if (effectiveScope.moa) {
-    const rawCurMoa = isPlainObject(currentConfig.moa) ? (currentConfig.moa as Record<string, unknown>) : {}
-    const curHasPresets = isPlainObject(rawCurMoa.presets) && Object.keys(rawCurMoa.presets).length > 0
-    const curMoa = curHasPresets ? normalizeMoa(rawCurMoa) : null
-    compareSlot('moa', 'moa.default_preset', curMoa?.default_preset || undefined, pack.moa.default_preset || undefined)
-    compareSlot('moa', 'moa.active_preset', curMoa?.active_preset || undefined, pack.moa.active_preset || undefined)
-    compareSlot('moa', 'moa.privacy_filter', curMoa?.privacy_filter || undefined, pack.moa.privacy_filter || undefined)
-    const curPresetsMap = curMoa ? curMoa.presets : {}
+    const curMoa = normalizeMoa(currentConfig.moa)
+    compareSlot('moa', 'moa.default_preset', curMoa.default_preset || undefined, pack.moa.default_preset || undefined)
+    compareSlot('moa', 'moa.active_preset', curMoa.active_preset || undefined, pack.moa.active_preset || undefined)
+    compareSlot('moa', 'moa.privacy_filter', curMoa.privacy_filter || undefined, pack.moa.privacy_filter || undefined)
+    const curPresetsMap = curMoa.presets
     for (const [name, preset] of Object.entries(pack.moa.presets)) {
       compareSlot(
         'moa',
@@ -1922,13 +1917,19 @@ export function buildStructuralDiff(
   }
 }
 
-export function collectPackProviders(pack: ModelMatrixPack, scope: PackScope = pack.scope): string[] {
-  const providers = new Set<string>()
-  visitRoutes(pack, scope, (_, route, _path, active) => {
+export function collectPackProviderUses(pack: ModelMatrixPack, scope: PackScope = pack.scope) {
+  const providers = new Map<string, string>()
+  visitRoutes(pack, scope, (_, route, path, active) => {
     const provider = typeof route.provider === 'string' ? route.provider.trim() : ''
-    if (active && provider && provider !== 'auto' && provider !== 'moa') providers.add(provider)
+    if (active && provider && provider !== 'auto' && provider !== 'moa' && !providers.has(provider)) {
+      providers.set(provider, path)
+    }
   })
-  return [...providers]
+  return providers
+}
+
+export function collectPackProviders(pack: ModelMatrixPack, scope: PackScope = pack.scope): string[] {
+  return [...collectPackProviderUses(pack, scope).keys()]
 }
 
 // Lightweight deterministic YAML emitter + JSON/YAML parser (zero external npm deps)

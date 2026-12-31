@@ -36,9 +36,9 @@ function fixture(stored, remote = false) {
     advancedDelegationActive: true, availableProfilesOnMachine: [], catalogProviders: [] }
   const api = loadTransport({
     async request(method, params) {
-      if (method.endsWith('.get_pack')) return { ok: true, pack: remote ? stored : null }
+      if (method.endsWith('.get_pack')) return { ok: true, profile: 'default', pack: remote ? stored : null }
       writes.push(method)
-      return { ok: true, pack: params.pack }
+      return { ok: true, profile: 'default', pack: params.pack }
     },
     async requestProfile(_, method, params) {
       if (method === 'config.get') return params.key === 'mtime' ? { mtime } : { config: structuredClone(config) }

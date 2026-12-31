@@ -440,6 +440,40 @@ def register(ctx: PluginContext) -> None:
                 {"ok": False, "code": "inspect_error", "detail": str(exc)}
             )
 
+    def handle_provider_access(
+        params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        del session_id, kwargs
+        from .core.provider_access import provider_access
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
+        if params.get("action") != "apply":
+            return provider_access(ctx, params)
+        write = params.get("write")
+        mechanism = params.get("mechanism")
+        if (mechanism not in ("env", "vault", "inherit") or not isinstance(write, dict)
+                or not isinstance(write.get("pack"), dict)
+                or set(write) - {"pack", "merge_mode", "scope", "snapshot_label"}):
+            return {"ok": False, "code": "invalid_params"}
+        base = {k: v for k, v in params.items() if k not in ("action", "mechanism", "write")}
+        # Confirm the exact reviewed mechanism before mutating target config.yaml.
+        preview = provider_access(ctx, {**base, "action": "preview"})
+        if preview.get("ok") is not True or preview.get("mechanism") != mechanism:
+            return {"ok": False, "code": preview.get("code", "access_unavailable"),
+                    "detail": "Provider access unavailable. Model settings were not changed."}
+        outcome = handle_apply_pack({**write, "profile": base["profile"],
+                                     "expected_mtime": base["expected_mtime"]})
+        if outcome.get("ok") is not True or outcome.get("verified") is not True:
+            return outcome
+        linked = provider_access(ctx, {**base, "action": "link", "mechanism": mechanism,
+                                       "expected_mtime": outcome.get("new_mtime")})
+        return {
+            **outcome,
+            "new_mtime": linked.get("mtime") or outcome.get("new_mtime"),
+            "access_verified": linked.get("ok") is True,
+        }
+
     def handle_preview_pack(
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
@@ -491,14 +525,24 @@ def register(ctx: PluginContext) -> None:
     def handle_list_packs(
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
-        del params, session_id, kwargs
+        del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
-        return _json_safe({"ok": True, "packs": storage.list_packs(base_dir=base_dir)})
+        return _json_safe({
+            "ok": True,
+            "profile": _get_profile_name(ctx),
+            "packs": storage.list_packs(base_dir=base_dir),
+        })
 
     def handle_get_pack(
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
         name = str(params.get("name") or params.get("pack_name") or "").strip()
         if not name:
@@ -511,7 +555,7 @@ def register(ctx: PluginContext) -> None:
             )
         try:
             pack = storage.get_pack(name, base_dir=base_dir)
-            return _json_safe({"ok": True, "pack": pack})
+            return _json_safe({"ok": True, "profile": _get_profile_name(ctx), "pack": pack})
         except FileNotFoundError as exc:
             return _json_safe({"ok": False, "code": "not_found", "detail": str(exc)})
         except ValueError as exc:
@@ -521,6 +565,9 @@ def register(ctx: PluginContext) -> None:
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
         pack = params.get("pack")
         if not isinstance(pack, Mapping):
@@ -537,7 +584,7 @@ def register(ctx: PluginContext) -> None:
                 overwrite=bool(params.get("overwrite", True)),
                 base_dir=base_dir,
             )
-            return _json_safe({"ok": True, "pack": saved})
+            return _json_safe({"ok": True, "profile": _get_profile_name(ctx), "pack": saved})
         except (ValueError, FileExistsError) as exc:
             return _json_safe({"ok": False, "code": "save_error", "detail": str(exc)})
 
@@ -545,11 +592,14 @@ def register(ctx: PluginContext) -> None:
         params: dict[str, Any], *, session_id: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         del session_id, kwargs
+        mismatch = _check_requested_profile(ctx, params)
+        if mismatch is not None:
+            return mismatch
         base_dir = _resolve_base_dir(ctx)
         name = str(params.get("name") or "").strip()
         try:
             deleted = storage.delete_pack(name, base_dir=base_dir)
-            return _json_safe({"ok": True, "deleted": deleted})
+            return _json_safe({"ok": True, "profile": _get_profile_name(ctx), "deleted": deleted})
         except ValueError as exc:
             return _json_safe({"ok": False, "code": "invalid_params", "detail": str(exc)})
 
@@ -587,6 +637,7 @@ def register(ctx: PluginContext) -> None:
 
     ctx.register_rpc("ping", handle_ping)
     ctx.register_rpc("inspect_profile", handle_inspect_profile)
+    ctx.register_rpc("provider_access", handle_provider_access)
     ctx.register_rpc("preview_pack", handle_preview_pack)
     ctx.register_rpc("apply_pack", handle_apply_pack)
     ctx.register_rpc("list_packs", handle_list_packs)

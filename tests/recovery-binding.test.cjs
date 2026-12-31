@@ -301,7 +301,7 @@ function packLibrary(file, cache, server) {
       trash: async (_, k) => ({ ok: disk.delete(k) }) }
   }
   const api = loadTransport(server ? { request: async method => method.endsWith('.list_packs')
-    ? { ok: true, packs: [server] } : { ok: true, pack: server } } : {})
+    ? { ok: true, profile: 'default', packs: [server] } : { ok: true, profile: 'default', pack: server } } : {})
   return { memory, disk, index: () => memory.get(indexKey), list: () => api.listStoredPacks(ctx),
     open: (name = 'lab') => api.loadStoredPack(ctx, name), save: pack => api.saveStoredPack(ctx, pack),
     remove: name => api.deleteStoredPack(ctx, name) }

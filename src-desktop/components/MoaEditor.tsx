@@ -52,14 +52,14 @@ export function MoaEditor({
     ? selectedName
     : moa.default_preset && presetNames.includes(moa.default_preset)
       ? moa.default_preset
-      : presetNames[0]
+      : presetNames[0] ?? 'default'
 
   const currentPreset: MoaPreset = moa.presets[activeName] ?? defaultMoaPreset()
 
   const updatePreset = (patch: Partial<MoaPreset>) => {
     const nextPresets = deepClone(moa.presets)
     nextPresets[activeName] = { ...currentPreset, ...patch }
-    onChange({ ...moa, presets: nextPresets })
+    onChange({ ...moa, default_preset: moa.default_preset || activeName, presets: nextPresets })
   }
 
   const createPreset = () => {
@@ -67,7 +67,7 @@ export function MoaEditor({
     if (!clean || clean in moa.presets) return
     const nextPresets = deepClone(moa.presets)
     nextPresets[clean] = deepClone(currentPreset)
-    onChange({ ...moa, presets: nextPresets })
+    onChange({ ...moa, default_preset: moa.default_preset || clean, presets: nextPresets })
     setSelectedName(clean)
     setNewPresetName('')
     setNewPresetOpen(false)
@@ -92,7 +92,7 @@ export function MoaEditor({
   const addAdvisor = () => {
     const nextRefs: MoaReferenceModel[] = [
       ...currentPreset.reference_models,
-      { provider: 'openai-codex', model: 'gpt-6.1-sol', reasoning_effort: 'medium', enabled: true }
+      { provider: '', model: '', reasoning_effort: '', enabled: true }
     ]
     updatePreset({ reference_models: nextRefs })
   }

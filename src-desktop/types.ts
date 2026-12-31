@@ -237,6 +237,7 @@ export interface PreflightIssue {
   plane?: PlaneKey
   canSkipPlane?: PlaneKey
   canKeepDefaultDelegation?: boolean
+  canLinkAccess?: boolean
 }
 
 export interface DiffItem {
@@ -267,6 +268,7 @@ export interface TargetInspection {
   normalizedDelegation: DelegationConfig
   normalizedMoa: MoaConfig
   authenticatedProviders: string[]
+  providerCatalogUnavailable?: boolean
   catalogProviders: Array<{
     slug: string
     name: string
@@ -281,11 +283,20 @@ export interface TargetInspection {
   preflightIssues: PreflightIssue[]
 }
 
+export interface ProviderAccessPlan {
+  mechanism?: 'env' | 'vault' | 'inherit'
+  source: string
+  sourceMtime: number
+  targetKey: string
+  targetMtime: number
+  providers: string[]
+}
+
 export interface PushTargetDecision {
+  accessPlan?: ProviderAccessPlan
   selected: boolean
   skipPlanes: Partial<Record<PlaneKey, boolean>>
   keepDefaultDelegation: boolean
-  providerRemap: Record<string, string>
 }
 
 export interface AgentPluginRow {

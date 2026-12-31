@@ -89,6 +89,18 @@ class FakeHermesConfigModule:
             return [self._expand_env(v) for v in obj]
         return copy.deepcopy(obj)
 
+    @property
+    def ConfigStore(self):
+        return self
+
+    def for_path(self, path):
+        assert path == self.config_path
+        return self
+
+    def read(self, layer, *, on_error, readonly, backup):
+        assert layer == "effective" and on_error == "raise" and readonly and not backup
+        return self._expand_env(self.read_user_config_raw(self.config_path))
+
     def load_config_readonly(self) -> dict:
         raw = self.read_user_config_raw(self.config_path)
         return self._expand_env(raw)  # type: ignore[return-value]

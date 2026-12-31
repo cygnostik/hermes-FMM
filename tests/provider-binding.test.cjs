@@ -283,7 +283,7 @@ test('the stored primary, RPC payload, export and reopened picker all use the se
   const calls = []
   const api = loadTransport({ request: async (method, params) => {
     calls.push([method, params.pack])
-    return { ok: true, pack: structuredClone(params.pack) }
+    return { ok: true, profile: 'default', pack: structuredClone(params.pack) }
   } })
   await api.saveStoredPack(ctx, pack)
   assert.equal(calls[0][0], 'plugin.fleet-model-matrix.save_pack')
@@ -301,7 +301,7 @@ test('the stored primary, RPC payload, export and reopened picker all use the se
   assert.equal(current.model, gemini)
 })
 
-test('provider-only remap reaches nested preset and fallback bindings once, without mutation or stale metadata', () => {
+test('sync preserves nested routes and rejects obsolete provider-only overrides', () => {
   const app = desktop()
   const option = { ...pinned, name: 'work', description: 'worker', fallback_providers: [pinned] }
   const pack = app.normalizePack({
@@ -313,21 +313,14 @@ test('provider-only remap reaches nested preset and fallback bindings once, with
     moa: { presets: { main: { reference_models: [pinned], aggregator: pinned } } }
   })
   const before = structuredClone(pack)
-  const { pack: mapped } = app.computeTargetPackView(pack, { providerRemap: { [codex]: google, [google]: 'another' } })
-  const mm = mapped.delegation.backends.model_map
-  const preset = mapped.moa.presets.main
-  for (const route of [mapped.model, mapped.fallback_providers[0], mapped.auxiliary.vision, mapped.auxiliary.vision.fallback_chain[0],
-    mapped.delegation, mapped.delegation.fallback_providers[0], mm.options[0], mm.options[0].fallback_providers[0],
-    mm.presets[0].options[0], mm.presets[0].options[0].fallback_providers[0], preset.reference_models[0], preset.aggregator]) {
-    assertSwitched(route, { provider: google, model: gpt })
-    assert.equal(route.reasoning_effort, route === mapped.model ? undefined : 'medium')
+  assert.throws(() => app.computeTargetPackView(pack, { providerRemap: { [codex]: google } }), /provider/i)
+  const { pack: mapped } = app.computeTargetPackView(pack, {})
+  for (const plane of ['model', 'fallback_providers', 'auxiliary', 'delegation', 'moa']) {
+    assert.deepEqual(mapped[plane], before[plane])
   }
-  assert.equal(mapped.model.base_url, '')
-  assert.equal(mapped.model.api_mode, '')
-  assert.equal(mapped.auxiliary.vision.timeout, 99)
   assert.deepEqual(pack, before)
-  assert.deepEqual(app.collectPackProviders(mapped), [google])
-  assert.deepEqual(app.collectPackProviders(mapped, { fallback_providers: true }), [google])
+  assert.deepEqual(app.collectPackProviders(mapped), [codex])
+  assert.deepEqual(app.collectPackProviders(mapped, { fallback_providers: true }), [codex])
 })
 
 test('preflight identifies unresolved and incompatible routes without rewriting older packs or guessing provider by model', () => {
@@ -550,15 +543,15 @@ test('normalizing delegation keeps tuning-only patches distinct from an explicit
     .removed.some(d => d.path === 'delegation.transport'))
 })
 
-test('per-target remaps neither validate nor send skipped primary and fallback bindings', () => {
+test('per-target skips omit primary and fallback bindings without remapping other routes', () => {
   const app = desktop()
   const pack = app.normalizePack({ scope: { model: true, fallback_providers: true }, model: { default: 'unresolved' },
-    fallback_providers: [pinned], auxiliary: { review: pinned } })
-  const view = app.computeTargetPackView(pack, { skipPlanes: { model: true, fallback_providers: true }, providerRemap: { [codex]: google } })
+    fallback_providers: [pinned], auxiliary: { review: { provider: codex, model: gpt } } })
+  const view = app.computeTargetPackView(pack, { skipPlanes: { model: true, fallback_providers: true } })
   assert.deepEqual(view.pack.scope, view.effectiveScope)
   assert.equal(view.pack.model, undefined)
   assert.equal(view.pack.fallback_providers, undefined)
-  assertSwitched(view.pack.auxiliary.review, { provider: google, model: gpt })
+  assert.deepEqual(view.pack.auxiliary.review, pack.auxiliary.review)
   assert.deepEqual(app.validatePack(view.pack).filter(i => i.severity === 'error'), [])
   assert.equal(pack.model.default, 'unresolved')
   assert.equal(pack.fallback_providers[0].provider, codex)
@@ -814,7 +807,7 @@ test('offline storage round trip keeps the named stub and never sends inspected 
   const online = loadTransport({ request: async (method, params) => {
     assert.equal(method, 'plugin.fleet-model-matrix.save_pack')
     sent.push(structuredClone(params.pack))
-    return { ok: true, pack: structuredClone(params.pack) }
+    return { ok: true, profile: 'default', pack: structuredClone(params.pack) }
   } })
   const offline = loadTransport({ request: async () => { throw Error('Gateway disconnected') } })
   for (const stub of [nativeStub, inspectedStub]) {
@@ -846,7 +839,7 @@ test('an explicit stub key mask on save or reopen is not a request to revive a c
     files: { readText: async () => ({ ok: true, text: JSON.stringify(local) }) } }
   for (const stub of [inspectedStub, { base_url: nativeStub.api, api_mode: inspectedStub.transport, key_env: '***' }]) {
     const remote = { ...local, title: 'remote', providers: { demo: stub } }
-    const api = loadTransport({ request: async () => ({ ok: true, pack: remote }) })
+    const api = loadTransport({ request: async () => ({ ok: true, profile: 'default', pack: remote }) })
     const reopened = await api.loadStoredPack(ctx, local.name)
     assert.equal(reopened.title, 'remote')
     assert.equal(Object.hasOwn(reopened.providers.demo, 'key_env'), false)
